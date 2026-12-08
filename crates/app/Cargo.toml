@@ -13,7 +13,7 @@ path = "src/main.rs"
 
 [dependencies]
 sextant-ui.workspace = true
-gpui.workspace = true
+gpui-kit.workspace = true
 
 [lints]
 workspace = true

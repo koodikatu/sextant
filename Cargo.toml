@@ -5,7 +5,7 @@ members = ["crates/*", "xtask"]
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.94"
+rust-version = "1.100"
 license = "MIT OR Apache-2.0"
 publish = false
 
@@ -15,8 +15,9 @@ sextant-pg = { path = "crates/pg" }
 sextant-store = { path = "crates/store" }
 sextant-ui = { path = "crates/ui" }
 
-# Pinned exactly; upgrades happen in their own PR (ADR 0003).
-gpui = "=0.2.2"
+# The UI foundation. Pinned exactly: it pins the matching gpui release and re-exports it, so this
+# is also the gpui pin. Upgrades happen in their own PR (ADR 0005).
+gpui-kit = "=0.13.0"
 
 anyhow = "1"
 thiserror = "2"
@@ -38,7 +39,3 @@ print_stderr = "deny"
 [profile.release]
 lto = "thin"
 codegen-units = 1
-
-# Vendored fixes: see third_party/README.md for why each exists and when to drop it.
-[patch.crates-io]
-xattr = { path = "third_party/xattr-0.2.3" }

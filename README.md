@@ -1,6 +1,7 @@
 # Sextant
 
-A fast, modern, keyboard-first PostgreSQL client, built in Rust with [gpui](https://gpui.rs).
+A fast, modern, keyboard-first PostgreSQL client, built in Rust with [gpui](https://gpui.rs) and
+[gpui-kit](https://gpui-kit.com).
 
 > Status: early development, working toward [v0.1](ROADMAP.md). Nothing usable yet.
 
