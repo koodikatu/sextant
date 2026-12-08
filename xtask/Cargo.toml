@@ -10,7 +10,9 @@ publish.workspace = true
 [dependencies]
 anyhow.workspace = true
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json.workspace = true
+# Starts the PostgreSQL server shared by a test run. `watchdog` removes it on Ctrl-C.
+testcontainers-modules = { workspace = true, features = ["blocking", "watchdog"] }
 toml = "0.9"
 
 [lints]

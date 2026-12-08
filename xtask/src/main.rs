@@ -12,12 +12,15 @@
 //! ```
 //!
 //! PostgreSQL integration tests live in test binaries named `pg_*` (for example
-//! `crates/pg/tests/pg_query.rs`). They read `SEXTANT_TEST_PG_VERSION` to pick the server image.
+//! `crates/pg/tests/pg_smoke.rs`). `test` and `coverage` start one PostgreSQL container for the
+//! run (version from `SEXTANT_TEST_PG_VERSION`, default the newest supported) and pass it to the
+//! tests, which each create a fresh database on it (`sextant_pg::test_support`).
 
 // A command-line tool reports to the terminal.
 #![allow(clippy::print_stdout, clippy::print_stderr)]
 
 mod coverage;
+mod pg;
 
 use std::env;
 use std::fs;
@@ -70,7 +73,8 @@ const USAGE: &str = "usage: cargo xtask <ci|fmt|clippy|deny|secrets|licenses|tes
   ci [--base <ref>]          everything CI checks (except other OSes and the PostgreSQL version matrix)
   secrets                    scan the git history for secrets with gitleaks
   licenses                   generate target/THIRD_PARTY_LICENSES.md with cargo-about
-  test [--no-pg|--pg-only]   run tests; --pg-only runs the PostgreSQL integration tests
+  test [--no-pg|--pg-only]   run tests; --pg-only runs only the PostgreSQL integration tests
+                             (they need Docker or Podman; see CONTRIBUTING.md)
   coverage [--base <ref>]    tests under llvm-cov + total, per-crate and new-code gates";
 
 fn workspace_root() -> PathBuf {
@@ -195,12 +199,13 @@ fn test(root: &Path, args: &[String]) -> Result<()> {
     // nextest rejects a `binary(...)` filter that matches no test binary, so only filter
     // once PostgreSQL integration tests exist.
     let has_pg_tests = has_pg_test_binaries(root)?;
-    match args {
-        [] => {}
+    let run_pg_tests = match args {
+        [] => has_pg_tests,
         [flag] if flag == "--no-pg" => {
             if has_pg_tests {
                 cmd.args(["-E", &format!("not {PG_TESTS}")]);
             }
+            false
         }
         [flag] if flag == "--pg-only" => {
             if !has_pg_tests {
@@ -210,8 +215,14 @@ fn test(root: &Path, args: &[String]) -> Result<()> {
                 return Ok(());
             }
             cmd.args(["-E", PG_TESTS]);
+            true
         }
         _ => bail!("unexpected arguments {args:?}\n\n{USAGE}"),
+    };
+    // Kept alive until the tests finish; dropping it removes the container.
+    let server = run_pg_tests.then(|| pg::Server::start(root)).transpose()?;
+    if let Some(server) = &server {
+        server.configure(&mut cmd);
     }
     exec(&mut cmd)
 }
@@ -248,7 +259,7 @@ fn coverage(root: &Path, base: Option<&str>) -> Result<()> {
     let lcov_path = out_dir.join("lcov.info");
 
     exec(&mut cargo(root, &["llvm-cov", "clean", "--workspace"]))?;
-    exec(&mut cargo(
+    let mut tests = cargo(
         root,
         &[
             "llvm-cov",
@@ -258,7 +269,17 @@ fn coverage(root: &Path, base: Option<&str>) -> Result<()> {
             nextest_profile(),
             "--no-report",
         ],
-    ))?;
+    );
+    let server = if has_pg_test_binaries(root)? {
+        Some(pg::Server::start(root)?)
+    } else {
+        None
+    };
+    if let Some(server) = &server {
+        server.configure(&mut tests);
+    }
+    exec(&mut tests)?;
+    drop(server);
 
     let ignore = config.ignore_regex(root);
     let report = |extra: &[&str]| -> Result<()> {
