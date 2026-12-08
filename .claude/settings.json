@@ -28,12 +28,6 @@
       "Bash(gh run list *)",
       "Bash(gh run watch *)"
     ],
-    "ask": [
-      "Bash(gh pr merge *)",
-      "Bash(git push *)",
-      "Bash(gh release *)",
-      "Bash(git tag *)"
-    ],
     "deny": [
       "Bash(git push --force *)",
       "Bash(git push -f *)",
