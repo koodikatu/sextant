@@ -1,0 +1,19 @@
+[package]
+name = "rustdb"
+description = "RustDB: a fast, keyboard-first PostgreSQL client."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "rustdb"
+path = "src/main.rs"
+
+[dependencies]
+rustdb-ui.workspace = true
+gpui.workspace = true
+
+[lints]
+workspace = true

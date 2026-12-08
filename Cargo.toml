@@ -1,0 +1,44 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.94"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[workspace.dependencies]
+rustdb-core = { path = "crates/core" }
+rustdb-pg = { path = "crates/pg" }
+rustdb-store = { path = "crates/store" }
+rustdb-ui = { path = "crates/ui" }
+
+# Pinned exactly; upgrades happen in their own PR (ADR 0003).
+gpui = "=0.2.2"
+
+anyhow = "1"
+thiserror = "2"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+print_stdout = "deny"
+print_stderr = "deny"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
+# Vendored fixes: see third_party/README.md for why each exists and when to drop it.
+[patch.crates-io]
+xattr = { path = "third_party/xattr-0.2.3" }

@@ -1,0 +1,20 @@
+[package]
+name = "rustdb-ui"
+description = "RustDB gpui views, components, theme and keymap."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+rustdb-core.workspace = true
+rustdb-pg.workspace = true
+rustdb-store.workspace = true
+gpui.workspace = true
+
+[dev-dependencies]
+gpui = { workspace = true, features = ["test-support"] }
+
+[lints]
+workspace = true
