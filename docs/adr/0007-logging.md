@@ -24,7 +24,7 @@ gpui and most of our dependencies log through the `log` crate. `tokio-postgres`,
   private to the user. Writing happens on a background thread. If the directory can't be used, the
   app logs to standard error and says why; logging problems never stop the app.
 - **The level is `info` by default.** `SEXTANT_LOG` overrides it with `tracing` filter directives
-  (`debug`, `info,sextant_pg=trace`). An invalid value falls back to `info` with a warning.
+  (`debug`, `info,sextant=debug` for all of Sextant's crates, `info,sextant_pg=trace`). An invalid value falls back to `info` with a warning.
 - **Secrets can't print themselves.** `sextant_core::secret::Secret` and `ConnectionString` have
   redacting `Debug` and `Display`; the value is only reachable through an explicit `expose()`.
   Types that hold a secret store it in one of these, so deriving `Debug` on them stays safe.

@@ -52,5 +52,5 @@ body:
       label: Logs or screenshots
       description: >-
         Optional. Logs are in `~/Library/Logs/Sextant/` on macOS and `~/.local/state/sextant/` on
-        Linux; CONTRIBUTING.md explains how to get more detail with `SEXTANT_LOG=debug`. Check that
+        Linux; CONTRIBUTING.md explains how to get more detail with `SEXTANT_LOG=info,sextant=debug`. Check that
         they contain no host names, secrets or private data.

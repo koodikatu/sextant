@@ -333,6 +333,21 @@ mod tests {
     }
 
     #[test]
+    fn sextant_directive_covers_every_sextant_crate() {
+        // The value CONTRIBUTING.md recommends for bug reports.
+        let log = capture(Some("info,sextant=debug"), || {
+            tracing::debug!(target: "sextant_ui::theme", "ui detail");
+            tracing::debug!(target: "sextant_pg::connect", "pg detail");
+            tracing::debug!(target: "wgpu_hal::vulkan", "gpu detail");
+            tracing::info!(target: "wgpu_hal::vulkan", "gpu summary");
+        });
+        assert!(log.contains("ui detail"), "{log}");
+        assert!(log.contains("pg detail"), "{log}");
+        assert!(!log.contains("gpu detail"), "{log}");
+        assert!(log.contains("gpu summary"), "{log}");
+    }
+
+    #[test]
     fn invalid_env_var_falls_back_to_info_and_says_why() {
         let (filter, problem) = env_filter(Some("loud=very"));
         assert_eq!(filter.to_string(), "info");

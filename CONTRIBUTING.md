@@ -75,11 +75,13 @@ Sextant writes a log file per day and keeps the last 7:
 
 The files are named `sextant.YYYY-MM-DD.log`. Attach the one from the day the problem happened.
 
-1. To get more detail, start Sextant with a higher log level and reproduce the problem:
-   `SEXTANT_LOG=debug sextant` (or `SEXTANT_LOG=debug cargo run -p sextant` from a checkout).
-   `SEXTANT_LOG` takes a level (`error`, `warn`, `info`, `debug`, `trace`) or
-   [`tracing` filter directives](https://docs.rs/tracing-subscriber/latest/tracing_subscriber/filter/struct.EnvFilter.html#directives),
-   such as `info,sextant_pg=trace`. The default is `info`.
+1. To get more detail, start Sextant with Sextant's own debug logging on and reproduce the
+   problem: `SEXTANT_LOG=info,sextant=debug sextant` (or
+   `SEXTANT_LOG=info,sextant=debug cargo run -p sextant` from a checkout). `SEXTANT_LOG` takes a
+   level (`error`, `warn`, `info`, `debug`, `trace`) or
+   [`tracing` filter directives](https://docs.rs/tracing-subscriber/latest/tracing_subscriber/filter/struct.EnvFilter.html#directives);
+   the default is `info`. `sextant=debug` covers all of Sextant's crates. Plain `debug` also turns
+   on the graphics libraries, which write megabytes per minute.
 2. Read the file before you attach it. Logs never contain passwords, query text or result values,
    but at `debug` they do contain host names, database names and user names. Replace anything you
    don't want to make public.

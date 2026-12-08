@@ -30,7 +30,7 @@ cargo run -p sextant
 ```
 
 Logs go to `~/Library/Logs/Sextant/` on macOS and `~/.local/state/sextant/` on Linux. Set
-`SEXTANT_LOG=debug` for more detail (see [`CONTRIBUTING.md`](CONTRIBUTING.md#attaching-logs-to-a-bug-report)).
+`SEXTANT_LOG=info,sextant=debug` for more detail (see [`CONTRIBUTING.md`](CONTRIBUTING.md#attaching-logs-to-a-bug-report)).
 
 ## Checks
 
