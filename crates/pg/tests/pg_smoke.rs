@@ -3,13 +3,11 @@
 use sextant_pg::test_support::{self, TestDatabase, TestServer};
 
 /// The server's major version, from `server_version_num` (for example 170002 for 17.2).
-async fn server_major(client: &tokio_postgres::Client) -> u32 {
+async fn server_major(client: &tokio_postgres::Client) -> Result<i64, tokio_postgres::Error> {
     let row = client
         .query_one("SELECT current_setting('server_version_num')::int", &[])
-        .await
-        .unwrap();
-    let version_num: i32 = row.get(0);
-    u32::try_from(version_num / 10_000).unwrap()
+        .await?;
+    Ok(i64::from(row.get::<_, i32>(0) / 10_000))
 }
 
 #[tokio::test]
@@ -18,8 +16,8 @@ async fn runs_against_the_selected_version() {
     let client = db.connect().await.unwrap();
 
     assert_eq!(
-        server_major(&client).await,
-        test_support::version().unwrap()
+        server_major(&client).await.unwrap(),
+        i64::from(test_support::version().unwrap())
     );
 }
 
@@ -77,7 +75,10 @@ async fn starts_a_dedicated_container() {
     let db = server.create_database().await.unwrap();
     let client = db.connect().await.unwrap();
 
-    assert_eq!(server_major(&client).await, version);
+    assert_eq!(
+        server_major(&client).await.unwrap(),
+        i64::from(test_support::version().unwrap())
+    );
     assert_eq!(server.config().get_dbname(), Some("postgres"));
 }
 
