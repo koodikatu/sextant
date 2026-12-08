@@ -4,18 +4,6 @@
     "commit": "",
     "pr": ""
   },
-  "extraKnownMarketplaces": {
-    "gpui-kit": {
-      "source": {
-        "source": "github",
-        "repo": "longbridge/gpui-kit",
-        "ref": "24bbe05a8345e463355792e6d070f2269aec2e7a"
-      }
-    }
-  },
-  "enabledPlugins": {
-    "gpui-kit@gpui-kit": true
-  },
   "permissions": {
     "allow": [
       "Bash(cargo xtask *)",
@@ -60,5 +48,17 @@
         ]
       }
     ]
+  },
+  "enabledPlugins": {
+    "gpui-kit@gpui-kit": true
+  },
+  "extraKnownMarketplaces": {
+    "gpui-kit": {
+      "source": {
+        "source": "github",
+        "repo": "longbridge/gpui-kit",
+        "ref": "24bbe05a8345e463355792e6d070f2269aec2e7a"
+      }
+    }
   }
 }

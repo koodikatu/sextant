@@ -32,11 +32,19 @@ By participating you agree to follow the [Code of Conduct](CODE_OF_CONDUCT.md).
 
 4. For PostgreSQL integration tests, have Docker or Podman running.
 5. Optional, for Claude Code users: install the gpui-kit skills, which document the UI framework
-   for coding agents. The repository registers the marketplace, pinned to the commit of the
-   gpui-kit version we build against (ADR 0005):
+   for coding agents. The repository registers the plugin marketplace in `.claude/settings.json`,
+   pinned to the commit of the gpui-kit version we build against (ADR 0005). Start Claude Code in
+   the repository, accept the trust dialog, and run:
 
-   ```sh
-   claude plugin install gpui-kit@gpui-kit --scope project
+   ```text
+   /plugin install gpui-kit@gpui-kit
+   ```
+
+   If Claude Code reports that the marketplace is not found, add it first, with the gpui-kit
+   version from `Cargo.toml`, then install again:
+
+   ```text
+   /plugin marketplace add longbridge/gpui-kit#v0.13.0
    ```
 
    Where the skills and `docs/development-rules.md` differ, the rules win.
