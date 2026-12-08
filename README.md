@@ -30,17 +30,14 @@ cargo run -p sextant
 
 ## Checks
 
-`cargo xtask ci` runs what CI runs: formatting, clippy, `cargo deny`, every test under coverage,
-and the three coverage gates (workspace, per crate, and new lines versus `origin/main`).
+`cargo xtask ci` runs what CI runs: formatting, clippy, `cargo deny`, a secret scan of the git
+history, third-party license notices, every test under coverage, and the three coverage gates
+(workspace, per crate, and new lines versus `origin/main`).
 
-It needs these tools:
+It needs the tools listed in [`CONTRIBUTING.md`](CONTRIBUTING.md#setup).
 
-```sh
-cargo install --locked cargo-nextest cargo-llvm-cov cargo-deny
-uv tool install diff-cover
-```
-
-Other tasks: `cargo xtask fmt | clippy | deny | test [--no-pg|--pg-only] | coverage [--base <ref>]`.
+Other tasks: `cargo xtask fmt | clippy | deny | secrets | licenses | test [--no-pg|--pg-only] |
+coverage [--base <ref>]`.
 
 CI additionally builds and tests on Linux aarch64 and macOS arm64, and runs the PostgreSQL
 integration tests against every supported major version.

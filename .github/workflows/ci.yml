@@ -39,6 +39,43 @@ jobs:
         with:
           arguments: --all-features
 
+  secrets:
+    name: secret scan
+    runs-on: ubuntu-24.04
+    env:
+      GITLEAKS_VERSION: 8.30.1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # scan the whole history
+      - name: Install gitleaks
+        run: |
+          cd "$RUNNER_TEMP"
+          f="gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          base="https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}"
+          curl -sSfLO "$base/$f"
+          curl -sSfLO "$base/gitleaks_${GITLEAKS_VERSION}_checksums.txt"
+          grep " $f\$" "gitleaks_${GITLEAKS_VERSION}_checksums.txt" | sha256sum -c -
+          tar xzf "$f" gitleaks
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+      - run: rustup toolchain install
+      - run: cargo xtask secrets
+
+  licenses:
+    name: third-party notices
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: rustup toolchain install
+      - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
+        with:
+          tool: cargo-about
+      - run: cargo xtask licenses
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: third-party-licenses
+          path: target/THIRD_PARTY_LICENSES.md
+
   test:
     name: test (${{ matrix.name }})
     strategy:
@@ -128,7 +165,7 @@ jobs:
   ci-passed:
     name: CI passed
     if: always()
-    needs: [lint, deny, test, coverage, postgres]
+    needs: [lint, deny, secrets, licenses, test, coverage, postgres]
     runs-on: ubuntu-24.04
     steps:
       - if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') || contains(needs.*.result, 'skipped')

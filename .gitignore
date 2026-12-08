@@ -6,3 +6,5 @@ lcov.info
 .DS_Store
 .idea/
 .vscode/
+# Personal Claude Code settings (and the temp files written while saving them).
+.claude/settings.local.json*

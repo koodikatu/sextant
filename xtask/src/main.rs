@@ -1,10 +1,12 @@
 //! Sextant developer tooling. `cargo xtask ci` runs exactly what CI runs.
 //!
 //! ```text
-//! cargo xtask ci [--base <ref>]        fmt, clippy, deny, tests with coverage, all coverage gates
+//! cargo xtask ci [--base <ref>]        every check below, in CI order
 //! cargo xtask fmt                      cargo fmt --check
 //! cargo xtask clippy                   clippy with warnings denied
 //! cargo xtask deny                     cargo deny check
+//! cargo xtask secrets                  scan the git history for secrets (gitleaks)
+//! cargo xtask licenses                 generate target/THIRD_PARTY_LICENSES.md (cargo-about)
 //! cargo xtask test [--no-pg|--pg-only] run tests with nextest
 //! cargo xtask coverage [--base <ref>]  run all tests under llvm-cov and enforce the gates
 //! ```
@@ -45,11 +47,15 @@ fn run(args: Vec<String>) -> Result<()> {
             fmt(&root)?;
             clippy(&root)?;
             deny(&root)?;
+            secrets(&root)?;
+            licenses(&root)?;
             coverage(&root, base)
         }
         "fmt" => fmt(&root),
         "clippy" => clippy(&root),
         "deny" => deny(&root),
+        "secrets" => secrets(&root),
+        "licenses" => licenses(&root),
         "test" => test(&root, rest),
         "coverage" => coverage(&root, flag_value(rest, "--base")?),
         "-h" | "--help" | "help" => {
@@ -60,8 +66,10 @@ fn run(args: Vec<String>) -> Result<()> {
     }
 }
 
-const USAGE: &str = "usage: cargo xtask <ci|fmt|clippy|deny|test|coverage> [options]
+const USAGE: &str = "usage: cargo xtask <ci|fmt|clippy|deny|secrets|licenses|test|coverage> [options]
   ci [--base <ref>]          everything CI checks (except other OSes and the PostgreSQL version matrix)
+  secrets                    scan the git history for secrets with gitleaks
+  licenses                   generate target/THIRD_PARTY_LICENSES.md with cargo-about
   test [--no-pg|--pg-only]   run tests; --pg-only runs the PostgreSQL integration tests
   coverage [--base <ref>]    tests under llvm-cov + total, per-crate and new-code gates";
 
@@ -131,6 +139,46 @@ fn clippy(root: &Path) -> Result<()> {
 
 fn deny(root: &Path) -> Result<()> {
     exec(&mut cargo(root, &["deny", "--all-features", "check"]))
+}
+
+fn secrets(root: &Path) -> Result<()> {
+    require_tool(
+        "gitleaks",
+        "see CONTRIBUTING.md (Fedora: `dnf install gitleaks`, macOS: `brew install gitleaks`)",
+    )?;
+    let mut cmd = Command::new("gitleaks");
+    cmd.current_dir(root)
+        .args(["git", "--redact", "--no-banner", "--verbose", "."]);
+    exec(&mut cmd)
+}
+
+fn licenses(root: &Path) -> Result<()> {
+    let out = root.join("target/THIRD_PARTY_LICENSES.md");
+    exec(&mut cargo(
+        root,
+        &[
+            "about",
+            "generate",
+            "--all-features",
+            "--fail",
+            "--output-file",
+            path_str(&out)?,
+            "about.hbs",
+        ],
+    ))?;
+    println!("Third-party notices written to {}", out.display());
+    Ok(())
+}
+
+fn require_tool(name: &str, install_hint: &str) -> Result<()> {
+    let found = Command::new(name)
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !found {
+        bail!("`{name}` is not installed: {install_hint}");
+    }
+    Ok(())
 }
 
 fn test(root: &Path, args: &[String]) -> Result<()> {
@@ -275,13 +323,7 @@ fn diff_coverage(root: &Path, base: Option<&str>, lcov: &Path, min: f64) -> Resu
         println!("\nDiff coverage skipped: base `{base}` does not exist (pass --base <ref>).");
         return Ok(());
     }
-    let installed = Command::new("diff-cover")
-        .arg("--version")
-        .output()
-        .is_ok_and(|o| o.status.success());
-    if !installed {
-        bail!("diff-cover is not installed: run `uv tool install diff-cover`");
-    }
+    require_tool("diff-cover", "run `uv tool install diff-cover`")?;
     let mut cmd = Command::new("diff-cover");
     cmd.current_dir(root).args([
         path_str(lcov)?,
