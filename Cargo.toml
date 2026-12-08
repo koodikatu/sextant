@@ -10,10 +10,10 @@ license = "MIT OR Apache-2.0"
 publish = false
 
 [workspace.dependencies]
-rustdb-core = { path = "crates/core" }
-rustdb-pg = { path = "crates/pg" }
-rustdb-store = { path = "crates/store" }
-rustdb-ui = { path = "crates/ui" }
+sextant-core = { path = "crates/core" }
+sextant-pg = { path = "crates/pg" }
+sextant-store = { path = "crates/store" }
+sextant-ui = { path = "crates/ui" }
 
 # Pinned exactly; upgrades happen in their own PR (ADR 0003).
 gpui = "=0.2.2"

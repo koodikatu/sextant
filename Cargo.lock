@@ -4507,42 +4507,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "rustdb"
-version = "0.1.0"
-dependencies = [
- "gpui",
- "rustdb-ui",
-]
-
-[[package]]
-name = "rustdb-core"
-version = "0.1.0"
-
-[[package]]
-name = "rustdb-pg"
-version = "0.1.0"
-dependencies = [
- "rustdb-core",
-]
-
-[[package]]
-name = "rustdb-store"
-version = "0.1.0"
-dependencies = [
- "rustdb-core",
-]
-
-[[package]]
-name = "rustdb-ui"
-version = "0.1.0"
-dependencies = [
- "gpui",
- "rustdb-core",
- "rustdb-pg",
- "rustdb-store",
-]
-
-[[package]]
 name = "rustix"
 version = "0.38.44"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4905,6 +4869,42 @@ dependencies = [
  "itoa",
  "ryu",
  "serde",
+]
+
+[[package]]
+name = "sextant"
+version = "0.1.0"
+dependencies = [
+ "gpui",
+ "sextant-ui",
+]
+
+[[package]]
+name = "sextant-core"
+version = "0.1.0"
+
+[[package]]
+name = "sextant-pg"
+version = "0.1.0"
+dependencies = [
+ "sextant-core",
+]
+
+[[package]]
+name = "sextant-store"
+version = "0.1.0"
+dependencies = [
+ "sextant-core",
+]
+
+[[package]]
+name = "sextant-ui"
+version = "0.1.0"
+dependencies = [
+ "gpui",
+ "sextant-core",
+ "sextant-pg",
+ "sextant-store",
 ]
 
 [[package]]

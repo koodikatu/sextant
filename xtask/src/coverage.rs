@@ -211,7 +211,7 @@ pub fn check(export: &Export, root: &Path, crate_dirs: &[String], config: &Confi
 mod tests {
     use super::*;
 
-    const ROOT: &str = "/work/rustdb";
+    const ROOT: &str = "/work/sextant";
 
     fn config(min: f64) -> Config {
         Config {

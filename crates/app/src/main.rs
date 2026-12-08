@@ -1,10 +1,10 @@
-//! RustDB binary: bootstrap and wiring only.
+//! Sextant binary: bootstrap and wiring only.
 
 use gpui::Application;
 
 fn main() {
     Application::new().run(|cx| {
-        rustdb_ui::init(cx);
+        sextant_ui::init(cx);
 
         cx.on_window_closed(|cx| {
             if cx.windows().is_empty() {
@@ -13,7 +13,7 @@ fn main() {
         })
         .detach();
 
-        if let Err(err) = rustdb_ui::open_main_window(cx) {
+        if let Err(err) = sextant_ui::open_main_window(cx) {
             // No logging infrastructure exists yet; stderr is the only channel at startup.
             #[allow(clippy::print_stderr)]
             {

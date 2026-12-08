@@ -1,11 +1,11 @@
-//! Domain types shared by every RustDB crate.
+//! Domain types shared by every Sextant crate.
 //!
 //! This crate performs no I/O and knows nothing about the UI or the database driver.
 
 /// The product name, shown in window titles, menus and the About dialog.
 ///
 /// This is the only place the name is defined: use this constant everywhere else.
-pub const APP_NAME: &str = "RustDB";
+pub const APP_NAME: &str = "Sextant";
 
 /// The application version, taken from the workspace manifest.
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -15,8 +15,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn app_name_is_rustdb() {
-        assert_eq!(APP_NAME, "RustDB");
+    fn app_name_is_sextant() {
+        assert_eq!(APP_NAME, "Sextant");
     }
 
     #[test]

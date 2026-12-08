@@ -1,5 +1,5 @@
 #!/usr/bin/env sh
-# Installs the system libraries RustDB needs to build on Linux (Debian/Ubuntu or Fedora).
+# Installs the system libraries Sextant needs to build on Linux (Debian/Ubuntu or Fedora).
 # Used by CI and referenced from the README, so the list lives in one place.
 set -eu
 

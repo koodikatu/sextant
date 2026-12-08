@@ -1,6 +1,6 @@
 [package]
 name = "xtask"
-description = "RustDB developer tooling: `cargo xtask ci` runs exactly what CI runs."
+description = "Sextant developer tooling: `cargo xtask ci` runs exactly what CI runs."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

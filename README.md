@@ -1,4 +1,4 @@
-# RustDB
+# Sextant
 
 A fast, modern, keyboard-first PostgreSQL client, built in Rust with [gpui](https://gpui.rs).
 
@@ -25,7 +25,7 @@ Install the Xcode command line tools: `xcode-select --install`.
 ### Run
 
 ```sh
-cargo run -p rustdb
+cargo run -p sextant
 ```
 
 ## Checks
@@ -49,7 +49,7 @@ integration tests against every supported major version.
 
 Integration tests live in test binaries named `pg_*` (for example `crates/pg/tests/pg_query.rs`)
 and start real servers in containers, so Docker or Podman must be running. The server version comes
-from `RUSTDB_TEST_PG_VERSION`. The list of supported versions lives in
+from `SEXTANT_TEST_PG_VERSION`. The list of supported versions lives in
 `.github/postgres-versions.json`.
 
 ## License
