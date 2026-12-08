@@ -6,7 +6,7 @@ all-features = true
 [advisories]
 # Vulnerabilities fail the check anywhere in the dependency tree.
 # "Unmaintained" notices are only enforced for crates we depend on directly: transitive ones
-# (mostly inside gpui) can't be swapped out by us, and are reviewed on each gpui upgrade.
+# (mostly inside gpui-kit) can't be swapped out by us, and are reviewed on each gpui-kit upgrade.
 unmaintained = "workspace"
 yanked = "deny"
 # Every ignored advisory needs a reason and a removal condition.
@@ -23,10 +23,12 @@ allow = [
     "ISC",
     "Zlib",
     "Unicode-3.0",
-    # Public domain dedication (hexf-parse, tiny-keccak).
+    # Public domain dedication (notify, tiny-keccak).
     "CC0-1.0",
-    # Permissive, BSD-like (libfuzzer-sys).
-    "NCSA",
+    # Permissive, no attribution required (enum-iterator).
+    "0BSD",
+    # Permissive: the notice is only required with source, not with binaries (xxhash-rust).
+    "BSL-1.0",
     # File-level copyleft: only modifications to MPL files themselves must stay MPL. We use these
     # crates unmodified (cbindgen, dwrote, option-ext), so Sextant's own license is unaffected.
     "MPL-2.0",

@@ -1,6 +1,6 @@
 # ADR 0003: How gpui is pinned
 
-- Status: accepted
+- Status: superseded by [ADR 0005](0005-gpui-kit.md)
 - Date: 2026-12-08
 
 ## Context

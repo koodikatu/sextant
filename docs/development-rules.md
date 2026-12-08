@@ -77,7 +77,8 @@ Cargo workspace, Rust edition 2024. The toolchain is pinned in `rust-toolchain.t
   Never call `block_on` on the UI thread.
 - Introspection (metadata loading) uses a **separate connection** from the user's SQL session, so
   it can never interfere with the user's transactions or session state.
-- Pin gpui to an exact version. Upgrading gpui is its own PR.
+- The UI is built on gpui-kit (ADR 0005), which pins the matching gpui release and re-exports it.
+  Pin gpui-kit to an exact version. Upgrading it is its own PR.
 - Patched third-party crates live in `third_party/`, wired in with `[patch.crates-io]`. Each one is
   documented in `third_party/README.md` with the reason it exists and when it can be removed.
 - Errors: `thiserror` in library crates, `anyhow` only in binaries (`crates/app`, `xtask`). No `unwrap`, `expect`,
@@ -86,7 +87,8 @@ Cargo workspace, Rust edition 2024. The toolchain is pinned in `rust-toolchain.t
 - `#![forbid(unsafe_code)]` in every crate unless an ADR says otherwise.
 - **All user-visible text is translatable** (ADR 0004). UI code never contains user-facing string
   literals: text comes from the Fluent message catalog. Only English ships for now. Exceptions are
-  the product name (`APP_NAME`), SQL, and data from the database.
+  the product name (`APP_NAME`), SQL, data from the database, and the text built into gpui-kit's
+  components, which ships its own English strings (ADR 0005).
 
 ## 4. Testing and coverage
 

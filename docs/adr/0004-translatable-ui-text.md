@@ -24,7 +24,8 @@ Options considered:
   `en-US` is the source language and the fallback.
 - UI code refers to messages by ID through one helper in `sextant-ui`. It never contains
   user-facing string literals. Exceptions: the product name (`APP_NAME`), SQL, and data from the
-  database.
+  database. Text built into gpui-kit's components is a further exception, added by
+  [ADR 0005](0005-gpui-kit.md).
 - A test checks that every message ID used in code exists in `en-US`, and that `en-US` has no
   unused messages.
 - Only `en-US` ships until there is a contributor to maintain another language.

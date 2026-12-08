@@ -16,7 +16,9 @@ Follow `docs/development-rules.md`. This is the order of work.
 3. **Branch:** `feat/<short-name>` from an up-to-date `main`.
 4. **Design the model before the view.** Put state and behavior in a gpui entity or a plain
    struct that can be tested headlessly. `render` only maps state to elements. Database work runs
-   off the UI thread and can be cancelled.
+   off the UI thread and can be cancelled. For views and components, load the `gpui-kit`
+   skills if they are installed (see `CONTRIBUTING.md`), and check APIs against the pinned
+   gpui-kit source, not from memory.
 5. **Tests with the code:**
    - unit tests next to the code
    - UI behavior through `TestAppContext`: actions, keybindings, focus
