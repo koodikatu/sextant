@@ -23,8 +23,12 @@ By participating you agree to follow the [Code of Conduct](CODE_OF_CONDUCT.md).
 
    ```sh
    cargo install --locked cargo-nextest cargo-llvm-cov cargo-deny
+   cargo install --locked cargo-about --features cli
    uv tool install diff-cover
    ```
+
+   and [gitleaks](https://github.com/gitleaks/gitleaks) for the secret scan
+   (Fedora: `dnf install gitleaks`, macOS: `brew install gitleaks`, or a release binary).
 
 4. For PostgreSQL integration tests, have Docker or Podman running.
 
@@ -35,8 +39,8 @@ Run the app with `cargo run -p sextant`.
 1. Create a branch: `feat/…`, `fix/…`, `refactor/…`, `docs/…` or `chore/…`.
 2. Write tests alongside the code. A bug fix starts with a test that fails without the fix.
 3. Run **`cargo xtask ci`** before pushing. It runs what CI runs: formatting, clippy,
-   `cargo deny`, every test under coverage, and the coverage gates (80% for the workspace, for each
-   crate, and for the lines your PR changes).
+   `cargo deny`, the secret scan, the license notices, every test under coverage, and the coverage
+   gates (80% for the workspace, for each crate, and for the lines your PR changes).
 4. Use [Conventional Commits](https://www.conventionalcommits.org) for commit subjects:
    `feat(ui): add command palette`. They become the changelog, so write them for users.
 5. Open a PR and fill in the template. For user-facing changes, include the **UX note**: what

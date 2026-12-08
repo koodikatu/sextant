@@ -131,9 +131,13 @@ assertions: a test that only executes code to raise the coverage number is a def
 - `cargo llvm-cov` with all three coverage gates
 - `cargo deny check`: licenses must be compatible with MIT/Apache-2.0, plus security advisories,
   banned crates and allowed sources
+- `gitleaks`: no secrets anywhere in the git history
+- `cargo about`: third-party license notices can be generated for every dependency
 - Builds on macOS (arm64) and Linux (x86_64, aarch64)
 
-CI runs on **GitHub Actions** and is defined in `.github/workflows/`.
+CI runs on **GitHub Actions** and is defined in `.github/workflows/`. Security advisories are also
+checked daily, and Dependabot proposes dependency and Action updates weekly. Those PRs go through
+the same gates as any other.
 
 Every new dependency needs a one-line justification in the PR. Prefer well-maintained crates, and
 add nothing that `cargo deny` rejects.
