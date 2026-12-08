@@ -1,4 +1,4 @@
-//! Coverage gates: workspace total and per-crate minimums (CLAUDE.md §4).
+//! Coverage gates: workspace total and per-crate minimums (docs/development-rules.md §4).
 //!
 //! The diff-coverage gate (new and changed lines) is delegated to `diff-cover`.
 

@@ -1,4 +1,4 @@
-# cargo-deny configuration (CLAUDE.md §5). Run with `cargo xtask deny`.
+# cargo-deny configuration (docs/development-rules.md §5). Run with `cargo xtask deny`.
 
 [graph]
 all-features = true

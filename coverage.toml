@@ -1,4 +1,4 @@
-# Coverage gates (CLAUDE.md §4), enforced by `cargo xtask coverage`.
+# Coverage gates (docs/development-rules.md §4), enforced by `cargo xtask coverage`.
 #
 # Every exclusion needs a reason. Paths are relative to the workspace root; a path ending
 # in `/` excludes a whole directory.

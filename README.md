@@ -2,7 +2,7 @@
 
 A fast, modern, keyboard-first PostgreSQL client, built in Rust with [gpui](https://gpui.rs).
 
-> Status: early development. Nothing usable yet.
+> Status: early development, working toward [v0.1](ROADMAP.md). Nothing usable yet.
 
 ## Platforms
 
@@ -52,7 +52,17 @@ and start real servers in containers, so Docker or Podman must be running. The s
 from `SEXTANT_TEST_PG_VERSION`. The list of supported versions lives in
 `.github/postgres-versions.json`.
 
+## Contributing
+
+Contributions are welcome. Start with [`CONTRIBUTING.md`](CONTRIBUTING.md). The binding rules are in
+[`docs/development-rules.md`](docs/development-rules.md). Please report security issues as
+described in [`SECURITY.md`](SECURITY.md).
+
 ## License
 
 Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or [MIT license](LICENSE-MIT)
 at your option.
+
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in
+Sextant by you, as defined in the Apache-2.0 license, shall be dual licensed as above, without any
+additional terms or conditions.
