@@ -1,0 +1,26 @@
+name: Feature request
+description: Suggest an improvement or a new feature.
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Sextant aims to improve on existing database tools, not copy them. Please describe the
+        problem first; the solution can follow.
+  - type: textarea
+    id: problem
+    attributes:
+      label: The problem
+      description: What are you trying to do, and what gets in the way today?
+    validations:
+      required: true
+  - type: textarea
+    id: elsewhere
+    attributes:
+      label: How other tools handle it
+      description: Optional. What do DBeaver, psql or other clients do, and what's painful about it?
+  - type: textarea
+    id: proposal
+    attributes:
+      label: What you'd like
+      description: How should it work in Sextant? Keyboard-first ideas are especially welcome.

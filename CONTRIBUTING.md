@@ -1,0 +1,60 @@
+# Contributing to Sextant
+
+Thanks for your interest! Sextant is a keyboard-first PostgreSQL client. We want it fast, modern
+and intuitive, not a copy of existing tools.
+
+By participating you agree to follow the [Code of Conduct](CODE_OF_CONDUCT.md).
+
+## Before you start
+
+- **Bugs:** open an issue with the bug report template. Security issues go through
+  [`SECURITY.md`](SECURITY.md), never a public issue.
+- **Features:** open an issue first, so we can agree on the UX before you write code. Check
+  [`ROADMAP.md`](ROADMAP.md) to see what is in scope.
+- **Rules:** [`docs/development-rules.md`](docs/development-rules.md) is binding: architecture,
+  testing and coverage, security, and the definition of done. Please read it before a first PR.
+
+## Setup
+
+1. Install Rust with [rustup](https://rustup.rs). The pinned toolchain installs automatically.
+2. Linux only: run `scripts/install-linux-deps.sh` to install the system libraries.
+   macOS: `xcode-select --install`.
+3. Install the check tools:
+
+   ```sh
+   cargo install --locked cargo-nextest cargo-llvm-cov cargo-deny
+   uv tool install diff-cover
+   ```
+
+4. For PostgreSQL integration tests, have Docker or Podman running.
+
+Run the app with `cargo run -p sextant`.
+
+## Making a change
+
+1. Create a branch: `feat/…`, `fix/…`, `refactor/…`, `docs/…` or `chore/…`.
+2. Write tests alongside the code. A bug fix starts with a test that fails without the fix.
+3. Run **`cargo xtask ci`** before pushing. It runs what CI runs: formatting, clippy,
+   `cargo deny`, every test under coverage, and the coverage gates (80% for the workspace, for each
+   crate, and for the lines your PR changes).
+4. Use [Conventional Commits](https://www.conventionalcommits.org) for commit subjects:
+   `feat(ui): add command palette`. They become the changelog, so write them for users.
+5. Open a PR and fill in the template. For user-facing changes, include the **UX note**: what
+   other tools do, what's painful about it, and what Sextant does instead.
+
+A maintainer reviews and squash-merges once CI is green.
+
+## AI-assisted contributions
+
+Welcome. You are responsible for every line you submit, as if you wrote it by hand: understand it,
+test it, and make sure it follows the rules. Agents working in this repository follow
+[`AGENTS.md`](AGENTS.md).
+
+## License
+
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in
+Sextant by you, as defined in the Apache-2.0 license, shall be dual licensed as below, without any
+additional terms or conditions:
+
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
+- MIT license ([LICENSE-MIT](LICENSE-MIT))

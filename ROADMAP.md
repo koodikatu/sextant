@@ -1,0 +1,45 @@
+# Roadmap
+
+## v0.1: first working version
+
+The first public release. The repository becomes public when v0.1 ships.
+
+**Core**
+
+- **Connections:** create, edit and test connections. Passwords live in the OS keychain. TLS with
+  every `sslmode`. Environment tags (dev, staging, prod) with color, and a read-only mode.
+- **Schema browser:** databases, schemas, tables, views, columns, indexes, constraints, functions.
+  Loaded on a separate metadata connection, lazily and cancellably.
+- **SQL editor:** syntax highlighting, schema-aware autocomplete, running a statement, a selection
+  or a whole script, and actionable errors that jump to the error position.
+- **Results grid:** streaming, virtualized for 1M+ rows, with copy and type-aware rendering.
+- **Query cancellation** through a real PostgreSQL cancel request.
+- **Transactions:** auto-commit toggle, always-visible transaction state, and confirmation before
+  destructive statements on protected connections.
+- **Command palette** with rebindable shortcuts for every action.
+- **Light and dark themes**, following the system.
+
+**Also in v0.1**
+
+- **Inline row editing:** edit, insert and delete rows in the grid, with a preview of the
+  generated SQL before it runs.
+- **Export results** to CSV, JSON and SQL `INSERT` statements.
+- **Query history:** a searchable history of executed queries, plus saved queries.
+
+**Platforms:** macOS on Apple Silicon (`.dmg`, unsigned), and Linux x86_64 and aarch64 (`.deb`,
+`.rpm`).
+
+## Later
+
+Not in v0.1, in no particular order: SSH tunnels, signed and notarized macOS builds, data import,
+ER diagrams, a visual query builder, Flatpak, translations beyond English, and more database
+engines.
+
+## Before the repository becomes public
+
+- [ ] Quick trademark check for "Sextant" (USPTO, EUIPO) in the software class.
+- [ ] Add the conduct contact in `CODE_OF_CONDUCT.md`.
+- [ ] Enable **Private vulnerability reporting** in the repository settings (see `SECURITY.md`).
+- [ ] Protect `main`: require the **CI passed** check and pull requests.
+- [ ] README: screenshots and install instructions for the v0.1 packages.
+- [ ] Review the full history for anything private (`gitleaks` runs in CI, plus a manual read).
