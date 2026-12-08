@@ -85,6 +85,10 @@ Cargo workspace, Rust edition 2024. The toolchain is pinned in `rust-toolchain.t
   `panic!` or `todo!` outside tests. Clippy denies `unwrap_used` and `expect_used`; any local
   `#[allow]` needs a comment explaining why.
 - `#![forbid(unsafe_code)]` in every crate unless an ADR says otherwise.
+- **Colors and measurements come from the theme** (ADR 0006). Views read colors from the theme
+  tokens (`cx.tokens()`) and spacing, radii and sizes from `theme::scale`. Only
+  `crates/ui/src/theme/` builds colors from numbers; clippy rejects raw color constructors
+  everywhere else. Every token works in both themes, and its contrast is covered by a test.
 - **All user-visible text is translatable** (ADR 0004). UI code never contains user-facing string
   literals: text comes from the Fluent message catalog. Only English ships for now. Exceptions are
   the product name (`APP_NAME`), SQL, data from the database, and the text built into gpui-kit's

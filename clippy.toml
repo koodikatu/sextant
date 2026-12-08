@@ -2,3 +2,16 @@ allow-unwrap-in-tests = true
 allow-expect-in-tests = true
 allow-panic-in-tests = true
 allow-print-in-tests = true
+
+# Colors come from the theme tokens (ADR 0006). Only `crates/ui/src/theme/` builds them from numbers.
+disallowed-methods = [
+    { path = "gpui::rgb", reason = "take colors from the theme tokens (`cx.tokens()`, ADR 0006)" },
+    { path = "gpui::rgba", reason = "take colors from the theme tokens (`cx.tokens()`, ADR 0006)" },
+    { path = "gpui::hsla", reason = "take colors from the theme tokens (`cx.tokens()`, ADR 0006)" },
+    { path = "gpui::black", reason = "take colors from the theme tokens (`cx.tokens()`, ADR 0006)" },
+    { path = "gpui::white", reason = "take colors from the theme tokens (`cx.tokens()`, ADR 0006)" },
+    { path = "gpui::red", reason = "take colors from the theme tokens (`cx.tokens()`, ADR 0006)" },
+    { path = "gpui::green", reason = "take colors from the theme tokens (`cx.tokens()`, ADR 0006)" },
+    { path = "gpui::blue", reason = "take colors from the theme tokens (`cx.tokens()`, ADR 0006)" },
+    { path = "gpui::yellow", reason = "take colors from the theme tokens (`cx.tokens()`, ADR 0006)" },
+]

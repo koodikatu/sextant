@@ -2,11 +2,15 @@
 //!
 //! Keep behavior in models that can be tested headlessly; `render` only maps state to elements.
 
+pub mod theme;
+
 use gpui_kit::{
     AnyWindowHandle, App, Bounds, Context, Entity, FocusHandle, KeyBinding, SharedString, Task,
-    TitlebarOptions, Window, WindowBounds, WindowOptions, actions, div, prelude::*, px, rgb, size,
+    TitlebarOptions, Window, WindowBounds, WindowOptions, actions, div, prelude::*, px, size,
 };
 use sextant_core::APP_NAME;
+
+use crate::theme::ActiveTokens as _;
 
 actions!(
     sextant,
@@ -18,10 +22,11 @@ actions!(
     ]
 );
 
-/// Initializes gpui-kit, then registers global actions and the default keymap. Call once at
-/// startup, before opening a window.
+/// Initializes gpui-kit and the theme, then registers global actions and the default keymap.
+/// Call once at startup, before opening a window.
 pub fn init(cx: &mut App) {
     gpui_kit::init(cx);
+    theme::init(cx);
     cx.on_action(|_: &Quit, cx| cx.quit());
     // gpui resolves `secondary-` only for bindings loaded at runtime, so the static defaults name
     // the platform's main modifier: Command on macOS, Control elsewhere.
@@ -61,7 +66,8 @@ impl RootView {
 }
 
 impl Render for RootView {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let tokens = cx.tokens();
         div()
             .track_focus(&self.focus_handle)
             .on_action(|_: &CloseWindow, window, _| window.remove_window())
@@ -69,8 +75,8 @@ impl Render for RootView {
             .flex()
             .justify_center()
             .items_center()
-            .bg(rgb(0x1e1e2e))
-            .text_color(rgb(0xcdd6f4))
+            .bg(tokens.surface_canvas)
+            .text_color(tokens.text_primary)
             .text_xl()
             .child(self.title.clone())
     }
@@ -103,6 +109,7 @@ pub fn open_main_window(
 ) -> Task<gpui_kit::Result<(AnyWindowHandle, Entity<RootView>)>> {
     let options = main_window_options(cx);
     gpui_kit::open_window(options, cx, |window, cx| {
+        theme::follow_system(window, cx);
         cx.new(|cx| RootView::new(window, cx))
     })
 }

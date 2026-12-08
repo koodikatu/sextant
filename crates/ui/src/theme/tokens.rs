@@ -1,0 +1,568 @@
+//! The design tokens: every color the interface uses, derived from a [`Palette`].
+
+use super::{Appearance, Color, Palette};
+
+/// Every color the interface uses, named by its role.
+///
+/// Views take their colors from here (`cx.tokens()`), never from literals. The same names, with
+/// usage notes, are in the design system this module implements (ADR 0006).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Tokens {
+    /// Light or dark.
+    pub appearance: Appearance,
+
+    /// Window chrome: sidebar, tab bar, status bar.
+    pub surface_chrome: Color,
+    /// The area behind panes; it shows in the gaps between them.
+    pub surface_canvas: Color,
+    /// Content panes: SQL editor, results grid, forms.
+    pub surface_pane: Color,
+    /// Floating layers: command palette, menus, tooltips, dialogs.
+    pub surface_popover: Color,
+    /// Fill of secondary buttons and key hints. Carries `text_primary` only.
+    pub surface_raised: Color,
+
+    /// Default text and icons on every surface.
+    pub text_primary: Color,
+    /// Secondary text: labels, column headers, inactive tabs.
+    pub text_muted: Color,
+    /// Line numbers, placeholders, NULL. On pane, canvas and chrome only; not on popovers or
+    /// selected rows.
+    pub text_faint: Color,
+
+    /// Hairline dividers and pane outlines. Translucent; never the only sign of a control.
+    pub border_subtle: Color,
+    /// Outline of inputs: at least 3:1 on every surface.
+    pub border_strong: Color,
+    /// Keyboard focus: the outline of the focused pane and the ring around a focused control.
+    pub border_focus: Color,
+
+    /// Translucent overlay on a row or control under the pointer.
+    pub state_hover: Color,
+    /// Translucent overlay on the selected row, tab or tree item.
+    pub state_selected: Color,
+    /// Translucent fill behind selected text and a selected cell range.
+    pub state_selection: Color,
+
+    /// The one accent: primary button fill, links, the caret.
+    pub accent: Color,
+    /// Text and icons on an accent fill.
+    pub accent_contrast: Color,
+    /// Translucent tint behind an accent-colored label.
+    pub accent_soft: Color,
+
+    /// Success text and icons. Always shown with a word or an icon.
+    pub status_success: Color,
+    /// Translucent tint behind a success message.
+    pub status_success_soft: Color,
+    /// Warning text and icons. Always shown with a word or an icon.
+    pub status_warning: Color,
+    /// Translucent tint behind a warning message.
+    pub status_warning_soft: Color,
+    /// Error text and icons, and the fill of a destructive button.
+    pub status_danger: Color,
+    /// Translucent tint behind an error panel.
+    pub status_danger_soft: Color,
+    /// Text on a `status_danger` fill.
+    pub status_danger_contrast: Color,
+    /// Neutral notices and progress.
+    pub status_info: Color,
+
+    /// Development connections.
+    pub env_dev: Color,
+    /// Staging connections.
+    pub env_staging: Color,
+    /// Production connections.
+    pub env_prod: Color,
+    /// Connections with no environment set.
+    pub env_none: Color,
+
+    /// Auto-commit is on.
+    pub txn_auto: Color,
+    /// A transaction is open with nothing to commit yet.
+    pub txn_open: Color,
+    /// A transaction holds uncommitted changes.
+    pub txn_dirty: Color,
+
+    /// SQL keywords.
+    pub syntax_keyword: Color,
+    /// String literals.
+    pub syntax_string: Color,
+    /// Numeric literals.
+    pub syntax_number: Color,
+    /// Function names.
+    pub syntax_function: Color,
+    /// Type names and casts.
+    pub syntax_type: Color,
+    /// Comments.
+    pub syntax_comment: Color,
+    /// Operators and punctuation.
+    pub syntax_operator: Color,
+
+    /// Translucent overlay on every second row of the results grid.
+    pub grid_stripe: Color,
+    /// The NULL marker. In a selected or tinted cell use `text_muted` instead.
+    pub grid_null: Color,
+    /// Background of a cell with an unsaved edit.
+    pub grid_edited: Color,
+    /// Background of a row waiting to be inserted.
+    pub grid_added: Color,
+    /// Background of a row waiting to be deleted.
+    pub grid_deleted: Color,
+}
+
+/// The amounts that differ between dark and light themes. Opacities are bytes, 0 to 255.
+struct Recipe {
+    /// What surfaces are shaded towards to make canvas and chrome, and by how much.
+    shade: Color,
+    canvas: f32,
+    chrome: f32,
+    /// How far popovers and raised fills are lifted towards `lift`.
+    lift: Color,
+    popover: f32,
+    raised: f32,
+    /// The color of the translucent state overlays, and their opacities.
+    overlay: Color,
+    hover: u8,
+    selected: u8,
+    border: u8,
+    stripe: u8,
+    /// How far text and strong borders sit from the background towards the foreground.
+    muted: f32,
+    faint: f32,
+    border_strong: f32,
+    /// Opacities of the tints.
+    accent_soft: u8,
+    selection: u8,
+    status_soft: u8,
+    accent_contrast: Color,
+    danger_contrast: Color,
+}
+
+const DARK: Recipe = Recipe {
+    shade: Color::BLACK,
+    canvas: 0.16,
+    chrome: 0.32,
+    lift: Color::WHITE,
+    popover: 0.06,
+    raised: 0.09,
+    overlay: Color::WHITE,
+    hover: 0x0e,
+    selected: 0x17,
+    border: 0x18,
+    stripe: 0x06,
+    muted: 0.85,
+    faint: 0.56,
+    border_strong: 0.45,
+    accent_soft: 0x21,
+    selection: 0x4c,
+    status_soft: 0x1a,
+    accent_contrast: Color::rgb(0x0d_14_20),
+    danger_contrast: Color::rgb(0x1d_0c_08),
+};
+
+const LIGHT: Recipe = Recipe {
+    shade: Color::rgb(0xdd_e2_ea),
+    canvas: 0.40,
+    chrome: 0.80,
+    lift: Color::BLACK,
+    popover: 0.0,
+    raised: 0.035,
+    overlay: Color::BLACK,
+    hover: 0x0c,
+    selected: 0x12,
+    border: 0x17,
+    stripe: 0x05,
+    muted: 0.85,
+    faint: 0.72,
+    border_strong: 0.56,
+    accent_soft: 0x1a,
+    selection: 0x38,
+    status_soft: 0x17,
+    accent_contrast: Color::WHITE,
+    danger_contrast: Color::WHITE,
+};
+
+impl Tokens {
+    /// Derives every token from a palette.
+    pub fn derive(palette: &Palette) -> Self {
+        let recipe = match palette.appearance {
+            Appearance::Dark => &DARK,
+            Appearance::Light => &LIGHT,
+        };
+        let (background, foreground, hues) = (palette.background, palette.foreground, palette.hues);
+        let text_muted = background.mix(foreground, recipe.muted);
+        let text_faint = background.mix(foreground, recipe.faint);
+        let status_success_soft = hues.teal.with_alpha(recipe.status_soft);
+        let status_warning_soft = hues.amber.with_alpha(recipe.status_soft);
+        let status_danger_soft = hues.red.with_alpha(recipe.status_soft);
+
+        Self {
+            appearance: palette.appearance,
+
+            surface_chrome: background.mix(recipe.shade, recipe.chrome),
+            surface_canvas: background.mix(recipe.shade, recipe.canvas),
+            surface_pane: background,
+            surface_popover: background.mix(recipe.lift, recipe.popover),
+            surface_raised: background.mix(recipe.lift, recipe.raised),
+
+            text_primary: foreground,
+            text_muted,
+            text_faint,
+
+            border_subtle: recipe.overlay.with_alpha(recipe.border),
+            border_strong: background.mix(foreground, recipe.border_strong),
+            border_focus: hues.blue,
+
+            state_hover: recipe.overlay.with_alpha(recipe.hover),
+            state_selected: recipe.overlay.with_alpha(recipe.selected),
+            state_selection: hues.blue.with_alpha(recipe.selection),
+
+            accent: hues.blue,
+            accent_contrast: recipe.accent_contrast,
+            accent_soft: hues.blue.with_alpha(recipe.accent_soft),
+
+            status_success: hues.teal,
+            status_success_soft,
+            status_warning: hues.amber,
+            status_warning_soft,
+            status_danger: hues.red,
+            status_danger_soft,
+            status_danger_contrast: recipe.danger_contrast,
+            status_info: hues.blue,
+
+            env_dev: hues.teal,
+            env_staging: hues.amber,
+            env_prod: hues.red,
+            env_none: text_muted,
+
+            txn_auto: text_muted,
+            txn_open: hues.blue,
+            txn_dirty: hues.amber,
+
+            syntax_keyword: hues.violet,
+            syntax_string: hues.green,
+            syntax_number: hues.orange,
+            syntax_function: hues.cyan,
+            syntax_type: hues.amber,
+            syntax_comment: text_faint,
+            syntax_operator: text_muted,
+
+            grid_stripe: recipe.overlay.with_alpha(recipe.stripe),
+            grid_null: text_faint,
+            grid_edited: status_warning_soft,
+            grid_added: status_success_soft,
+            grid_deleted: status_danger_soft,
+        }
+    }
+
+    /// The surfaces text and controls can sit on, from chrome to raised fills.
+    pub fn surfaces(&self) -> [Color; 5] {
+        [
+            self.surface_chrome,
+            self.surface_canvas,
+            self.surface_pane,
+            self.surface_popover,
+            self.surface_raised,
+        ]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const THEMES: [(&str, Palette); 2] = [("night", Palette::NIGHT), ("day", Palette::DAY)];
+
+    /// WCAG 2 AA for body text.
+    const TEXT: f32 = 4.5;
+    /// WCAG 2 AA for control outlines, focus rings and icons.
+    const NON_TEXT: f32 = 3.0;
+
+    #[track_caller]
+    fn assert_contrast(theme: &str, what: &str, color: Color, ground: Color, at_least: f32) {
+        let ratio = color.contrast(ground);
+        assert!(
+            ratio >= at_least,
+            "{theme}: {what} {} on {} is {ratio:.2}:1, needs {at_least}:1",
+            color.to_hex(),
+            ground.to_hex(),
+        );
+    }
+
+    /// The grounds secondary text may sit on: chrome, canvas, pane and popover, each plain,
+    /// hovered and selected.
+    fn text_grounds(tokens: &Tokens) -> Vec<Color> {
+        let plain = &tokens.surfaces()[..4];
+        let mut grounds = plain.to_vec();
+        grounds.extend(plain.iter().map(|&ground| tokens.state_hover.over(ground)));
+        grounds.extend(
+            plain
+                .iter()
+                .map(|&ground| tokens.state_selected.over(ground)),
+        );
+        grounds
+    }
+
+    #[test]
+    fn the_derived_colors_match_the_design_system() {
+        let night = Tokens::derive(&Palette::NIGHT);
+        let day = Tokens::derive(&Palette::DAY);
+        let derived = |tokens: &Tokens| {
+            [
+                tokens.surface_chrome,
+                tokens.surface_canvas,
+                tokens.surface_pane,
+                tokens.surface_popover,
+                tokens.surface_raised,
+                tokens.text_muted,
+                tokens.text_faint,
+                tokens.border_subtle,
+                tokens.border_strong,
+                tokens.state_hover,
+                tokens.state_selected,
+                tokens.state_selection,
+                tokens.accent_soft,
+                tokens.status_success_soft,
+                tokens.status_warning_soft,
+                tokens.status_danger_soft,
+                tokens.grid_stripe,
+            ]
+            .map(Color::to_hex)
+        };
+        assert_eq!(
+            derived(&night),
+            [
+                "#0e1014ff",
+                "#111419ff",
+                "#14181eff",
+                "#22262cff",
+                "#292d32ff",
+                "#c8cbd1ff",
+                "#8b8e94ff",
+                "#ffffff18",
+                "#73777dff",
+                "#ffffff0e",
+                "#ffffff17",
+                "#7aaef54c",
+                "#7aaef521",
+                "#4fc7a21a",
+                "#e2b45a1a",
+                "#f284721a",
+                "#ffffff06",
+            ]
+        );
+        assert_eq!(
+            derived(&day),
+            [
+                "#e4e8eeff",
+                "#f1f3f7ff",
+                "#ffffffff",
+                "#ffffffff",
+                "#f6f6f6ff",
+                "#3e4147ff",
+                "#5c5e63ff",
+                "#00000017",
+                "#808286ff",
+                "#0000000c",
+                "#00000012",
+                "#1d57c038",
+                "#1d57c01a",
+                "#096b5117",
+                "#82550017",
+                "#ad311c17",
+                "#00000005",
+            ]
+        );
+    }
+
+    #[test]
+    fn roles_point_at_the_intended_hues() {
+        for (_, palette) in THEMES {
+            let tokens = Tokens::derive(&palette);
+            let hues = palette.hues;
+            assert_eq!(tokens.appearance, palette.appearance);
+            assert_eq!(tokens.text_primary, palette.foreground);
+            assert_eq!(
+                [
+                    tokens.accent,
+                    tokens.border_focus,
+                    tokens.status_info,
+                    tokens.txn_open
+                ],
+                [hues.blue; 4]
+            );
+            assert_eq!([tokens.status_success, tokens.env_dev], [hues.teal; 2]);
+            assert_eq!(
+                [
+                    tokens.status_warning,
+                    tokens.env_staging,
+                    tokens.txn_dirty,
+                    tokens.syntax_type
+                ],
+                [hues.amber; 4]
+            );
+            assert_eq!([tokens.status_danger, tokens.env_prod], [hues.red; 2]);
+            assert_eq!(
+                [
+                    tokens.syntax_keyword,
+                    tokens.syntax_string,
+                    tokens.syntax_number,
+                    tokens.syntax_function
+                ],
+                [hues.violet, hues.green, hues.orange, hues.cyan]
+            );
+            assert_eq!(
+                [tokens.env_none, tokens.txn_auto, tokens.syntax_operator],
+                [tokens.text_muted; 3]
+            );
+            assert_eq!(
+                [tokens.grid_null, tokens.syntax_comment],
+                [tokens.text_faint; 2]
+            );
+            assert_eq!(
+                [tokens.grid_added, tokens.grid_edited, tokens.grid_deleted],
+                [
+                    tokens.status_success_soft,
+                    tokens.status_warning_soft,
+                    tokens.status_danger_soft
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn text_is_readable_on_every_ground_it_may_sit_on() {
+        for (theme, palette) in THEMES {
+            let tokens = Tokens::derive(&palette);
+            let grounds = text_grounds(&tokens);
+
+            for &ground in &grounds {
+                assert_contrast(theme, "text_muted", tokens.text_muted, ground, TEXT);
+            }
+            let raised = tokens.surface_raised;
+            for ground in grounds
+                .iter()
+                .copied()
+                .chain([raised, tokens.state_hover.over(raised)])
+            {
+                assert_contrast(theme, "text_primary", tokens.text_primary, ground, TEXT);
+            }
+            // Faint text is limited to chrome, canvas and pane, plain or hovered.
+            for &surface in &tokens.surfaces()[..3] {
+                for ground in [surface, tokens.state_hover.over(surface)] {
+                    assert_contrast(theme, "text_faint", tokens.text_faint, ground, TEXT);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn every_hue_reads_as_text() {
+        for (theme, palette) in THEMES {
+            let tokens = Tokens::derive(&palette);
+            let hues = palette.hues;
+            let named = [
+                ("blue", hues.blue),
+                ("teal", hues.teal),
+                ("green", hues.green),
+                ("amber", hues.amber),
+                ("orange", hues.orange),
+                ("red", hues.red),
+                ("violet", hues.violet),
+                ("cyan", hues.cyan),
+            ];
+            for ground in text_grounds(&tokens) {
+                for (name, hue) in named {
+                    assert_contrast(theme, name, hue, ground, TEXT);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fills_carry_their_text() {
+        for (theme, palette) in THEMES {
+            let tokens = Tokens::derive(&palette);
+            assert_contrast(
+                theme,
+                "accent_contrast",
+                tokens.accent_contrast,
+                tokens.accent,
+                TEXT,
+            );
+            assert_contrast(
+                theme,
+                "status_danger_contrast",
+                tokens.status_danger_contrast,
+                tokens.status_danger,
+                TEXT,
+            );
+            let tints = [
+                ("success", tokens.status_success, tokens.status_success_soft),
+                ("warning", tokens.status_warning, tokens.status_warning_soft),
+                ("danger", tokens.status_danger, tokens.status_danger_soft),
+                ("accent", tokens.accent, tokens.accent_soft),
+            ];
+            for surface in tokens.surfaces() {
+                for (name, text, tint) in tints {
+                    let fill = tint.over(surface);
+                    assert_contrast(theme, name, text, fill, TEXT);
+                    assert_contrast(
+                        theme,
+                        "text_primary on a tint",
+                        tokens.text_primary,
+                        fill,
+                        TEXT,
+                    );
+                }
+                let selection = tokens.state_selection.over(surface);
+                assert_contrast(
+                    theme,
+                    "text_primary on selection",
+                    tokens.text_primary,
+                    selection,
+                    TEXT,
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn outlines_and_focus_are_visible_on_every_surface() {
+        for (theme, palette) in THEMES {
+            let tokens = Tokens::derive(&palette);
+            for surface in tokens.surfaces() {
+                assert_contrast(
+                    theme,
+                    "border_strong",
+                    tokens.border_strong,
+                    surface,
+                    NON_TEXT,
+                );
+                assert_contrast(
+                    theme,
+                    "border_focus",
+                    tokens.border_focus,
+                    surface,
+                    NON_TEXT,
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn surfaces_step_away_from_the_pane() {
+        let night = Tokens::derive(&Palette::NIGHT);
+        assert!(night.surface_chrome.luminance() < night.surface_canvas.luminance());
+        assert!(night.surface_canvas.luminance() < night.surface_pane.luminance());
+        assert!(night.surface_pane.luminance() < night.surface_popover.luminance());
+        assert!(night.surface_popover.luminance() < night.surface_raised.luminance());
+
+        let day = Tokens::derive(&Palette::DAY);
+        assert!(day.surface_chrome.luminance() < day.surface_canvas.luminance());
+        assert!(day.surface_canvas.luminance() < day.surface_pane.luminance());
+        assert_eq!(day.surface_popover, day.surface_pane);
+        assert!(day.surface_raised.luminance() < day.surface_pane.luminance());
+    }
+}
