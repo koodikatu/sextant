@@ -1,0 +1,14 @@
+# Coverage gates (CLAUDE.md §4), enforced by `cargo xtask coverage`.
+#
+# Every exclusion needs a reason. Paths are relative to the workspace root; a path ending
+# in `/` excludes a whole directory.
+
+min_line_percent = 80.0
+
+[[exclude]]
+path = "crates/app/src/main.rs"
+reason = "Binary bootstrap: starts the native event loop, which can't run headlessly. Kept to wiring only; logic lives in tested crates."
+
+[[exclude]]
+path = "xtask/"
+reason = "Developer tooling, not shipped to users."

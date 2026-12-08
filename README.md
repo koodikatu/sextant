@@ -15,19 +15,8 @@ The Rust toolchain is pinned in `rust-toolchain.toml`; `rustup` installs it auto
 
 ### Linux system packages
 
-Fedora:
-
-```sh
-sudo dnf install gcc libxkbcommon-devel libxkbcommon-x11-devel wayland-devel libxcb-devel \
-  fontconfig-devel freetype-devel vulkan-loader openssl-devel
-```
-
-Debian:
-
-```sh
-sudo apt install build-essential libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
-  libxcb1-dev libfontconfig-dev libfreetype-dev libvulkan1 libssl-dev
-```
+`scripts/install-linux-deps.sh` installs them on Debian/Ubuntu (`apt`) and Fedora (`dnf`). CI uses
+the same script.
 
 ### macOS
 
@@ -39,14 +28,29 @@ Install the Xcode command line tools: `xcode-select --install`.
 cargo run -p rustdb
 ```
 
-## Testing
+## Checks
+
+`cargo xtask ci` runs what CI runs: formatting, clippy, `cargo deny`, every test under coverage,
+and the three coverage gates (workspace, per crate, and new lines versus `origin/main`).
+
+It needs these tools:
 
 ```sh
-cargo nextest run --workspace
+cargo install --locked cargo-nextest cargo-llvm-cov cargo-deny
+uv tool install diff-cover
 ```
 
-PostgreSQL integration tests start real servers in containers, so Docker or Podman must be
-running. See `CLAUDE.md` for the testing and coverage rules.
+Other tasks: `cargo xtask fmt | clippy | deny | test [--no-pg|--pg-only] | coverage [--base <ref>]`.
+
+CI additionally builds and tests on Linux aarch64 and macOS arm64, and runs the PostgreSQL
+integration tests against every supported major version.
+
+### PostgreSQL integration tests
+
+Integration tests live in test binaries named `pg_*` (for example `crates/pg/tests/pg_query.rs`)
+and start real servers in containers, so Docker or Podman must be running. The server version comes
+from `RUSTDB_TEST_PG_VERSION`. The list of supported versions lives in
+`.github/postgres-versions.json`.
 
 ## License
 

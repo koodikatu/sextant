@@ -16,7 +16,7 @@ the PR. Don't quietly work around a rule.
 ## 1. Scope and platforms
 
 - **Database:** PostgreSQL. Support every major version the PostgreSQL project still supports
-  (see postgresql.org/support/versioning). The CI test matrix defines that list in a single place
+  (see postgresql.org/support/versioning). The list lives in `.github/postgres-versions.json`
   and is updated when a version reaches end of life or a new major is released.
 - **Operating systems:**
   - macOS: Apple Silicon, current and previous major macOS release. Ship as a `.dmg`. Code
@@ -78,7 +78,7 @@ Cargo workspace, Rust edition 2024. The toolchain is pinned in `rust-toolchain.t
 - Pin gpui to an exact version. Upgrading gpui is its own PR.
 - Patched third-party crates live in `third_party/`, wired in with `[patch.crates-io]`. Each one is
   documented in `third_party/README.md` with the reason it exists and when it can be removed.
-- Errors: `thiserror` in library crates, `anyhow` only in `crates/app`. No `unwrap`, `expect`,
+- Errors: `thiserror` in library crates, `anyhow` only in binaries (`crates/app`, `xtask`). No `unwrap`, `expect`,
   `panic!` or `todo!` outside tests. Clippy denies `unwrap_used` and `expect_used`; any local
   `#[allow]` needs a comment explaining why.
 - `#![forbid(unsafe_code)]` in every crate unless an ADR says otherwise.
