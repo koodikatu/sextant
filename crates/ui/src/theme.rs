@@ -68,6 +68,7 @@ pub(crate) fn follow_system(window: &mut Window, cx: &mut App) {
 }
 
 fn apply_appearance(appearance: WindowAppearance, cx: &mut App) {
+    tracing::debug!(?appearance, "following the system appearance");
     Theme::change(appearance, None, cx);
 }
 
