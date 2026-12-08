@@ -8,7 +8,7 @@ macro_rules! platforms {
             #[cfg(any($(target_os = $platform),*))]
             pub use self::$module::*;
 
-            // RustDB patch: libc >= 0.2.190 dropped `ENOATTR` on Linux/Android, where it was
+            // Sextant patch: libc >= 0.2.190 dropped `ENOATTR` on Linux/Android, where it was
             // always an alias for `ENODATA`. See third_party/README.md.
             #[cfg(all(any($(target_os = $platform),*), any(target_os = "linux", target_os = "android")))]
             pub const ENOATTR: ::libc::c_int = ::libc::ENODATA;

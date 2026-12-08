@@ -1,10 +1,10 @@
-# RustDB: project rules
+# Sextant: project rules
 
-RustDB is a fast, modern, keyboard-first database client written in Rust with gpui. It is inspired by
+Sextant is a fast, modern, keyboard-first database client written in Rust with gpui. It is inspired by
 DBeaver, but it is **not a clone**: we keep what DBeaver does well and fix what is slow, cluttered or
 hard to discover. Phase 1 supports **PostgreSQL only**.
 
-> Naming: the product is **RustDB**. The name is defined once, as `rustdb_core::APP_NAME`; use that
+> Naming: the product is **Sextant**. The name is defined once, as `sextant_core::APP_NAME`; use that
 > constant everywhere else. "DBeaver" is a trademark: never use it in the app name, binary, bundle ID,
 > icons or UI text.
 

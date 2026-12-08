@@ -21,7 +21,7 @@ Options considered:
 
 ## Decision
 
-Use `tokio-postgres` (MIT OR Apache-2.0) inside `rustdb-pg`, running on a Tokio runtime owned by
+Use `tokio-postgres` (MIT OR Apache-2.0) inside `sextant-pg`, running on a Tokio runtime owned by
 that crate. Results are handed to the UI over channels; gpui's executors never await Tokio futures
 directly.
 
@@ -29,4 +29,4 @@ directly.
 
 - We implement our own decoding for types `tokio-postgres` doesn't cover, falling back to the
   text representation for unknown types.
-- `rustdb-pg` is the only crate that depends on Tokio.
+- `sextant-pg` is the only crate that depends on Tokio.

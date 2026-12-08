@@ -1,4 +1,4 @@
-//! RustDB's user interface: gpui views, components, theme and keymap.
+//! Sextant's user interface: gpui views, components, theme and keymap.
 //!
 //! Keep behavior in models that can be tested headlessly; `render` only maps state to elements.
 
@@ -6,10 +6,10 @@ use gpui::{
     App, Bounds, Context, FocusHandle, KeyBinding, SharedString, TitlebarOptions, Window,
     WindowBounds, WindowHandle, WindowOptions, actions, div, prelude::*, px, rgb, size,
 };
-use rustdb_core::APP_NAME;
+use sextant_core::APP_NAME;
 
 actions!(
-    rustdb,
+    sextant,
     [
         /// Quit the application.
         Quit,
@@ -27,7 +27,7 @@ pub fn init(cx: &mut App) {
     ]);
 }
 
-/// The root view of a RustDB window.
+/// The root view of a Sextant window.
 pub struct RootView {
     title: SharedString,
     focus_handle: FocusHandle,
@@ -107,18 +107,18 @@ mod tests {
         let title = handle
             .read_with(cx, |view, _| view.title().clone())
             .unwrap();
-        assert_eq!(title.as_ref(), "RustDB");
+        assert_eq!(title.as_ref(), "Sextant");
 
         let mut vcx = VisualTestContext::from_window(handle.into(), cx);
-        assert_eq!(vcx.window_title().as_deref(), Some("RustDB"));
+        assert_eq!(vcx.window_title().as_deref(), Some("Sextant"));
     }
 
     #[gpui::test]
     fn main_window_options_use_app_name(cx: &mut TestAppContext) {
         let options = cx.update(|cx| main_window_options(cx));
         let title = options.titlebar.and_then(|t| t.title).map(String::from);
-        assert_eq!(title.as_deref(), Some("RustDB"));
-        assert_eq!(options.app_id.as_deref(), Some("rustdb"));
+        assert_eq!(title.as_deref(), Some("Sextant"));
+        assert_eq!(options.app_id.as_deref(), Some("sextant"));
     }
 
     #[gpui::test]

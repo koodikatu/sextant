@@ -113,7 +113,7 @@ jobs:
         pg: ${{ fromJSON(needs.postgres-versions.outputs.versions) }}
     runs-on: ubuntu-24.04
     env:
-      RUSTDB_TEST_PG_VERSION: ${{ matrix.pg }}
+      SEXTANT_TEST_PG_VERSION: ${{ matrix.pg }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: ./scripts/install-linux-deps.sh

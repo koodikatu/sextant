@@ -1,4 +1,4 @@
-//! RustDB developer tooling. `cargo xtask ci` runs exactly what CI runs.
+//! Sextant developer tooling. `cargo xtask ci` runs exactly what CI runs.
 //!
 //! ```text
 //! cargo xtask ci [--base <ref>]        fmt, clippy, deny, tests with coverage, all coverage gates
@@ -10,7 +10,7 @@
 //! ```
 //!
 //! PostgreSQL integration tests live in test binaries named `pg_*` (for example
-//! `crates/pg/tests/pg_query.rs`). They read `RUSTDB_TEST_PG_VERSION` to pick the server image.
+//! `crates/pg/tests/pg_query.rs`). They read `SEXTANT_TEST_PG_VERSION` to pick the server image.
 
 // A command-line tool reports to the terminal.
 #![allow(clippy::print_stdout, clippy::print_stderr)]
