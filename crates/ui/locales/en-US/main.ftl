@@ -135,6 +135,11 @@ command-add-cursor-above = Add cursor above
 command-add-cursor-below = Add cursor below
 command-indent = Indent
 command-outdent = Outdent
+# Opens the autocomplete list at the cursor, without typing anything.
+command-show-completions = Show suggestions
+# Loads the schema that autocomplete suggests tables, columns and functions from again, after
+# the database changed.
+command-refresh-completions = Refresh autocomplete
 
 ## SQL editor
 
@@ -152,6 +157,24 @@ sql-editor-open-failed = { $file } could not be opened
 sql-editor-save-failed = { $file } could not be saved
 # Shown under the open error when the file isn't UTF-8 text.
 sql-editor-not-utf8 = The file is not UTF-8 text, the only encoding the editor reads.
+
+## Autocomplete: what each suggestion is, shown next to its name in the list
+
+completion-kind-keyword = keyword
+completion-kind-schema = schema
+completion-kind-table = table
+completion-kind-foreign-table = foreign table
+completion-kind-view = view
+completion-kind-materialized-view = materialized view
+# A query named in the statement's WITH clause (a common table expression).
+completion-kind-cte = WITH query
+# A table's alias, or a table's name, to qualify a column with: "o" in "FROM orders o".
+completion-kind-alias = alias
+completion-kind-column = column
+completion-kind-function = function
+completion-kind-aggregate = aggregate
+completion-kind-window-function = window function
+completion-kind-procedure = procedure
 
 ## Status bar: the line at the bottom of the window that shows the active tab's connection
 

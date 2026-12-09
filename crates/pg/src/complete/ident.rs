@@ -233,10 +233,8 @@ fn unquote(token: &str) -> String {
     let mut name = String::with_capacity(inner.len());
     let mut chars = inner.chars().peekable();
     while let Some(c) = chars.next() {
-        if c == '"' {
-            if chars.next_if_eq(&'"').is_none() {
-                break;
-            }
+        if c == '"' && chars.next_if_eq(&'"').is_none() {
+            break;
         }
         name.push(c);
     }

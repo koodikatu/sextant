@@ -264,6 +264,36 @@ impl SchemaIndex {
         self.schemas.len()
     }
 
+    /// The OIDs of the schemas whose objects are loaded, in the order the database lists them.
+    pub fn loaded_schemas(&self) -> Vec<Oid> {
+        self.schemas
+            .iter()
+            .filter(|entry| entry.objects.is_some())
+            .map(|entry| entry.oid)
+            .collect()
+    }
+
+    /// The OIDs of the relations whose columns are loaded and that the loaded objects still
+    /// list, in OID order.
+    pub fn loaded_columns(&self) -> Vec<Oid> {
+        let mut oids: Vec<Oid> = self
+            .columns
+            .keys()
+            .copied()
+            .filter(|&oid| self.has_relation(oid))
+            .collect();
+        oids.sort_unstable_by_key(|oid| oid.0);
+        oids
+    }
+
+    /// Whether the loaded objects list a relation with OID `relation`.
+    pub fn has_relation(&self, relation: Oid) -> bool {
+        self.schemas
+            .iter()
+            .filter_map(|entry| entry.objects.as_ref())
+            .any(|objects| objects.relations.iter().any(|entry| entry.oid == relation))
+    }
+
     fn schema(&self, name: &str) -> Option<&SchemaEntry> {
         self.schemas.iter().find(|entry| entry.name == name)
     }

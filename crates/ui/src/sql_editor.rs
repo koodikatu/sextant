@@ -9,10 +9,16 @@
 //! A [`SqlEditor`] knows whether its text differs from what was last opened or saved, and the
 //! workspace shows that on its tab and asks before closing it. Files are read and written off
 //! the UI thread.
+//!
+//! An editor works on one saved connection, which a new editor takes from the active tab.
+//! Completion suggests key words, schemas, tables, columns and functions from that
+//! connection's schema ([`completion`]).
 
 mod comment;
+pub mod completion;
 mod highlight;
 
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -20,9 +26,9 @@ use std::sync::{Arc, Mutex};
 
 use gpui_kit::base::input::language_config::LanguageConfig;
 use gpui_kit::base::input::{
-    AddCursorAbove, AddCursorBelow, AutoClosingPair, BracketPair, Copy, Cut, EditorState, Indent,
-    InputEvent, Outdent, Paste, Redo, Replace, Rope, Search, SelectAll, SyntaxContext, Undo,
-    set_language_config,
+    AddCursorAbove, AddCursorBelow, AutoClosingPair, BracketPair, Copy, Cut, EditorState, Enter,
+    Indent, IndentInline, InputEvent, Outdent, Paste, Redo, Replace, Rope, Search, SelectAll,
+    ShowCompletions, SyntaxContext, Undo, set_language_config,
 };
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::input::Editor;
@@ -31,12 +37,14 @@ use gpui_kit::{
     App, AppContext as _, Context, Entity, FocusHandle, Focusable, Global, PathPromptOptions,
     Pixels, SharedString, Subscription, Task, Window, actions, div, prelude::*, px,
 };
+use sextant_core::connection::ProfileId;
 use sextant_store::script::{self, Encoding, ReadError, Script};
 
 pub use highlight::{Highlight, LANGUAGE, SqlHighlighter};
 
 use crate::commands::{self, CommandSpec};
 use crate::settings;
+use crate::theme::scale;
 use crate::workspace::{self, TabItem, Workspace};
 
 /// The key context of a SQL editor. Its bindings apply while focus is in the editor.
@@ -63,6 +71,9 @@ actions!(
         /// Comment out the lines the selections touch, or uncomment them when they all are
         /// comments.
         ToggleComment,
+        /// Load the schema that autocompletion suggests from again, from the editor's
+        /// connection.
+        RefreshCompletions,
     ]
 );
 
@@ -107,6 +118,14 @@ pub(crate) fn init(cx: &mut App) {
                 crate::t!(cx, "command-toggle-comment")
             }))
             .default_keys(&["secondary-/"]),
+            editor(CommandSpec::new(ShowCompletions, |cx| {
+                crate::t!(cx, "command-show-completions")
+            }))
+            .default_keys(&["ctrl-space"]),
+            editor(CommandSpec::new(RefreshCompletions, |cx| {
+                crate::t!(cx, "command-refresh-completions")
+            }))
+            .default_keys(&["f5"]),
             // gpui-kit's editing actions. Registering them puts them in the palette and lets the
             // keymap file rebind them; these defaults replace gpui-kit's own.
             input(CommandSpec::new(Undo, |cx| crate::t!(cx, "command-undo")))
@@ -148,6 +167,7 @@ pub(crate) fn init(cx: &mut App) {
             .default_keys(&["secondary-["]),
         ],
     );
+    completion::init(cx);
 }
 
 /// How many untitled editors have been opened, to number the next one.
@@ -198,6 +218,10 @@ pub struct SqlEditor {
     saves: Arc<Saves>,
     /// The size of the text, from the `editor.font_size` setting.
     font_size: Pixels,
+    /// The saved connection the script works on.
+    connection: Option<ProfileId>,
+    /// The same, for the completion provider, which can't read the editor while it updates.
+    completion_connection: Rc<RefCell<Option<ProfileId>>>,
     _changes: Subscription,
     _settings: Subscription,
 }
@@ -230,9 +254,15 @@ impl SqlEditor {
     ) -> Self {
         let encoding = script.encoding();
         let text = script.into_text();
+        let completion_connection = Rc::new(RefCell::new(None));
+        let provider = completion::SqlCompletions::new(completion_connection.clone());
         let editor = cx.new(|cx| {
             let mut state = EditorState::new(window, cx).language(LANGUAGE);
             state.set_highlighter_factory(Rc::new(|_| Some(Box::new(SqlHighlighter::new()))), cx);
+            let lsp = state.lsp_mut();
+            lsp.completion_provider = Some(Rc::new(provider));
+            lsp.set_completion_highlighter(Rc::new(completion::matched_ranges));
+            lsp.completion_menu.max_width = scale::SIZE_COMPLETION_MENU;
             state.set_value(text, window, cx);
             state
         });
@@ -259,6 +289,8 @@ impl SqlEditor {
             dirty: false,
             saves: Arc::default(),
             font_size: font_size(cx),
+            connection: None,
+            completion_connection,
             _changes: changes,
             _settings: settings,
         }
@@ -272,6 +304,51 @@ impl SqlEditor {
     /// The editing state: the text, the selections and the undo history.
     pub fn editor(&self) -> &Entity<EditorState> {
         &self.editor
+    }
+
+    /// The saved connection the script works on, if it has one.
+    pub fn connection(&self) -> Option<&ProfileId> {
+        self.connection.as_ref()
+    }
+
+    /// Makes the script work on the saved connection `connection`, or on none. Completion
+    /// starts loading that connection's schema if it is open.
+    pub fn set_connection(&mut self, connection: Option<ProfileId>, cx: &mut Context<Self>) {
+        if self.connection != connection {
+            if let Some(id) = &connection {
+                completion::schema_cache(id, cx);
+            }
+            self.connection.clone_from(&connection);
+            *self.completion_connection.borrow_mut() = connection;
+            cx.notify();
+        }
+    }
+
+    /// Loads the schema that completion suggests from again, from the editor's connection.
+    pub fn refresh_completions(&mut self, cx: &mut Context<Self>) {
+        if let Some(id) = &self.connection {
+            completion::schema_cache(id, cx).update(cx, |cache, cx| cache.refresh(cx));
+        }
+    }
+
+    /// Whether the completion popup is open.
+    pub fn is_completing(&self, cx: &App) -> bool {
+        self.editor.read(cx).completion_menu_state().open
+    }
+
+    /// Accepts the suggestion selected in the completion popup; false if it isn't open.
+    fn accept_completion(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !self.is_completing(cx) {
+            return false;
+        }
+        let accept = Box::new(Enter {
+            secondary: false,
+            shift: false,
+        });
+        self.editor.update(cx, |state, cx| {
+            state.route_overlay_action(accept, window, cx);
+        });
+        true
     }
 
     /// The script's text.
@@ -419,6 +496,10 @@ impl TabItem for SqlEditor {
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Task<bool> {
         SqlEditor::save(self, window, cx)
     }
+
+    fn connection(&self, _: &App) -> Option<ProfileId> {
+        self.connection.clone()
+    }
 }
 
 impl Render for SqlEditor {
@@ -435,6 +516,21 @@ impl Render for SqlEditor {
             }))
             .on_action(cx.listener(|this, _: &ToggleComment, window, cx| {
                 this.toggle_comment(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &RefreshCompletions, _, cx| {
+                this.refresh_completions(cx);
+            }))
+            // While the completion popup is open, Enter and Tab accept the suggestion. The popup
+            // would let Enter go on to the text as a line break; this stops it.
+            .capture_action(cx.listener(|this, action: &Enter, window, cx| {
+                if !action.secondary && this.accept_completion(window, cx) {
+                    cx.stop_propagation();
+                }
+            }))
+            .capture_action(cx.listener(|this, _: &IndentInline, window, cx| {
+                if this.accept_completion(window, cx) {
+                    cx.stop_propagation();
+                }
             }))
             .child(
                 Editor::new(&self.editor)
@@ -477,7 +573,12 @@ pub(crate) fn new_editor(
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) -> Entity<SqlEditor> {
-    let editor = cx.new(|cx| SqlEditor::new(window, cx));
+    let connection = workspace.active_connection(cx);
+    let editor = cx.new(|cx| {
+        let mut editor = SqlEditor::new(window, cx);
+        editor.set_connection(connection, cx);
+        editor
+    });
     workspace.open_tab(editor.clone(), window, cx);
     editor
 }
@@ -528,7 +629,12 @@ pub fn open_file(path: PathBuf, window: &mut Window, cx: &mut Context<Workspace>
                 match script {
                     Ok(script) => {
                         remember_directory(&file, cx);
-                        let editor = cx.new(|cx| SqlEditor::for_file(file, script, window, cx));
+                        let connection = workspace.active_connection(cx);
+                        let editor = cx.new(|cx| {
+                            let mut editor = SqlEditor::for_file(file, script, window, cx);
+                            editor.set_connection(connection, cx);
+                            editor
+                        });
                         workspace.open_tab(editor, window, cx);
                     }
                     Err(err) => {

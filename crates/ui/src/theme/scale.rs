@@ -68,6 +68,8 @@ pub const SIZE_RESIZE_STEP: Pixels = px(32.);
 pub const SIZE_PALETTE_WIDTH: Pixels = px(560.);
 /// Tallest the command palette's list grows before it scrolls.
 pub const SIZE_PALETTE_LIST: Pixels = px(360.);
+/// The widest the SQL editor's completion popup gets: names, their kind and type.
+pub const SIZE_COMPLETION_MENU: Pixels = px(480.);
 
 /// Width of the connection form.
 pub const SIZE_DIALOG_FORM: Pixels = px(600.);

@@ -459,6 +459,29 @@ fn schemas_keep_their_objects_across_a_reload_of_the_list() {
 }
 
 #[test]
+fn what_was_loaded_is_listed_so_it_can_load_again() {
+    let mut index = index();
+    assert_eq!(
+        index.loaded_schemas(),
+        [Oid(CATALOG), Oid(PUBLIC), Oid(SALES)]
+    );
+    let mut columns = vec![Oid(CUSTOMERS), Oid(ORDER_ITEMS), Oid(ORDERS), Oid(INVOICES)];
+    columns.sort_unstable_by_key(|oid| oid.0);
+    assert_eq!(index.loaded_columns(), columns);
+    assert!(index.has_relation(Oid(INVOICES)));
+    // Once `sales` is renamed, its objects aren't loaded, and so neither are the columns of its
+    // tables.
+    index.set_schemas(&[
+        schema(CATALOG, "pg_catalog"),
+        schema(PUBLIC, "public"),
+        schema(SALES, "renamed"),
+    ]);
+    assert_eq!(index.loaded_schemas(), [Oid(CATALOG), Oid(PUBLIC)]);
+    assert!(!index.has_relation(Oid(INVOICES)));
+    assert!(!index.loaded_columns().contains(&Oid(INVOICES)));
+}
+
+#[test]
 fn overloads_are_one_function() {
     let objects = &index();
     let catalog = objects
