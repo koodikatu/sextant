@@ -42,13 +42,17 @@ pub use resize_mode::{RESIZE_MODE_TIMEOUT, ResizeModeKey};
 pub use tabs::TabSet;
 
 use crate::commands::{self, CommandSpec};
+use crate::connections::ConnectionTabEvent;
 use crate::connections::{
     self, ConnectionFailure, ConnectionList, ConnectionManager, ConnectionTab, ManagerEvent,
     SessionState,
 };
 use crate::palette::CommandPalette;
+use crate::schema_browser::go_to::{self, GoToObject as GoToObjectDialog, Target};
+use crate::schema_browser::{GoToObject, SchemaBrowser};
 use crate::settings::{self, OpenSettings, SettingsView};
 use crate::theme::{ActiveTokens as _, scale};
+use sextant_core::schema::SchemaObject;
 
 /// The key context of the workspace. Its bindings apply wherever focus is in the main window.
 pub const KEY_CONTEXT: &str = "Workspace";
@@ -261,8 +265,12 @@ pub struct Workspace {
     initial_results_height: Pixels,
     /// The saved connections, in the sidebar.
     connection_list: Entity<ConnectionList>,
-    /// The tab of each opened connection, while it is open.
-    connection_tabs: HashMap<ProfileId, WeakEntity<ConnectionTab>>,
+    /// The tab of each opened connection, while it is open, and the subscription to its events.
+    connection_tabs: HashMap<ProfileId, (WeakEntity<ConnectionTab>, Subscription)>,
+    /// "Go to object", while it is open.
+    go_to: Option<WeakEntity<GoToObjectDialog>>,
+    /// The last table or view whose data was asked for, and the query that reads it.
+    last_open_data: Option<(ProfileId, String)>,
     _subscriptions: Vec<Subscription>,
     _resize_mode_keys: Subscription,
 }
@@ -335,6 +343,8 @@ impl Workspace {
             initial_results_height: panel_pixels(saved.results_height),
             connection_list: cx.new(|cx| ConnectionList::new(window, cx)),
             connection_tabs: HashMap::new(),
+            go_to: None,
+            last_open_data: None,
             _subscriptions: subscriptions,
             _resize_mode_keys: resize_mode_keys,
         };
@@ -735,7 +745,9 @@ impl Workspace {
 
     /// The tab of the connection `id`, while it is open.
     pub fn connection_tab(&self, id: &ProfileId) -> Option<Entity<ConnectionTab>> {
-        self.connection_tabs.get(id).and_then(WeakEntity::upgrade)
+        self.connection_tabs
+            .get(id)
+            .and_then(|(tab, _)| tab.upgrade())
     }
 
     /// Opens the tab of the connection `id`, or activates it if it is open.
@@ -749,7 +761,8 @@ impl Workspace {
             Some(tab) => tab,
             None => {
                 let tab = cx.new(|cx| ConnectionTab::new(id.clone(), cx));
-                self.connection_tabs.insert(id, tab.downgrade());
+                let events = cx.subscribe_in(&tab, window, Self::on_connection_tab_event);
+                self.connection_tabs.insert(id, (tab.downgrade(), events));
                 tab
             }
         };
@@ -782,7 +795,11 @@ impl Workspace {
                 show_connection_failure(&profile, &failure, window, cx);
             }
             ManagerEvent::Deleted(id) => {
-                if let Some(tab) = self.connection_tabs.remove(id).and_then(|t| t.upgrade()) {
+                if let Some(tab) = self
+                    .connection_tabs
+                    .remove(id)
+                    .and_then(|(tab, _)| tab.upgrade())
+                {
                     let entity = tab.entity_id();
                     if let Some(index) = self.tabs.position(|open| open.id == entity) {
                         self.close_tab(index, window, cx);
@@ -790,6 +807,97 @@ impl Workspace {
                 }
             }
             _ => {}
+        }
+    }
+}
+
+impl Workspace {
+    fn on_connection_tab_event(
+        &mut self,
+        _: &Entity<ConnectionTab>,
+        event: &ConnectionTabEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            ConnectionTabEvent::OpenData {
+                profile,
+                object,
+                sql,
+            } => self.open_data(profile, object, sql, window, cx),
+        }
+    }
+
+    /// Shows the rows of a table or view of the connection `profile` by running `sql`.
+    pub fn open_data(
+        &mut self,
+        profile: &ProfileId,
+        _object: &SchemaObject,
+        sql: &str,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.last_open_data = Some((profile.clone(), sql.to_owned()));
+        cx.notify();
+    }
+
+    /// The last table or view whose data was asked for, and the query that reads it.
+    pub fn last_open_data(&self) -> Option<&(ProfileId, String)> {
+        self.last_open_data.as_ref()
+    }
+
+    /// The schema browsers of the open connections, with each connection's name, in the order
+    /// of the saved connections.
+    pub fn schema_browsers(&self, cx: &App) -> Vec<(SharedString, Entity<SchemaBrowser>)> {
+        let manager = connections::manager(cx);
+        let manager = manager.read(cx);
+        manager
+            .profiles()
+            .iter()
+            .filter_map(|saved| {
+                let tab = self.connection_tab(&saved.id)?;
+                let browser = tab.read(cx).browser()?.clone();
+                Some((SharedString::from(saved.profile.name.clone()), browser))
+            })
+            .collect()
+    }
+
+    /// "Go to object", while it is open.
+    pub fn go_to_dialog(&self) -> Option<Entity<GoToObjectDialog>> {
+        self.go_to.as_ref().and_then(WeakEntity::upgrade)
+    }
+
+    /// Opens "go to object" over the objects of every open connection. Choosing one shows it in
+    /// its connection's tab.
+    pub fn open_go_to(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.end_resize_mode(cx);
+        let browsers = self.schema_browsers(cx);
+        let workspace = cx.weak_entity();
+        let dialog = go_to::open(
+            browsers,
+            move |target: &Target, window, cx| {
+                let target = target.clone();
+                workspace
+                    .update(cx, |this, cx| this.show_object(&target, window, cx))
+                    .ok();
+            },
+            window,
+            cx,
+        );
+        self.go_to = Some(dialog.downgrade());
+    }
+
+    /// Shows an object in its connection's tab: activates the tab, reveals the object in the
+    /// schema tree and focuses it.
+    pub fn show_object(&mut self, target: &Target, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.connection_tab(&target.profile) else {
+            return;
+        };
+        self.open_tab(tab.clone(), window, cx);
+        if let Some(browser) = tab.read(cx).browser().cloned() {
+            browser.update(cx, |browser, cx| {
+                browser.reveal(target.kind, target.oid, window, cx)
+            });
         }
     }
 }
@@ -919,6 +1027,7 @@ impl Render for Workspace {
             .on_action(
                 cx.listener(|this, _: &OpenSettings, window, cx| this.open_settings(window, cx)),
             )
+            .on_action(cx.listener(|this, _: &GoToObject, window, cx| this.open_go_to(window, cx)))
             .on_action(cx.listener(|this, _: &OpenCommandPalette, window, cx| {
                 // The palette's list moves with the arrows: they must not resize behind it.
                 this.end_resize_mode(cx);

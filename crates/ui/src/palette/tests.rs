@@ -228,12 +228,15 @@ async fn every_command_that_applies_is_listed_with_its_shortcut(cx: &mut TestApp
             .map(|command| command.name())
             // The palette doesn't list itself, the keymap file can only be opened once the app
             // watches one, and the connection commands apply in the connection list, the form
-            // and a connection's tab, not in the empty editor.
+            // and a connection's tab, not in the empty editor. The schema browser's commands
+            // apply in a schema browser, except "go to object", which applies everywhere.
             .filter(|name| {
                 !matches!(
                     *name,
                     "workspace::OpenCommandPalette" | "sextant::OpenKeymapFile"
                 ) && !name.starts_with("connections::")
+                    && (!name.starts_with("schema_browser::")
+                        || *name == "schema_browser::GoToObject")
             })
             .collect()
     });
