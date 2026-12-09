@@ -25,6 +25,7 @@ mod operation;
 mod runtime;
 mod session;
 pub mod tls;
+pub mod value;
 
 #[cfg(feature = "test-support")]
 pub mod test_support;
@@ -35,3 +36,4 @@ pub use operation::{CancelHandle, Operation};
 pub use runtime::Runtime;
 pub use session::{Connection, Health, Session, SessionKind, TextRow};
 pub use tls::{Encryption, TlsError, Verification};
+pub use value::{Decoder, Format, RowDecoder, resolve_time_zone};

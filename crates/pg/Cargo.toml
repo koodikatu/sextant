@@ -21,6 +21,10 @@ test-support = [
 sextant-core.workspace = true
 tracing.workspace = true
 
+# The system's time zone database, to show timestamps in the session's time zone. On platforms
+# without one, the IANA database is bundled.
+jiff = { workspace = true, features = ["tz-system", "tzdb-zoneinfo", "tzdb-concatenated", "tzdb-bundle-platform"] }
+
 rustls.workspace = true
 rustls-native-certs.workspace = true
 thiserror.workspace = true
@@ -34,11 +38,16 @@ tempfile = { workspace = true, optional = true }
 testcontainers-modules = { workspace = true, optional = true }
 
 [dev-dependencies]
+criterion.workspace = true
 tracing-subscriber.workspace = true
 proptest.workspace = true
 # The crate's own integration tests use its test support.
 sextant-pg = { path = ".", features = ["test-support"] }
 tokio = { workspace = true, features = ["macros"] }
+
+[[bench]]
+name = "decode"
+harness = false
 
 [lints]
 workspace = true
