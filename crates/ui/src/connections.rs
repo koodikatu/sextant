@@ -1,0 +1,202 @@
+//! The connection manager: the list of saved connections in the sidebar, the form that creates
+//! and edits them, testing them, and opening them.
+//!
+//! - [`ConnectionManager`] (one per app) owns the saved profiles and the open connections.
+//! - [`ConnectionList`] is the searchable list in the sidebar.
+//! - [`ConnectionEditor`] is the form, shown in a dialog, with its model [`ConnectionForm`].
+//! - [`ConnectionTab`] is the tab an opened connection gets.
+//!
+//! The environment's color and name mark a connection wherever it appears: in the list, on its
+//! tab, in the status bar and in the form. Production is drawn on a filled red band, so it is
+//! never mistaken for anything else.
+
+mod editor;
+pub mod form;
+mod list;
+mod manager;
+mod problem;
+mod prompt;
+mod tab;
+
+use gpui_kit::{App, Div, Role, SharedString, TestSupportExt as _, actions, div, prelude::*};
+use sextant_core::connection::{ConnectionProfile, Environment};
+
+pub use editor::{ConnectionEditor, TestStatus, encryption_message, field_id, open_editor};
+pub use form::ConnectionForm;
+pub use list::ConnectionList;
+pub use manager::{
+    ConnectionManager, ManagerEvent, SessionState, StoreFailure, default_path, load,
+    load_with_os_keychain, manager,
+};
+pub use problem::ConnectionFailure;
+pub use prompt::{PasswordPrompt, open_password_prompt};
+pub use tab::ConnectionTab;
+
+use crate::commands::{self, CommandSpec};
+use crate::t;
+use crate::theme::{Color, Tokens, scale};
+
+/// The key context of the connection list in the sidebar.
+pub const LIST_CONTEXT: &str = "ConnectionList";
+/// The key context of the connection form.
+pub const EDITOR_CONTEXT: &str = "ConnectionEditor";
+
+actions!(
+    connections,
+    [
+        /// Open the selected connection.
+        OpenConnection,
+        /// Edit the selected connection.
+        EditConnection,
+        /// Save a copy of the selected connection, with its password.
+        DuplicateConnection,
+        /// Delete the selected connection, after confirmation.
+        DeleteConnection,
+        /// Save the connection in the form.
+        SaveConnection,
+        /// Save the connection in the form and open it.
+        SaveAndConnect,
+        /// Try to connect with the settings in the form, without saving them. Runs again to
+        /// cancel a test that is still running.
+        TestConnection,
+        /// Close the connection of the active tab.
+        Disconnect,
+    ]
+);
+
+/// Creates the connection manager and registers the connection commands. Called by
+/// [`crate::init`].
+pub(crate) fn init(cx: &mut App) {
+    manager::init(cx);
+    commands::register(
+        cx,
+        [
+            CommandSpec::new(OpenConnection, |cx| t!(cx, "command-open-connection"))
+                .context(LIST_CONTEXT)
+                .default_keys(&["enter"]),
+            CommandSpec::new(EditConnection, |cx| t!(cx, "command-edit-connection"))
+                .context(LIST_CONTEXT)
+                .default_keys(&["f2"]),
+            CommandSpec::new(DuplicateConnection, |cx| {
+                t!(cx, "command-duplicate-connection")
+            })
+            .context(LIST_CONTEXT)
+            .default_keys(&["secondary-d"]),
+            CommandSpec::new(DeleteConnection, |cx| t!(cx, "command-delete-connection"))
+                .context(LIST_CONTEXT)
+                .default_keys(&["secondary-shift-backspace"]),
+            CommandSpec::new(SaveConnection, |cx| t!(cx, "command-save-connection"))
+                .context(EDITOR_CONTEXT)
+                .default_keys(&["secondary-s"]),
+            CommandSpec::new(SaveAndConnect, |cx| t!(cx, "command-save-and-connect"))
+                .context(EDITOR_CONTEXT)
+                .default_keys(&["secondary-enter"]),
+            CommandSpec::new(TestConnection, |cx| t!(cx, "command-test-connection"))
+                .context(EDITOR_CONTEXT)
+                .default_keys(&["secondary-t"]),
+            CommandSpec::new(Disconnect, |cx| t!(cx, "command-disconnect"))
+                .context(crate::workspace::KEY_CONTEXT),
+        ],
+    );
+}
+
+/// The color that marks a connection: the color the user gave it, else its environment's.
+pub fn marker_color(profile: &ConnectionProfile, tokens: &Tokens) -> Color {
+    match (profile.color, profile.environment) {
+        (Some(color), _) => tokens.connection_color(color),
+        (None, Some(environment)) => environment_color(environment, tokens),
+        (None, None) => tokens.env_none,
+    }
+}
+
+/// The color of an environment.
+pub fn environment_color(environment: Environment, tokens: &Tokens) -> Color {
+    match environment {
+        Environment::Development => tokens.env_dev,
+        Environment::Staging => tokens.env_staging,
+        Environment::Production => tokens.env_prod,
+    }
+}
+
+/// The name of an environment, such as "Production".
+pub fn environment_name(environment: Environment, cx: &App) -> SharedString {
+    match environment {
+        Environment::Development => t!(cx, "connection-environment-development"),
+        Environment::Staging => t!(cx, "connection-environment-staging"),
+        Environment::Production => t!(cx, "connection-environment-production"),
+    }
+}
+
+/// The short tag of an environment, such as "PROD", shown next to a connection's name.
+pub fn environment_tag(environment: Environment, cx: &App) -> SharedString {
+    match environment {
+        Environment::Development => t!(cx, "connection-tag-development"),
+        Environment::Staging => t!(cx, "connection-tag-staging"),
+        Environment::Production => t!(cx, "connection-tag-production"),
+    }
+}
+
+/// A small outlined tag in `color`, such as an environment's or the read-only mark. Its text is
+/// also its accessible name, so the meaning never rests on color alone.
+pub fn tag(id: impl Into<SharedString>, text: SharedString, color: Color) -> Div {
+    let id: SharedString = id.into();
+    div()
+        .child(
+            div()
+                .id(id)
+                .test_support()
+                .role(Role::Status)
+                .aria_label(text.clone())
+                .flex_none()
+                .px(scale::SPACE_XS)
+                .rounded(scale::RADIUS_SM)
+                .border(scale::SIZE_BORDER)
+                .border_color(color)
+                .text_color(color)
+                .text_xs()
+                .child(text),
+        )
+        .flex_none()
+}
+
+/// The tags of a connection: its environment, and read-only if it is. `scope` keeps their
+/// element ids apart from other connections' tags.
+pub fn connection_tags(
+    scope: &str,
+    profile: &ConnectionProfile,
+    tokens: &Tokens,
+    cx: &App,
+) -> Vec<Div> {
+    let mut tags = Vec::new();
+    if let Some(environment) = profile.environment {
+        tags.push(tag(
+            format!("{scope}-environment"),
+            environment_tag(environment, cx),
+            environment_color(environment, tokens),
+        ));
+    }
+    if profile.read_only {
+        tags.push(tag(
+            format!("{scope}-read-only"),
+            t!(cx, "connection-tag-read-only"),
+            tokens.text_muted,
+        ));
+    }
+    tags
+}
+
+/// Whether a profile is a production connection, drawn on a filled band wherever it appears.
+pub fn is_production(profile: &ConnectionProfile) -> bool {
+    profile.environment == Some(Environment::Production)
+}
+
+/// Starts the element of a production band: filled with the production color, with text that
+/// reads on it.
+pub fn production_band(tokens: &Tokens) -> Div {
+    div()
+        .bg(tokens.env_prod)
+        .text_color(tokens.status_danger_contrast)
+}
+
+#[cfg(test)]
+mod tests;

@@ -561,7 +561,7 @@ mod tests {
             );
             assert_eq!(row.removal(), BindingChange::Set(Vec::new()));
 
-            let command = commands::find(cx, "workspace::NewConnection").unwrap();
+            let command = commands::find(cx, "connections::Disconnect").unwrap();
             let row = ShortcutRow::new(command, cx);
             assert_eq!(row.removal(), BindingChange::Reset);
             assert_eq!(row.change_to(Vec::new(), LINUX), BindingChange::Reset);

@@ -51,7 +51,7 @@ pub mod value;
 pub mod test_support;
 
 pub use connect::{ChannelBinding, ConfigError, ConnectParams};
-pub use error::{ConnectError, LostReason, Notice, QueryError, ServerError};
+pub use error::{ConnectError, ConnectProblem, LostReason, Notice, QueryError, ServerError};
 pub use execute::{Completion, Event, Execution, Failure, Outcome};
 pub use introspect::Introspector;
 pub use operation::{CancelHandle, Operation};

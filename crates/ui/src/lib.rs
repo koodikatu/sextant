@@ -3,6 +3,7 @@
 //! Keep behavior in models that can be tested headlessly; `render` only maps state to elements.
 
 pub mod commands;
+pub mod connections;
 pub mod fonts;
 pub mod i18n;
 pub mod keymap;
@@ -49,6 +50,7 @@ pub fn init(cx: &mut App) {
         ],
     );
     workspace::init(cx);
+    connections::init(cx);
     keymap::init(cx);
 }
 

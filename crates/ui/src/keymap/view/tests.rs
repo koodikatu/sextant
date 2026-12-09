@@ -516,40 +516,40 @@ async fn the_mouse_can_do_everything_too(cx: &mut TestAppContext) {
     let app = Harness::open(cx, None).await;
     let view = app.open_view(cx);
     // Narrowed down first, so the rows are on screen.
-    app.type_text(cx, "connection");
-    app.click(cx, part_id("row", "workspace::NewConnection"));
-    assert_eq!(app.selected(cx, &view), Some("workspace::NewConnection"));
+    app.type_text(cx, "disconnect");
+    app.click(cx, part_id("row", "connections::Disconnect"));
+    assert_eq!(app.selected(cx, &view), Some("connections::Disconnect"));
     assert_eq!(
-        app.shown_keys(cx, "workspace::NewConnection").as_deref(),
+        app.shown_keys(cx, "connections::Disconnect").as_deref(),
         Some("No shortcut")
     );
 
-    app.click(cx, part_id("change", "workspace::NewConnection"));
+    app.click(cx, part_id("change", "connections::Disconnect"));
     assert!(view.read_with(cx, |view, _| view.recording().is_some()));
-    app.press(cx, "secondary-shift-n");
+    app.press(cx, "alt-shift-d");
     app.press(cx, "enter");
     assert_eq!(
-        app.file_keys("workspace::NewConnection"),
-        Some(vec!["secondary-shift-n".to_owned()])
+        app.file_keys("connections::Disconnect"),
+        Some(vec!["alt-shift-d".to_owned()])
     );
 
-    app.click(cx, part_id("add", "workspace::NewConnection"));
+    app.click(cx, part_id("add", "connections::Disconnect"));
     app.press(cx, "f4");
     app.press(cx, "enter");
     assert_eq!(
-        app.file_keys("workspace::NewConnection"),
-        Some(vec!["secondary-shift-n".to_owned(), "f4".to_owned()])
+        app.file_keys("connections::Disconnect"),
+        Some(vec!["alt-shift-d".to_owned(), "f4".to_owned()])
     );
 
     // Its defaults are empty: removing every shortcut is the same as the defaults.
-    app.click(cx, part_id("remove", "workspace::NewConnection"));
-    assert_eq!(app.file_keys("workspace::NewConnection"), None);
+    app.click(cx, part_id("remove", "connections::Disconnect"));
+    assert_eq!(app.file_keys("connections::Disconnect"), None);
 
-    app.click(cx, part_id("change", "workspace::NewConnection"));
+    app.click(cx, part_id("change", "connections::Disconnect"));
     app.press(cx, "f4");
     app.press(cx, "enter");
-    app.click(cx, part_id("reset", "workspace::NewConnection"));
-    assert_eq!(app.file_keys("workspace::NewConnection"), None);
+    app.click(cx, part_id("reset", "connections::Disconnect"));
+    assert_eq!(app.file_keys("connections::Disconnect"), None);
 
     // Clicking another row cancels a recording.
     app.press(cx, "secondary-f");
