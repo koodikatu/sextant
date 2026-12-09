@@ -46,7 +46,8 @@ driver, or have the driver report raw OIDs and decode from those ourselves. The 
   whose script was cancelled while it was being prepared doesn't run.
 - **When the metadata session can't answer, values arrive as text.** The query still runs:
   a type created in the user's uncommitted transaction is invisible to the metadata session,
-  and a lost metadata session answers nothing. Their columns show the server's text form, and
+  and a lost metadata session answers nothing. Nor does a closed one: the user's session
+  doesn't keep the metadata session open, so dropping the connection still closes both. Their columns show the server's text form, and
   the type name is the OID, until the type is committed or the user reconnects. A warning is
   logged, without SQL or type names.
 

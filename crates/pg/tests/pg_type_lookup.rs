@@ -327,3 +327,21 @@ async fn canceling_while_the_types_are_looked_up_runs_nothing() {
         .get(0);
     assert_eq!(count, 2, "the statement never ran");
 }
+
+#[tokio::test]
+async fn a_session_that_outlives_its_connection_shows_values_as_text() {
+    let db = TestDatabase::create().await.unwrap();
+    db.connect()
+        .await
+        .unwrap()
+        .batch_execute(SCHEMA)
+        .await
+        .unwrap();
+    let (_runtime, connection) = connect(&db).await;
+    let user = connection.user().clone();
+
+    // The metadata session closes with the connection, even while the user's session lives on.
+    drop(connection);
+    let (_, rows) = result(&user, "SELECT 'happy'::mood").await;
+    assert_eq!(rows, [[Value::Unknown("happy".into())]]);
+}

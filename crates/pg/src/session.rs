@@ -3,7 +3,7 @@
 
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::{Arc, PoisonError};
+use std::sync::{Arc, PoisonError, Weak};
 use std::task::Poll;
 use std::time::Duration;
 
@@ -361,6 +361,11 @@ impl Session {
         result.map_err(|err| err.into_query_error(control.is_canceled()))
     }
 
+    /// A reference to this session that doesn't keep it open.
+    pub(crate) fn downgrade(&self) -> WeakSession {
+        WeakSession(Arc::downgrade(&self.inner))
+    }
+
     /// The control of a new operation on this session, which cancels with a cancel request.
     pub(crate) fn control(&self) -> Arc<Control> {
         Control::for_session(CancelRequest {
@@ -464,6 +469,17 @@ impl Session {
             receiver,
             listener: self.inner.notices.clone(),
         }
+    }
+}
+
+/// A [`Session`] that may have been closed: it doesn't keep the session open.
+#[derive(Clone)]
+pub(crate) struct WeakSession(Weak<SessionInner>);
+
+impl WeakSession {
+    /// The session, while something else keeps it open.
+    pub(crate) fn upgrade(&self) -> Option<Session> {
+        self.0.upgrade().map(|inner| Session { inner })
     }
 }
 
@@ -648,7 +664,7 @@ async fn open(runtime: RuntimeHandle, params: ConnectParams) -> Result<Connectio
             open_session(SessionKind::User, &runtime, &params, &user, &attempts),
             open_session(SessionKind::Metadata, &runtime, &params, &user, &attempts),
         )?;
-        user_session.inner.types.set_metadata(metadata.clone());
+        user_session.inner.types.set_metadata(metadata.downgrade());
         Ok(Connection {
             user: user_session,
             metadata,

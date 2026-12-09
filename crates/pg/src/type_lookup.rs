@@ -20,7 +20,7 @@ use tokio_postgres::Client;
 use tokio_postgres::types::{Field, Kind, Oid, Type};
 
 use crate::operation::Control;
-use crate::session::Session;
+use crate::session::WeakSession;
 
 /// Every type reachable from the types in `$1` (array elements, domains' base types, range
 /// subtypes, the fields of composites), with what the driver needs to describe each.
@@ -192,9 +192,12 @@ impl Builder<'_> {
 
 /// Where a session looks up the types of its statements: the connection's metadata session, and
 /// what it found there before.
+///
+/// The metadata session is not kept open by it: dropping the [`Connection`](crate::Connection)
+/// closes the metadata session even while a clone of the user's session lives on.
 #[derive(Default)]
 pub(crate) struct TypeSource {
-    metadata: OnceLock<Session>,
+    metadata: OnceLock<WeakSession>,
     /// Types found before, by OID. A type keeps its OID as long as it exists, and nothing that
     /// decides how its values decode can change without a new type.
     cache: Mutex<HashMap<Oid, Type>>,
@@ -202,7 +205,7 @@ pub(crate) struct TypeSource {
 
 impl TypeSource {
     /// Looks types up on `metadata` from now on. Only the first call counts.
-    pub(crate) fn set_metadata(&self, metadata: Session) {
+    pub(crate) fn set_metadata(&self, metadata: WeakSession) {
         let _ = self.metadata.set(metadata);
     }
 
@@ -211,7 +214,8 @@ impl TypeSource {
     ///
     /// Types the metadata session can't see are left out, and the driver reads them as types it
     /// doesn't know, whose values arrive as text: a type created in the user's uncommitted
-    /// transaction, or every type while the metadata session is lost or the lookup fails. A
+    /// transaction, or every type while the metadata session is lost or closed, or the lookup
+    /// fails. A
     /// lookup still waiting for its turn on the metadata session when `control` is canceled is
     /// canceled too.
     pub(crate) async fn look_up(&self, control: &Control, oids: Vec<Oid>) -> Vec<Type> {
@@ -229,7 +233,7 @@ impl TypeSource {
         if missing.is_empty() {
             return found;
         }
-        let Some(metadata) = self.metadata.get() else {
+        let Some(metadata) = self.metadata.get().and_then(WeakSession::upgrade) else {
             return found;
         };
         let wanted = missing.clone();
