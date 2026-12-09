@@ -619,6 +619,10 @@ connection-field-sslmode = TLS (sslmode)
 connection-field-environment = Environment
 connection-field-read-only = Read-only
 connection-field-save-password = Save password in the system keychain
+# The switch that turns the query history on or off for one connection.
+connection-field-keep-history = Keep query history
+# The tooltip of that switch.
+connection-field-keep-history-tooltip = Record the statements you run on this connection in the query history, on this computer only. Turn it off for connections whose queries shouldn't be kept, such as production.
 # Placeholders of the form's fields.
 connection-field-name-placeholder = Named after the server if left empty
 connection-field-host-placeholder = Host name, IP address or socket directory
@@ -886,6 +890,12 @@ setting-fetch-size-keywords = rows batch page limit query grid
 setting-confirm-destructive = Confirm destructive statements
 setting-confirm-destructive-description = On protected connections, ask before running DROP, TRUNCATE, or UPDATE or DELETE without WHERE.
 setting-confirm-destructive-keywords = safety protect production prod warn drop truncate delete update
+setting-history-max-entries = Query history size
+setting-history-max-entries-description = The most statements the query history keeps. When it is full, the oldest are removed first.
+setting-history-max-entries-keywords = retention limit entries statements queries log keep
+setting-history-max-age = Query history age
+setting-history-max-age-description = How many days the query history keeps a statement before removing it.
+setting-history-max-age-keywords = retention days old expire keep queries log
 setting-sidebar-width = Sidebar width
 setting-sidebar-width-description = The width of the connections sidebar, in pixels. Saved when you resize it.
 setting-sidebar-width-keywords = layout panel pane size connections
@@ -1102,3 +1112,99 @@ safety-update-all = Statement { $statement } updates every row of { $table }: it
 safety-drop-columns = Statement { $statement } drops column { $columns } of { $table }.
 # Shown instead of running statements that would make a read-only connection writable.
 safety-read-only-refused = "{ $name }" is read-only: statement { $statement } would make it writable, so nothing ran.
+
+## Query history and saved queries. $connection holds a connection's name.
+
+# Commands.
+command-search-queries = Search query history and saved queries
+command-show-query-history = Show query history
+command-show-saved-queries = Show saved queries
+command-clear-query-history = Clear query history
+command-save-query = Save query
+command-open-query-in-new-editor = Open in new editor
+command-delete-query = Delete
+command-save-entry-as-query = Save as query
+command-edit-saved-query = Rename and tag
+# The button that puts the selected query into the editor worked in last.
+queries-insert = Insert into editor
+# Shown in place of a connection's name when the connection was deleted.
+queries-deleted-connection = Deleted connection
+
+# "Search queries", the palette-style dialog over saved queries and the history.
+search-queries-placeholder = Search saved queries and history
+search-queries-label = Search queries
+search-queries-no-match = No saved query or history entry matches
+# The second line of a saved query's row. $tags (String) - its tags, each with a leading #, or nothing;
+# $text (String) - the start of its text.
+search-saved-note = { $tags } { $text }
+
+# The query history tab.
+history-title = Query history
+history-search-placeholder = Search the history: every word you type, in any order
+history-search-label = Search the query history
+history-empty = No statement in the history matches
+# $reason (String) - why the history database could not be opened.
+history-unavailable = The query history is not available: { $reason }
+# How many entries are listed. $count (Number) - the number.
+history-count = { $count ->
+    [one] 1 statement
+   *[other] { $count } statements
+}
+# When more entries match than are listed. $count (Number) - how many are listed.
+history-more = The latest { $count } matching statements. Narrow the search to see older ones.
+# The second line of an entry's row. $time (String) - when it ran; $duration (String) - how long
+# it took; $outcome (String) - its row count or status.
+history-entry-note = { $connection } · { $time } · { $duration } · { $outcome }
+# $rows (Number) - rows returned or changed.
+history-rows = { $rows ->
+    [one] 1 row
+   *[other] { $rows } rows
+}
+history-status-succeeded = Succeeded
+history-status-failed = Failed
+history-status-canceled = Canceled
+# The filters' choices and names.
+history-status-any = All statuses
+history-connection-any = All connections
+history-period-any = Any time
+history-period-day = Last 24 hours
+history-period-week = Last 7 days
+history-period-month = Last 30 days
+history-filter-connection = Connection
+history-filter-status = Status
+history-filter-period = Period
+# The labels of the selected entry's details.
+history-detail-connection = Connection
+history-detail-time = Ran at
+history-detail-duration = Duration
+history-detail-status = Status
+history-detail-rows = Rows
+history-detail-error = Error
+# The button that clears the history: of the connection the filter shows, or all of it.
+history-clear-connection = Clear history of { $connection }
+history-clear-all = Clear all history
+# The confirmation before the history is cleared.
+history-clear-connection-prompt = Clear the query history of "{ $connection }"?
+history-clear-all-prompt = Clear the whole query history?
+history-clear-detail = The statements are removed from this computer. Saved queries are kept.
+history-clear-confirm = Clear history
+
+# The saved queries tab.
+saved-title = Saved queries
+saved-search-placeholder = Search saved queries by name, tag or text
+saved-search-label = Search saved queries
+saved-empty = No saved query matches. Save one from an editor with "Save query".
+saved-no-connection = Any connection
+saved-no-tags = None
+saved-detail-updated = Last changed
+
+# The dialog that names and tags a query.
+save-query-title = Save query
+edit-query-title = Rename and tag query
+save-query-name = Name
+save-query-name-placeholder = What the query is for
+save-query-name-missing = Give the query a name.
+save-query-tags = Tags
+save-query-tags-placeholder = Separated by commas or spaces, such as report, finance
+save-query-save = Save
+save-query-cancel = Cancel

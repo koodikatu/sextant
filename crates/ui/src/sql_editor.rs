@@ -286,6 +286,7 @@ pub struct SqlEditor {
     _changes: Subscription,
     _settings: Subscription,
     _connections: Subscription,
+    _focus: Subscription,
 }
 
 impl SqlEditor {
@@ -358,6 +359,18 @@ impl SqlEditor {
                 cx.notify();
             },
         );
+        // The workspace remembers the editor worked in last: queries chosen in the history go
+        // there.
+        let focus = cx.on_focus_in(
+            &editor.focus_handle(cx),
+            window,
+            |this: &mut Self, _, cx| {
+                let me = cx.weak_entity();
+                if let Some(workspace) = this.workspace.as_ref().and_then(WeakEntity::upgrade) {
+                    workspace.update(cx, |workspace, _| workspace.remember_editor(me));
+                }
+            },
+        );
         Self {
             editor,
             file,
@@ -376,6 +389,7 @@ impl SqlEditor {
             _changes: changes,
             _settings: settings,
             _connections: connections,
+            _focus: focus,
         }
     }
 
@@ -571,6 +585,25 @@ impl SqlEditor {
         })
     }
 
+    /// Puts `text` in place of the selection, or at the cursor, as one undoable change, and
+    /// focuses the editor.
+    pub fn insert_text(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let text = text.to_owned();
+        self.editor.update(cx, |state, cx| {
+            state.replace(text, window, cx);
+            state.focus(window, cx);
+        });
+        self.refresh_dirty(cx);
+    }
+
+    /// Opens the dialog that saves the selection, or the whole text when nothing is selected,
+    /// as a named query. Does nothing when there is nothing but white space to save.
+    pub fn save_query(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(sql) = crate::queries::text_to_save(self, cx) {
+            crate::queries::save_dialog(sql, self.connection.clone(), window, cx);
+        }
+    }
+
     /// Toggles `--` comments on the lines the selections touch, as one undoable change.
     pub fn toggle_comment(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.editor.update(cx, |state, cx| {
@@ -647,6 +680,11 @@ impl Render for SqlEditor {
             .on_action(cx.listener(|this, _: &RefreshCompletions, _, cx| {
                 this.refresh_completions(cx);
             }))
+            .on_action(
+                cx.listener(|this, _: &crate::queries::SaveQuery, window, cx| {
+                    this.save_query(window, cx);
+                }),
+            )
             // While the completion popup is open, Enter and Tab accept the suggestion. The popup
             // would let Enter go on to the text as a line break; this stops it.
             .capture_action(cx.listener(|this, action: &Enter, window, cx| {

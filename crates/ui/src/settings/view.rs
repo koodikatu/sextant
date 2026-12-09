@@ -228,7 +228,7 @@ fn number(settings: &Settings, key: SettingKey) -> u32 {
 /// How far the step buttons and the arrow keys move a number setting.
 fn step(key: SettingKey) -> f64 {
     match key {
-        SettingKey::FetchSize => 100.,
+        SettingKey::FetchSize | SettingKey::HistoryMaxEntries => 100.,
         SettingKey::SidebarWidth | SettingKey::ResultsHeight => {
             f64::from(f32::from(scale::SIZE_RESIZE_STEP))
         }

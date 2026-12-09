@@ -52,6 +52,10 @@ use crate::connections::{
 };
 use crate::keymap::{OpenKeyboardShortcuts, ShortcutsView};
 use crate::palette::CommandPalette;
+use crate::queries::{
+    ClearQueryHistory, QueryHistoryView, QuerySearch, SavedQueriesView, SearchQueries,
+    ShowQueryHistory, ShowSavedQueries,
+};
 use crate::results::{ResultsPanel, ScriptEvents};
 use crate::schema_browser::go_to::{self, GoToObject as GoToObjectDialog, Target};
 use crate::schema_browser::{GoToObject, SchemaBrowser};
@@ -311,6 +315,14 @@ pub struct Workspace {
     connection_tabs: HashMap<ProfileId, (WeakEntity<ConnectionTab>, Subscription)>,
     /// "Go to object", while it is open.
     go_to: Option<WeakEntity<GoToObjectDialog>>,
+    /// The SQL editor that had focus last: queries chosen in the history go there.
+    last_editor: Option<WeakEntity<SqlEditor>>,
+    /// "Search queries", while it is open.
+    query_search: Option<WeakEntity<QuerySearch>>,
+    /// The query history view, while its tab is open.
+    history_view: Option<WeakEntity<QueryHistoryView>>,
+    /// The saved queries view, while its tab is open.
+    saved_view: Option<WeakEntity<SavedQueriesView>>,
     _subscriptions: Vec<Subscription>,
     _resize_mode_keys: Subscription,
 }
@@ -397,6 +409,10 @@ impl Workspace {
             connection_list: cx.new(|cx| ConnectionList::new(window, cx)),
             connection_tabs: HashMap::new(),
             go_to: None,
+            last_editor: None,
+            query_search: None,
+            history_view: None,
+            saved_view: None,
             _subscriptions: subscriptions,
             _resize_mode_keys: resize_mode_keys,
         };
@@ -1203,6 +1219,80 @@ impl Workspace {
             .collect()
     }
 
+    /// Remembers `editor` as the SQL editor worked in last.
+    pub(crate) fn remember_editor(&mut self, editor: WeakEntity<SqlEditor>) {
+        self.last_editor = Some(editor);
+    }
+
+    /// The SQL editor worked in last, if its tab is still open; else the active tab when it is an
+    /// editor, else the last editor opened.
+    pub fn last_editor(&self) -> Option<Entity<SqlEditor>> {
+        let open: Vec<Entity<SqlEditor>> = self.tabs_of::<SqlEditor>().collect();
+        let remembered = self
+            .last_editor
+            .as_ref()
+            .and_then(WeakEntity::upgrade)
+            .filter(|editor| open.contains(editor));
+        let active = self
+            .tabs
+            .active()
+            .and_then(|tab| open.iter().find(|editor| editor.entity_id() == tab.id))
+            .cloned();
+        remembered.or(active).or_else(|| open.last().cloned())
+    }
+
+    /// "Search queries", while it is open.
+    pub fn query_search(&self) -> Option<Entity<QuerySearch>> {
+        self.query_search.as_ref().and_then(WeakEntity::upgrade)
+    }
+
+    /// Opens "Search queries" over the saved queries and the history. Choosing one puts it into
+    /// the editor worked in last.
+    pub fn open_query_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.end_resize_mode(cx);
+        let workspace = cx.weak_entity();
+        let dialog = crate::queries::search::open(workspace, window, cx);
+        self.query_search = Some(dialog.downgrade());
+    }
+
+    /// Opens the query history in a tab, or activates its tab if it is already open.
+    pub fn open_query_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let view = match self.history_view() {
+            Some(view) => view,
+            None => {
+                let workspace = cx.weak_entity();
+                let view = cx.new(|cx| QueryHistoryView::new(workspace, window, cx));
+                self.history_view = Some(view.downgrade());
+                view
+            }
+        };
+        self.open_tab(view, window, cx);
+    }
+
+    /// The query history view, while its tab is open.
+    pub fn history_view(&self) -> Option<Entity<QueryHistoryView>> {
+        self.history_view.as_ref().and_then(WeakEntity::upgrade)
+    }
+
+    /// Opens the saved queries in a tab, or activates its tab if it is already open.
+    pub fn open_saved_queries(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let view = match self.saved_view() {
+            Some(view) => view,
+            None => {
+                let workspace = cx.weak_entity();
+                let view = cx.new(|cx| SavedQueriesView::new(workspace, window, cx));
+                self.saved_view = Some(view.downgrade());
+                view
+            }
+        };
+        self.open_tab(view, window, cx);
+    }
+
+    /// The saved queries view, while its tab is open.
+    pub fn saved_view(&self) -> Option<Entity<SavedQueriesView>> {
+        self.saved_view.as_ref().and_then(WeakEntity::upgrade)
+    }
+
     /// "Go to object", while it is open.
     pub fn go_to_dialog(&self) -> Option<Entity<GoToObjectDialog>> {
         self.go_to.as_ref().and_then(WeakEntity::upgrade)
@@ -1384,6 +1474,20 @@ impl Render for Workspace {
                 cx.listener(|this, _: &OpenSettings, window, cx| this.open_settings(window, cx)),
             )
             .on_action(cx.listener(|this, _: &GoToObject, window, cx| this.open_go_to(window, cx)))
+            .on_action(
+                cx.listener(|this, _: &SearchQueries, window, cx| {
+                    this.open_query_search(window, cx)
+                }),
+            )
+            .on_action(cx.listener(|this, _: &ShowQueryHistory, window, cx| {
+                this.open_query_history(window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ShowSavedQueries, window, cx| {
+                this.open_saved_queries(window, cx)
+            }))
+            .on_action(cx.listener(|_, _: &ClearQueryHistory, window, cx| {
+                crate::queries::history_view::confirm_clear(None, window, cx)
+            }))
             .on_action(cx.listener(|this, _: &OpenKeyboardShortcuts, window, cx| {
                 this.open_shortcuts(window, cx)
             }))

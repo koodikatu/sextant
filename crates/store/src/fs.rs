@@ -60,6 +60,32 @@ pub fn default_state_dir() -> Option<PathBuf> {
     state_dir(std::env::consts::OS, |key| std::env::var_os(key))
 }
 
+/// The directory that holds what the user made in Sextant and would miss, such as saved queries
+/// and the query history, on `os` (a value of [`std::env::consts::OS`]).
+///
+/// macOS: the configuration directory, `~/Library/Application Support/Sextant`. Elsewhere,
+/// following the XDG base directory specification: `$XDG_DATA_HOME/sextant`, or
+/// `~/.local/share/sextant` when that is unset or not absolute. `None` when the home directory
+/// is unknown.
+pub fn data_dir(os: &str, var: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    if os == "macos" {
+        return config_dir(os, var);
+    }
+    let absolute = |key: &str| {
+        var(key)
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+    };
+    absolute("XDG_DATA_HOME")
+        .or_else(|| absolute("HOME").map(|home| home.join(".local/share")))
+        .map(|data| data.join(APP_NAME.to_lowercase()))
+}
+
+/// [`data_dir`] for this machine.
+pub fn default_data_dir() -> Option<PathBuf> {
+    data_dir(std::env::consts::OS, |key| std::env::var_os(key))
+}
+
 /// Replaces the file at `path` with `contents`, atomically.
 ///
 /// The contents go to a temporary file in the same directory, which is flushed to disk and then
@@ -83,7 +109,7 @@ pub fn write_atomic(path: &Path, contents: &[u8]) -> io::Result<()> {
 }
 
 /// Creates `dir` and its parents, with access for the user only where they are new.
-fn create_private_dir(dir: &Path) -> io::Result<()> {
+pub(crate) fn create_private_dir(dir: &Path) -> io::Result<()> {
     let mut builder = DirBuilder::new();
     builder.recursive(true);
     #[cfg(unix)]
@@ -194,6 +220,45 @@ mod tests {
     #[test]
     fn default_state_dir_is_absolute_when_known() {
         if let Some(dir) = default_state_dir() {
+            assert!(dir.is_absolute(), "{}", dir.display());
+        }
+    }
+
+    #[test]
+    fn data_dir_on_macos_is_the_config_dir() {
+        let vars = [("HOME", "/Users/me"), ("XDG_DATA_HOME", "/data")];
+        assert_eq!(
+            data_dir("macos", env(&vars)),
+            Some(PathBuf::from(
+                "/Users/me/Library/Application Support/Sextant"
+            ))
+        );
+        assert_eq!(data_dir("macos", env(&[])), None);
+    }
+
+    #[test]
+    fn data_dir_on_linux_follows_xdg() {
+        assert_eq!(
+            data_dir(
+                "linux",
+                env(&[("HOME", "/home/me"), ("XDG_DATA_HOME", "/data")])
+            ),
+            Some(PathBuf::from("/data/sextant"))
+        );
+        // A relative XDG_DATA_HOME is ignored, as the specification says.
+        assert_eq!(
+            data_dir(
+                "linux",
+                env(&[("HOME", "/home/me"), ("XDG_DATA_HOME", "data")])
+            ),
+            Some(PathBuf::from("/home/me/.local/share/sextant"))
+        );
+        assert_eq!(data_dir("linux", env(&[("HOME", "relative")])), None);
+    }
+
+    #[test]
+    fn default_data_dir_is_absolute_when_known() {
+        if let Some(dir) = default_data_dir() {
             assert!(dir.is_absolute(), "{}", dir.display());
         }
     }

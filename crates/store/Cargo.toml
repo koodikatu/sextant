@@ -12,6 +12,7 @@ sextant-core.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 keyring-core = "1.1"
+rusqlite.workspace = true
 serde = { version = "1", features = ["derive"] }
 tempfile = "3"
 toml = "1"
@@ -25,7 +26,12 @@ apple-native-keyring-store = { version = "1.0", features = ["keychain"] }
 zbus-secret-service-keyring-store = { version = "1.0", features = ["crypto-rust"] }
 
 [dev-dependencies]
+criterion.workspace = true
 proptest.workspace = true
+
+[[bench]]
+name = "history"
+harness = false
 
 [lints]
 workspace = true
