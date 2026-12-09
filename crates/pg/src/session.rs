@@ -210,26 +210,29 @@ impl Session {
         let sql = sql.into();
         self.run(move |client| async move {
             let messages = client.simple_query(&sql).await?;
-            Ok(messages
-                .into_iter()
-                .filter_map(|message| match message {
-                    SimpleQueryMessage::Row(row) => Some(
-                        (0..row.len())
-                            .map(|i| row.get(i).map(str::to_owned))
-                            .collect(),
-                    ),
-                    _ => None,
-                })
-                .collect())
+            Ok::<_, tokio_postgres::Error>(
+                messages
+                    .into_iter()
+                    .filter_map(|message| match message {
+                        SimpleQueryMessage::Row(row) => Some(
+                            (0..row.len())
+                                .map(|i| row.get(i).map(str::to_owned))
+                                .collect(),
+                        ),
+                        _ => None,
+                    })
+                    .collect(),
+            )
         })
     }
 
     /// Runs `work` with the session's client, as a cancellable operation that waits for its
     /// turn. The building block for everything that runs on a session.
-    pub(crate) fn run<T, F, Fut>(&self, work: F) -> Operation<T, QueryError>
+    pub(crate) fn run<T, E, F, Fut>(&self, work: F) -> Operation<T, QueryError>
     where
         F: FnOnce(Arc<Client>) -> Fut + Send + 'static,
-        Fut: Future<Output = Result<T, tokio_postgres::Error>> + Send + 'static,
+        Fut: Future<Output = Result<T, E>> + Send + 'static,
+        E: WorkError + 'static,
         T: Send + 'static,
     {
         let inner = self.inner.clone();
@@ -249,10 +252,11 @@ impl Session {
         )
     }
 
-    async fn execute<T, F, Fut>(&self, control: &Control, work: F) -> Result<T, QueryError>
+    async fn execute<T, E, F, Fut>(&self, control: &Control, work: F) -> Result<T, QueryError>
     where
         F: FnOnce(Arc<Client>) -> Fut,
-        Fut: Future<Output = Result<T, tokio_postgres::Error>>,
+        Fut: Future<Output = Result<T, E>>,
+        E: WorkError,
     {
         let turn = tokio::select! {
             biased;
@@ -274,7 +278,20 @@ impl Session {
             let _ = request.await;
         }
         drop(turn);
-        result.map_err(|err| QueryError::from_driver(&err, control.is_canceled()))
+        result.map_err(|err| err.into_query_error(control.is_canceled()))
+    }
+}
+
+/// An error from work on a session, turned into a [`QueryError`] when the work ends.
+pub(crate) trait WorkError: Send {
+    /// The error as the operation reports it. `canceled` says whether the user canceled the
+    /// operation.
+    fn into_query_error(self, canceled: bool) -> QueryError;
+}
+
+impl WorkError for tokio_postgres::Error {
+    fn into_query_error(self, canceled: bool) -> QueryError {
+        QueryError::from_driver(&self, canceled)
     }
 }
 

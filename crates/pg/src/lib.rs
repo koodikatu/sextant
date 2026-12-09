@@ -21,6 +21,7 @@
 
 pub mod connect;
 mod error;
+pub mod introspect;
 mod operation;
 mod runtime;
 mod session;
@@ -32,6 +33,7 @@ pub mod test_support;
 
 pub use connect::{ConfigError, ConnectParams};
 pub use error::{ConnectError, LostReason, QueryError, ServerError};
+pub use introspect::Introspector;
 pub use operation::{CancelHandle, Operation};
 pub use runtime::Runtime;
 pub use session::{Connection, Health, Session, SessionKind, TextRow};

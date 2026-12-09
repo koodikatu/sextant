@@ -3,6 +3,7 @@
 //! This crate performs no I/O and knows nothing about the UI or the database driver.
 
 pub mod connection;
+pub mod schema;
 pub mod secret;
 pub mod value;
 
