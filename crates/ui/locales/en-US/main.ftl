@@ -35,3 +35,13 @@ workspace-command-palette = Command palette
 workspace-shortcut-next-area = Move between areas
 workspace-shortcut-toggle-sidebar = Show or hide the sidebar
 workspace-shortcut-toggle-results = Show or hide the results
+
+# The hint shown at the bottom of the window after a resize shortcut, while the arrow keys
+# resize the panels. Also the hint's accessible name.
+workspace-resize-mode = Resizing panels
+# In the resize hint, after the Left and Right keys, which make the sidebar narrower and wider.
+workspace-resize-mode-sidebar = Sidebar
+# In the resize hint, after the Up and Down keys, which make the results panel taller and shorter.
+workspace-resize-mode-results = Results
+# In the resize hint, after the Escape key, which ends resizing.
+workspace-resize-mode-done = Done
