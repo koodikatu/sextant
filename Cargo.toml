@@ -88,9 +88,11 @@ dbg_macro = "deny"
 print_stdout = "deny"
 print_stderr = "deny"
 
-# Dependencies keep line tables in debug builds, so backtraces still name their files and
-# lines, but not full debug info. With it, every test binary that links gpui was about 1 GB, and
-# linking several at once ran the aarch64 CI runner out of memory.
+# Debug builds (the dev and test profiles) keep full debug info only for the workspace's own
+# crates. Dependencies get line tables only: backtraces still show the file and line of every
+# frame, but a test binary that links gpui shrinks to a fraction of its size, and so does the
+# memory the linker needs for it. With full debug info, CI's 16 GB aarch64 runner ran out of
+# memory linking several such binaries at once.
 [profile.dev.package."*"]
 debug = "line-tables-only"
 

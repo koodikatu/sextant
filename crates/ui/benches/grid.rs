@@ -1,6 +1,6 @@
 //! Drawing the results grid over a million rows: one frame after the cursor jumps a page, as
 //! when the user scrolls with the keyboard. Run with
-//! `cargo bench -p sextant-ui --features bench --bench grid`.
+//! `cargo bench -p sextant-ui --bench grid`.
 //!
 //! The frame runs on gpui's headless test platform, which lays out and paints elements but
 //! shapes text with a stand-in and draws nothing, so the times cover the grid's own work and
