@@ -2,6 +2,7 @@
 //!
 //! Keep behavior in models that can be tested headlessly; `render` only maps state to elements.
 
+pub mod fonts;
 pub mod i18n;
 pub mod theme;
 pub mod workspace;
@@ -23,9 +24,12 @@ actions!(
     ]
 );
 
-/// Initializes gpui-kit, the message catalog and the theme, then registers global actions and the
-/// default keymap. Call once at startup, before opening a window.
+/// Registers the bundled fallback fonts if the system needs them, initializes gpui-kit, the message
+/// catalog and the theme, then registers global actions and the default keymap. Call once at
+/// startup, before opening a window.
 pub fn init(cx: &mut App) {
+    // First: gpui-kit's theme resolves fonts while it initializes.
+    fonts::init(cx);
     gpui_kit::init(cx);
     i18n::init(cx);
     theme::init(cx);
@@ -93,6 +97,22 @@ mod tests {
 
         let mut vcx = VisualTestContext::from_window(window, cx);
         assert_eq!(vcx.window_title().as_deref(), Some("Sextant"));
+    }
+
+    /// The headless text system has no fonts at all, like a system without font packages: the
+    /// window opens with the bundled fonts named on the theme. macOS always has system fonts, so
+    /// the check is skipped there.
+    #[cfg(not(target_os = "macos"))]
+    #[gpui_kit::test]
+    async fn starts_with_the_bundled_fonts_on_a_system_without_fonts(cx: &mut TestAppContext) {
+        use gpui_kit::component::ActiveTheme as _;
+
+        assert!(cx.update(|cx| cx.text_system().all_font_names().is_empty()));
+        let (_, view) = open(cx).await;
+        view.read_with(cx, |_, cx| {
+            assert_eq!(cx.theme().font_family.as_ref(), fonts::UI_FAMILY);
+            assert_eq!(cx.theme().mono_font_family.as_ref(), fonts::MONO_FAMILY);
+        });
     }
 
     #[gpui_kit::test]

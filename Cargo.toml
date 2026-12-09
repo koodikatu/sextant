@@ -44,6 +44,9 @@ tracing-appender = "0.2"
 
 proptest = "1"
 
+# Reads the bundled fonts' tables in tests. Already in the tree through gpui's font stack.
+skrifa = "0.44"
+
 [workspace.lints.rust]
 unsafe_code = "forbid"
 missing_docs = "warn"
