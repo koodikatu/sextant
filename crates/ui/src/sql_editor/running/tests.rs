@@ -614,6 +614,102 @@ async fn escape_in_the_editor_cancels_a_script_paused_at_the_fetch_limit(cx: &mu
 }
 
 #[gpui_kit::test]
+async fn exporting_all_rows_runs_the_editors_statement_again_on_its_connection(
+    cx: &mut TestAppContext,
+) {
+    let app = Harness::open(cx).await;
+    let panel = app
+        .workspace
+        .read_with(cx, |workspace, _| workspace.results().clone());
+    panel.update(cx, |panel, _| panel.set_fetch_limit(2));
+    let editor = app.editor(cx, "SELECT 0;\nSELECT n FROM t|");
+    app.press(cx, "secondary-enter");
+    app.send(
+        cx,
+        [
+            Event::Started { statement: 0 },
+            Event::Columns {
+                statement: 0,
+                columns: int_column(),
+            },
+            Event::Rows {
+                statement: 0,
+                rows: vec![vec![Value::Int4(7)]; 3],
+            },
+        ],
+    );
+    assert!(panel.read_with(cx, |panel, _| panel.is_paused()));
+
+    // The shortcut works in the editor, and shows the hidden results with the dialog.
+    app.press(cx, "secondary-j");
+    assert!(
+        !app.workspace
+            .read_with(cx, |workspace, _| workspace.results_visible())
+    );
+    app.press(cx, "secondary-shift-e");
+    assert!(
+        app.workspace
+            .read_with(cx, |workspace, _| workspace.results_visible())
+    );
+    let open = cx
+        .update_window(app.window, |_, window, cx| window.has_active_dialog(cx))
+        .unwrap();
+    assert!(open);
+
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("t.csv");
+    app.press(cx, "secondary-a");
+    cx.simulate_input(app.window, path.to_str().unwrap());
+    app.press(cx, "enter");
+    assert!(
+        app.executor.runs.borrow()[0].canceled.get(),
+        "the paused script stops first"
+    );
+    assert_eq!(
+        app.executor.scripts()[1],
+        ["SELECT n FROM t"],
+        "only the statement shown runs again, through the editor's executor"
+    );
+    app.send(
+        cx,
+        [
+            Event::Started { statement: 0 },
+            Event::Columns {
+                statement: 0,
+                columns: int_column(),
+            },
+            Event::Rows {
+                statement: 0,
+                rows: vec![vec![Value::Int4(7)]; 5],
+            },
+        ],
+    );
+    assert!(panel.read_with(cx, |panel, _| panel.is_exporting()));
+    assert!(path.exists());
+
+    // The command cancels the export from anywhere, also from the editor, which has the
+    // focus back after the dialog.
+    let in_editor = cx
+        .update_window(app.window, |_, window, cx| {
+            editor.read(cx).focus_handle(cx).is_focused(window)
+        })
+        .unwrap();
+    assert!(in_editor);
+    cx.update_window(app.window, |_, window, cx| {
+        window.dispatch_action(Box::new(crate::results::CancelExport), cx)
+    })
+    .unwrap();
+    app.render(cx);
+    assert!(
+        app.executor.canceled(),
+        "the export's query gets the cancel request"
+    );
+    app.send(cx, [Event::Ended(Outcome::Canceled)]);
+    assert!(!panel.read_with(cx, |panel, _| panel.is_exporting()));
+    assert!(!path.exists());
+}
+
+#[gpui_kit::test]
 async fn closing_the_editor_cancels_its_running_query(cx: &mut TestAppContext) {
     let app = Harness::open(cx).await;
     app.editor(cx, "SELECT pg_sleep(60)|");

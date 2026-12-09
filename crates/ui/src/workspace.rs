@@ -54,7 +54,7 @@ use crate::connections::{
 use crate::keymap::{OpenKeyboardShortcuts, ShortcutsView};
 use crate::palette::CommandPalette;
 use crate::results::editing::EditBackend;
-use crate::results::{ResultsPanel, ScriptEvents};
+use crate::results::{CancelExport, ExportResults, ResultsPanel, ScriptEvents};
 use crate::schema_browser::go_to::{self, GoToObject as GoToObjectDialog, Target};
 use crate::schema_browser::{GoToObject, SchemaBrowser};
 use crate::settings::{self, OpenSettings, SettingsView};
@@ -478,6 +478,18 @@ impl Workspace {
         });
         cx.notify();
         self.results.downgrade()
+    }
+
+    /// Opens the export dialog for the result shown, and shows the results panel, where the
+    /// export's progress shows.
+    pub fn export_results(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let opened = self
+            .results
+            .update(cx, |results, cx| results.open_export(window, cx));
+        if opened.is_some() && !self.results_visible {
+            self.results_visible = true;
+            cx.notify();
+        }
     }
 
     /// The command palette, while it is open or closing.
@@ -1322,6 +1334,13 @@ impl Render for Workspace {
             }))
             .on_action(cx.listener(|this, _: &FocusResults, window, cx| {
                 this.focus_area(Area::Results, window, cx)
+            }))
+            .on_action(
+                cx.listener(|this, _: &ExportResults, window, cx| this.export_results(window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &CancelExport, _, cx| {
+                this.results
+                    .update(cx, |results, cx| results.cancel_export(cx));
             }))
             .on_action(
                 cx.listener(|this, _: &FocusNextArea, window, cx| {
