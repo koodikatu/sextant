@@ -364,7 +364,9 @@ impl Run<'_> {
                 let decoder = RowDecoder::new(prepared.columns());
                 self.columns(prepared.columns().iter().map(column).collect())
                     .await;
-                let rows = client.query_raw(&prepared, no_params()).await?;
+                let rows = client
+                    .query_raw_with_result_formats(&prepared, no_params(), decoder.result_formats())
+                    .await?;
                 let mut rows = pin!(rows);
                 self.stream(rows.as_mut(), |row| {
                     (decoder.decode(&row), row.raw_size_bytes())

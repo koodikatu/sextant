@@ -50,7 +50,7 @@ from 4713 BC to 5874897 AD and both dates and timestamps have `infinity`. `numer
   `DateStyle` or `IntervalStyle` still shows what the server sent, as `Value::Unknown`.
 - `tokio-postgres` can't yet request text format for some columns only, so through the extended
   protocol an unknown type arrives in binary and can only be shown as hex. The query engine has
-  to request text format for those columns (#55).
+  to request text format for those columns (#55, done in ADR 0016).
 - Values that match the server's own text form exactly are a testable promise: the
   integration tests compare every decoded type with the server's output on every supported
   version.

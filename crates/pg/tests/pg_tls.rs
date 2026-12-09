@@ -81,6 +81,9 @@ fn everywhere(expected: Encryption) -> Vec<(Encryption, bool)> {
     vec![(expected, expected.is_encrypted()); 3]
 }
 
+/// Changes made to connection parameters for one case of a test.
+type Configure<'a> = &'a dyn Fn(&mut ConnectParams);
+
 fn root_cert(params: &mut ConnectParams, path: PathBuf) {
     params.tls.root_cert = Some(path);
 }
@@ -259,6 +262,80 @@ async fn the_server_certificate_is_checked() {
         let err = runtime.connect(params).await.unwrap_err();
         assert_eq!(rejected(err), CertificateProblem::UnknownIssuer, "{mode}");
     }
+
+    // `allow` and `prefer` check the server too when a root certificate is available, as
+    // libpq does, but never refuse it: an untrusted certificate leaves the session encrypted
+    // and unverified (libpq would go on without TLS, or fail), never in plain text. `allow`
+    // uses TLS only with a role the server refuses without it.
+    let defaults = certificates.dir().join("root-only");
+    std::fs::create_dir(&defaults).unwrap();
+    std::fs::copy(certificates.ca_cert(), defaults.join("root.crt")).unwrap();
+    for (mode, user) in [
+        (SslMode::Prefer, None),
+        (SslMode::Allow, Some(TLS_ONLY_USER)),
+    ] {
+        let tls = |verification| everywhere(Encryption::Tls(verification));
+        let base = params(&server, &db, user, mode);
+        let cases: [(&str, Configure<'_>, _); 6] = [
+            (
+                "trusted",
+                &|p| root_cert(p, certificates.ca_cert()),
+                tls(Verification::Ca),
+            ),
+            (
+                "default root.crt",
+                &|p| p.default_cert_dir = Some(defaults.clone()),
+                tls(Verification::Ca),
+            ),
+            (
+                "by address",
+                &|p| {
+                    root_cert(p, certificates.ca_cert());
+                    p.host = "127.0.0.1".to_owned();
+                },
+                tls(Verification::Ca),
+            ),
+            (
+                "untrusted",
+                &|p| root_cert(p, certificates.other_ca_cert()),
+                tls(Verification::None),
+            ),
+            (
+                "revoked",
+                &|p| {
+                    root_cert(p, certificates.ca_cert());
+                    p.tls.crl = Some(certificates.revoking_crl());
+                },
+                tls(Verification::None),
+            ),
+            (
+                "no root",
+                &|p| p.default_cert_dir = None,
+                tls(Verification::None),
+            ),
+        ];
+        for (case, configure, expected) in cases {
+            let mut params = base.clone();
+            configure(&mut params);
+            let connection = runtime
+                .connect(params)
+                .await
+                .unwrap_or_else(|err| panic!("{mode} {case}: {err:?}"));
+            assert_eq!(
+                encryption_seen(&connection).await.unwrap(),
+                expected,
+                "{mode} {case}"
+            );
+        }
+    }
+    // A server that accepts the session without TLS: `allow` never gets to check anything.
+    let mut plain = params(&server, &db, None, SslMode::Allow);
+    root_cert(&mut plain, certificates.ca_cert());
+    let connection = runtime.connect(plain).await.unwrap();
+    assert_eq!(
+        encryption_seen(&connection).await.unwrap(),
+        everywhere(Encryption::None)
+    );
 
     // Issued for another host name: only `verify-full` minds.
     let mut by_address = params(&server, &db, None, SslMode::VerifyFull);
@@ -441,6 +518,24 @@ async fn scram_logins_are_bound_to_the_tls_session() {
         let connection = runtime.connect(relayed).await.unwrap();
         assert_eq!(connection.encryption(), Encryption::Tls(Verification::None));
     }
+
+    // With `prefer` and the server's real root certificate, the relay's own certificate fails
+    // the check: the session stays encrypted and says it is not verified, rather than going on
+    // in plain text as libpq would.
+    let mut relayed = relay.connect_params(&db);
+    relayed.tls.mode = SslMode::Prefer;
+    relayed.tls.root_cert = Some(server.certificates().ca_cert());
+    relayed.channel_binding = ChannelBinding::Disable;
+    let connection = runtime.connect(relayed).await.unwrap();
+    assert_eq!(connection.encryption(), Encryption::Tls(Verification::None));
+    assert_eq!(
+        connection.user().encryption(),
+        Encryption::Tls(Verification::None)
+    );
+    assert_eq!(
+        connection.metadata().encryption(),
+        Encryption::Tls(Verification::None)
+    );
 
     // A login without a password can't be bound: `require` refuses it after the server
     // accepted it.

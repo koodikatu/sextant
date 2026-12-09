@@ -5,6 +5,10 @@
 //! action keeps its defaults. [`watch`] reads the file off the UI thread and checks it again
 //! every [`POLL_INTERVAL`], so a saved change takes effect without a restart.
 //!
+//! The keyboard shortcuts view ([`ShortcutsView`]) changes the file through [`change`]: the file
+//! is read again, the one entry changed with [`sextant_store::keymap::edit`], and written back
+//! atomically, so edits made by hand are kept and the file stays the source of truth.
+//!
 //! Problems never stop the app. An entry that names no action, a key combination that doesn't
 //! parse, or two actions sharing a shortcut are listed as [`KeymapProblem`]s, logged and shown as
 //! a warning in every window; the rest of the file still applies. A file that isn't valid TOML
@@ -21,11 +25,25 @@ use gpui_kit::{
     KeyBindingContextPredicate, Keystroke, OperatingSystem, ParentElement as _, Role, SharedString,
     StatefulInteractiveElement as _, Styled as _, Task, TestSupportExt as _, Window, actions, div,
 };
-use sextant_store::keymap::{KEYMAP_FILE, KeymapFile, KeymapFileProblem};
+use sextant_store::keymap::{
+    BindingChange, KEYMAP_FILE, KeymapEditError, KeymapFile, KeymapFileProblem,
+};
 
 use crate::commands::{self, CommandSpec};
 use crate::t;
 use crate::theme::scale;
+
+mod editor;
+mod view;
+
+pub use editor::{
+    MAX_STROKES, RecordMode, Recording, ShortcutRow, conflicting_with, keys_match, keystroke_keys,
+    new_problems, rows,
+};
+pub use view::{
+    AddShortcut, ChangeShortcut, FocusShortcutSearch, KEY_CONTEXT as SHORTCUTS_KEY_CONTEXT,
+    RemoveShortcuts, ResetShortcuts, SelectNextShortcut, SelectPreviousShortcut, ShortcutsView,
+};
 
 /// How often [`watch`] checks the keymap file for changes.
 pub const POLL_INTERVAL: Duration = Duration::from_secs(1);
@@ -35,7 +53,10 @@ actions!(
     [
         /// Open the keymap file in the system's editor. If it doesn't exist yet, it is created
         /// first, listing every action with its default shortcuts.
-        OpenKeymapFile
+        OpenKeymapFile,
+        /// Open the keyboard shortcuts view, where every command's shortcuts can be searched,
+        /// changed, removed and reset.
+        OpenKeyboardShortcuts
     ]
 );
 
@@ -359,6 +380,13 @@ struct KeymapState {
     file_problems: Vec<KeymapProblem>,
     /// Every problem in effect: the file's, then those found merging it.
     problems: Vec<KeymapProblem>,
+    /// The last change started. The next one waits for it, so changes reach the file in order.
+    writing: Option<Task<()>>,
+    /// Changes started and not finished yet. Reads are ignored meanwhile: they could see the
+    /// file before a change lands and take it for an edit made outside the app.
+    pending_writes: usize,
+    /// Counts the changes started, so a read that began before one of them is ignored.
+    writes_started: u64,
     _watcher: Option<Task<()>>,
 }
 
@@ -373,10 +401,16 @@ pub(crate) fn init(cx: &mut App) {
     cx.set_global(KeymapState::default());
     commands::register(
         cx,
-        [CommandSpec::new(OpenKeymapFile, |cx| {
-            t!(cx, "command-open-keymap-file")
-        })],
+        [
+            CommandSpec::new(OpenKeymapFile, |cx| t!(cx, "command-open-keymap-file")),
+            CommandSpec::new(OpenKeyboardShortcuts, |cx| {
+                t!(cx, "command-open-keyboard-shortcuts")
+            })
+            .context(crate::workspace::KEY_CONTEXT)
+            .default_keys(&["secondary-shift-k"]),
+        ],
     );
+    view::init(cx);
 }
 
 /// Merges the keymap again and applies it: after a command is registered or the file changed.
@@ -522,8 +556,21 @@ pub fn watch(path: PathBuf, cx: &mut App) {
     let task = cx.spawn(async move |cx| {
         loop {
             let path = watched.clone();
+            let started = cx.update(|cx| {
+                cx.try_global::<KeymapState>()
+                    .map(|state| state.writes_started)
+            });
             let read = cx.background_spawn(async move { read_file(&path) }).await;
-            cx.update(|cx| on_read(read, cx));
+            cx.update(|cx| {
+                let current = cx
+                    .try_global::<KeymapState>()
+                    .map(|state| (state.pending_writes, state.writes_started));
+                // A read that raced a change made in the app may hold the file from before it.
+                if current.is_some_and(|(pending, writes)| pending == 0 && Some(writes) == started)
+                {
+                    on_read(read, cx);
+                }
+            });
             cx.background_executor().timer(POLL_INTERVAL).await;
         }
     });
@@ -567,6 +614,142 @@ fn on_read(read: FileRead, cx: &mut App) {
     tracing::info!("keymap file loaded");
     refresh(cx);
 }
+
+/// The shortcuts in the user's keymap file for the action named `action`, or `None` when the
+/// file doesn't name it and it has its defaults.
+pub fn user_keys<'a>(cx: &'a App, action: &str) -> Option<&'a [String]> {
+    cx.try_global::<KeymapState>()
+        .and_then(|state| state.user.as_ref())
+        .and_then(|file| file.get(action))
+        .map(|entry| entry.keys())
+}
+
+/// The keymap file in effect: the last version that parsed, if any.
+pub fn user_file(cx: &App) -> Option<&KeymapFile> {
+    cx.try_global::<KeymapState>()
+        .and_then(|state| state.user.as_ref())
+}
+
+/// The shortcuts of `command` in effect, as written: the user's, or its defaults.
+pub fn keys_of(command: &CommandSpec, cx: &App) -> Vec<String> {
+    match user_keys(cx, command.name()) {
+        Some(keys) => keys.to_vec(),
+        None => command.defaults().iter().map(|k| (*k).to_owned()).collect(),
+    }
+}
+
+/// Makes `change` to the shortcuts of the action named `action`, saves it in the keymap file and
+/// applies it at once.
+///
+/// The file is read again off the UI thread, so an edit made by hand since it was last read is
+/// kept, then changed with [`sextant_store::keymap::edit`] and written atomically. A file that
+/// doesn't exist yet is created from [`template`]. Changes are written one after another, in
+/// the order they were made. A file that can't be changed (it doesn't parse, say) is left as it
+/// is, and the error is shown in every window. Before [`watch`], the change only applies until
+/// the app quits.
+pub fn change(action: &'static str, change: BindingChange, cx: &mut App) {
+    let Some(state) = cx.try_global::<KeymapState>() else {
+        return;
+    };
+    let Some(path) = state.path.clone() else {
+        let user = state.user.clone().unwrap_or_default();
+        cx.global_mut::<KeymapState>().user = Some(user.with_change(action, &change));
+        refresh(cx);
+        return;
+    };
+    let template = template(cx);
+    let state = cx.global_mut::<KeymapState>();
+    let previous = state.writing.take();
+    state.pending_writes += 1;
+    state.writes_started += 1;
+    let task = cx.spawn(async move |cx| {
+        if let Some(previous) = previous {
+            previous.await;
+        }
+        let result = cx
+            .background_spawn(async move { edit_file(&path, &template, action, &change) })
+            .await;
+        cx.update(|cx| {
+            let state = cx.global_mut::<KeymapState>();
+            state.pending_writes = state.pending_writes.saturating_sub(1);
+            match result {
+                Ok(text) => on_read(Ok(Some(text)), cx),
+                Err(err) => show_change_failed(&err, cx),
+            }
+        });
+    });
+    cx.global_mut::<KeymapState>().writing = Some(task);
+}
+
+/// Why a change couldn't be saved in the keymap file.
+#[derive(Debug)]
+enum ChangeError {
+    /// Reading or writing the file failed; the operating system's message.
+    Io(String),
+    /// The file's contents can't be changed safely.
+    Edit(KeymapEditError),
+}
+
+/// Reads the keymap file, or `template` when there is none, makes `change` to `action` and writes
+/// the result atomically. Returns the new text. Blocking: call it off the UI thread.
+fn edit_file(
+    path: &Path,
+    template: &str,
+    action: &str,
+    change: &BindingChange,
+) -> Result<String, ChangeError> {
+    let current = sextant_store::fs::read_optional(path)
+        .map_err(|err| ChangeError::Io(err.to_string()))?
+        .unwrap_or_else(|| template.to_owned());
+    let text = sextant_store::keymap::edit(&current, action, change).map_err(ChangeError::Edit)?;
+    sextant_store::fs::write_atomic(path, text.as_bytes())
+        .map_err(|err| ChangeError::Io(err.to_string()))?;
+    Ok(text)
+}
+
+/// Shows in every window that a change couldn't be saved, and why.
+fn show_change_failed(err: &ChangeError, cx: &mut App) {
+    tracing::warn!(?err, "cannot change the keymap file");
+    let message = match err {
+        ChangeError::Io(detail) => t!(cx, "keymap-change-failed-io", detail = detail.as_str()),
+        ChangeError::Edit(KeymapEditError::Syntax(syntax)) => match syntax.line() {
+            Some(line) => t!(
+                cx,
+                "keymap-change-failed-syntax-line",
+                file = KEYMAP_FILE,
+                line = line,
+                detail = syntax.message()
+            ),
+            None => t!(
+                cx,
+                "keymap-change-failed-syntax",
+                file = KEYMAP_FILE,
+                detail = syntax.message()
+            ),
+        },
+        ChangeError::Edit(KeymapEditError::BindingsNotATable) => {
+            t!(cx, "keymap-change-failed-bindings", file = KEYMAP_FILE)
+        }
+    };
+    let title = t!(cx, "keymap-change-failed-title", file = KEYMAP_FILE);
+    for window in cx.windows() {
+        let note = Notification::new()
+            .with_type(NotificationType::Error)
+            .id::<ChangeFailed>();
+        let note = notice(
+            note,
+            title.clone(),
+            "keymap-change-failed",
+            vec![message.clone()],
+        );
+        window
+            .update(cx, |_, window, cx| window.push_notification(note, cx))
+            .ok();
+    }
+}
+
+/// Marks the error notification of a failed change, so a newer one replaces it.
+struct ChangeFailed;
 
 /// Opens the keymap file with the system, creating it from [`template`] first if it is missing.
 fn open_keymap_file(cx: &mut App) {

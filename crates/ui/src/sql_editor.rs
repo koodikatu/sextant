@@ -10,13 +10,19 @@
 //! workspace shows that on its tab and asks before closing it. Files are read and written off
 //! the UI thread.
 //!
-//! An editor works on one saved connection, which a new editor takes from the active tab.
+//! Each editor works on one saved connection, chosen with [`ChooseConnection`]. It runs the
+//! statement at the cursor, the selection or the whole script there ([`running`]), shows the
+//! run's progress in its status line, and shows an error inline, marked in the text.
+//!
 //! Completion suggests key words, schemas, tables, columns and functions from that
 //! connection's schema ([`completion`]).
 
 mod comment;
 pub mod completion;
 mod highlight;
+pub mod picker;
+pub mod run;
+pub mod running;
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
@@ -31,20 +37,27 @@ use gpui_kit::base::input::{
     ShowCompletions, SyntaxContext, Undo, set_language_config,
 };
 use gpui_kit::component::WindowExt as _;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Editor;
 use gpui_kit::component::notification::{Notification, NotificationType};
+use gpui_kit::component::{Sizable as _, h_flex, v_flex};
 use gpui_kit::{
     App, AppContext as _, Context, Entity, FocusHandle, Focusable, Global, PathPromptOptions,
-    Pixels, SharedString, Subscription, Task, Window, actions, div, prelude::*, px,
+    Pixels, Role, SharedString, Subscription, Task, TestSupportExt as _, WeakEntity, Window,
+    actions, div, prelude::*, px,
 };
 use sextant_core::connection::ProfileId;
 use sextant_store::script::{self, Encoding, ReadError, Script};
 
 pub use highlight::{Highlight, LANGUAGE, SqlHighlighter};
+pub use picker::ConnectionPicker;
+pub use run::{RunModel, ScriptEvents};
+pub use running::{ManagerExecutor, Readiness, RunNotice, ScriptExecutor, ShownError, Started};
 
 use crate::commands::{self, CommandSpec};
+use crate::connections::{self, connection_tags, marker_color};
 use crate::settings;
-use crate::theme::scale;
+use crate::theme::{ActiveTokens as _, scale};
 use crate::workspace::{self, TabItem, Workspace};
 
 /// The key context of a SQL editor. Its bindings apply while focus is in the editor.
@@ -74,6 +87,18 @@ actions!(
         /// Load the schema that autocompletion suggests from again, from the editor's
         /// connection.
         RefreshCompletions,
+        /// Run the selected text, or the statement at the cursor when nothing is selected.
+        RunStatement,
+        /// Run every statement of the script.
+        RunScript,
+        /// Cancel the running query, with a cancel request to the server.
+        CancelRun,
+        /// Move the cursor to the error of the last run.
+        GoToError,
+        /// Hide the error of the last run.
+        DismissError,
+        /// Choose the saved connection the editor runs its statements on.
+        ChooseConnection,
     ]
 );
 
@@ -126,6 +151,33 @@ pub(crate) fn init(cx: &mut App) {
                 crate::t!(cx, "command-refresh-completions")
             }))
             .default_keys(&["f5"]),
+            editor(CommandSpec::new(RunStatement, |cx| {
+                crate::t!(cx, "command-run-statement")
+            }))
+            .default_keys(&["secondary-enter"]),
+            editor(CommandSpec::new(RunScript, |cx| {
+                crate::t!(cx, "command-run-script")
+            }))
+            .default_keys(&["secondary-shift-enter"]),
+            // Escape first does what it does in any text field (drop extra cursors, close a
+            // popup); only when that has nothing to do does it reach the editor and cancel.
+            editor(CommandSpec::new(CancelRun, |cx| {
+                crate::t!(cx, "command-cancel-run")
+            }))
+            .default_keys(&["escape"]),
+            editor(CommandSpec::new(GoToError, |cx| {
+                crate::t!(cx, "command-go-to-error")
+            }))
+            .default_keys(&["f8"]),
+            editor(CommandSpec::new(DismissError, |cx| {
+                crate::t!(cx, "command-dismiss-error")
+            }))
+            .default_keys(&["shift-escape"]),
+            // The key DBeaver users know for choosing the active connection.
+            editor(CommandSpec::new(ChooseConnection, |cx| {
+                crate::t!(cx, "command-choose-connection")
+            }))
+            .default_keys(&["secondary-9"]),
             // gpui-kit's editing actions. Registering them puts them in the palette and lets the
             // keymap file rebind them; these defaults replace gpui-kit's own.
             input(CommandSpec::new(Undo, |cx| crate::t!(cx, "command-undo")))
@@ -218,12 +270,22 @@ pub struct SqlEditor {
     saves: Arc<Saves>,
     /// The size of the text, from the `editor.font_size` setting.
     font_size: Pixels,
-    /// The saved connection the script works on.
+    /// The saved connection the script runs on.
     connection: Option<ProfileId>,
-    /// The same, for the completion provider, which can't read the editor while it updates.
+    /// Where scripts run.
+    executor: Rc<dyn ScriptExecutor>,
+    /// The run going on, the last one, and what the editor shows about them.
+    runs: running::Runs,
+    /// The connection picker, while it is open.
+    picker: Option<WeakEntity<ConnectionPicker>>,
+    /// The workspace the editor is open in, whose results panel shows what its scripts return.
+    workspace: Option<WeakEntity<Workspace>>,
+    /// The editor's connection, for the completion provider, which can't read the editor while
+    /// it updates.
     completion_connection: Rc<RefCell<Option<ProfileId>>>,
     _changes: Subscription,
     _settings: Subscription,
+    _connections: Subscription,
 }
 
 impl SqlEditor {
@@ -280,6 +342,22 @@ impl SqlEditor {
                 cx.notify();
             }
         });
+        // A run waiting for its connection starts once the connection opens; a deleted
+        // connection is no longer the editor's.
+        let connections = cx.observe_in(
+            &connections::manager(cx),
+            window,
+            |this: &mut Self, manager, window, cx| {
+                if let Some(id) = &this.connection
+                    && !manager.read(cx).is_loading()
+                    && manager.read(cx).profile(id).is_none()
+                {
+                    this.assign_connection(None, cx);
+                }
+                this.resume_pending(window, cx);
+                cx.notify();
+            },
+        );
         Self {
             editor,
             file,
@@ -291,9 +369,54 @@ impl SqlEditor {
             font_size: font_size(cx),
             connection: None,
             completion_connection,
+            executor: Rc::new(ManagerExecutor),
+            runs: running::Runs::default(),
+            picker: None,
+            workspace: None,
             _changes: changes,
             _settings: settings,
+            _connections: connections,
         }
+    }
+
+    /// The saved connection the script runs on, if one was chosen.
+    pub fn connection(&self) -> Option<&ProfileId> {
+        self.connection.as_ref()
+    }
+
+    /// Makes the script run on the saved connection `connection`, or on none.
+    pub fn set_connection(&mut self, connection: Option<ProfileId>, cx: &mut Context<Self>) {
+        if self.connection != connection {
+            self.assign_connection(connection, cx);
+            self.runs.notice = None;
+            cx.notify();
+        }
+    }
+
+    /// Sets the connection, and the one completion suggests from. Completion starts loading
+    /// that connection's schema if it is open.
+    fn assign_connection(&mut self, connection: Option<ProfileId>, cx: &mut Context<Self>) {
+        if let Some(id) = &connection {
+            completion::schema_cache(id, cx);
+        }
+        self.connection.clone_from(&connection);
+        *self.completion_connection.borrow_mut() = connection;
+    }
+
+    /// Makes the editor run its scripts through `executor`, such as a scripted one in tests.
+    pub fn set_executor(&mut self, executor: Rc<dyn ScriptExecutor>) {
+        self.executor = executor;
+    }
+
+    /// Opens the picker that chooses the editor's connection.
+    pub fn choose_connection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let picker = picker::open(&cx.entity(), window, cx);
+        self.picker = Some(picker.downgrade());
+    }
+
+    /// The connection picker, while it is open.
+    pub fn connection_picker(&self) -> Option<Entity<ConnectionPicker>> {
+        self.picker.as_ref().and_then(WeakEntity::upgrade)
     }
 
     /// The size of the editor's text.
@@ -304,24 +427,6 @@ impl SqlEditor {
     /// The editing state: the text, the selections and the undo history.
     pub fn editor(&self) -> &Entity<EditorState> {
         &self.editor
-    }
-
-    /// The saved connection the script works on, if it has one.
-    pub fn connection(&self) -> Option<&ProfileId> {
-        self.connection.as_ref()
-    }
-
-    /// Makes the script work on the saved connection `connection`, or on none. Completion
-    /// starts loading that connection's schema if it is open.
-    pub fn set_connection(&mut self, connection: Option<ProfileId>, cx: &mut Context<Self>) {
-        if self.connection != connection {
-            if let Some(id) = &connection {
-                completion::schema_cache(id, cx);
-            }
-            self.connection.clone_from(&connection);
-            *self.completion_connection.borrow_mut() = connection;
-            cx.notify();
-        }
     }
 
     /// Loads the schema that completion suggests from again, from the editor's connection.
@@ -504,10 +609,32 @@ impl TabItem for SqlEditor {
 
 impl Render for SqlEditor {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
+        v_flex()
             .id("sql-editor")
             .key_context(KEY_CONTEXT)
             .size_full()
+            .on_action(cx.listener(|this, _: &RunStatement, window, cx| {
+                this.run_statement(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &RunScript, window, cx| {
+                this.run_script(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &CancelRun, window, cx| {
+                if !this.cancel_run(window, cx) {
+                    cx.propagate();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &GoToError, window, cx| {
+                this.go_to_error(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &DismissError, _, cx| {
+                if !this.dismiss_error(cx) {
+                    cx.propagate();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ChooseConnection, window, cx| {
+                this.choose_connection(window, cx);
+            }))
             .on_action(cx.listener(|this, _: &Save, window, cx| {
                 this.save(window, cx).detach();
             }))
@@ -533,13 +660,272 @@ impl Render for SqlEditor {
                 }
             }))
             .child(
-                Editor::new(&self.editor)
-                    .size_full()
-                    .text_size(self.font_size)
-                    .bordered(false)
-                    .aria_label(crate::t!(cx, "sql-editor-label")),
+                div().flex_1().min_h_0().child(
+                    Editor::new(&self.editor)
+                        .size_full()
+                        .text_size(self.font_size)
+                        .bordered(false)
+                        .aria_label(crate::t!(cx, "sql-editor-label")),
+                ),
             )
+            .children(self.render_error(cx))
+            .child(self.render_status_line(cx))
     }
+}
+
+impl SqlEditor {
+    /// The error of the last run, inline under the text: the server's message, detail, hint
+    /// and context, where it is, and a way to go there.
+    fn render_error(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let shown = self.runs.error.as_ref()?;
+        let tokens = *cx.tokens();
+        let error = &shown.error;
+        let headline = match error.server() {
+            Some(server) => crate::t!(
+                cx,
+                "run-error-headline",
+                severity = server.severity.as_str(),
+                code = server.code.as_str(),
+                message = server.message.as_str()
+            ),
+            None => run::error_message(&error.error, cx),
+        };
+        let mut lines: Vec<(&'static str, SharedString, SharedString)> = Vec::new();
+        if let Some(server) = error.server() {
+            let fields = [
+                (
+                    "sql-editor-run-error-detail",
+                    crate::t!(cx, "run-error-detail"),
+                    &server.detail,
+                ),
+                (
+                    "sql-editor-run-error-hint",
+                    crate::t!(cx, "run-error-hint"),
+                    &server.hint,
+                ),
+                (
+                    "sql-editor-run-error-context",
+                    crate::t!(cx, "run-error-context"),
+                    &server.context,
+                ),
+            ];
+            lines.extend(fields.into_iter().filter_map(|(id, label, text)| {
+                text.as_ref()
+                    .map(|text| (id, label, SharedString::from(text.clone())))
+            }));
+        }
+        let place = self.error_place(cx);
+        let can_go = shown.marked;
+        Some(
+            v_flex()
+                .id("sql-editor-run-error")
+                .test_support()
+                .role(Role::Alert)
+                .aria_label(headline.clone())
+                .flex_none()
+                .gap(scale::SPACE_XS)
+                .px(scale::SPACE_MD)
+                .py(scale::SPACE_SM)
+                .border_t(scale::SIZE_BORDER)
+                .border_color(tokens.status_danger)
+                .bg(tokens.status_danger_soft)
+                .child(
+                    h_flex()
+                        .gap(scale::SPACE_SM)
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_color(tokens.status_danger)
+                                .child(headline),
+                        )
+                        .when(can_go, |row| {
+                            row.child(
+                                Button::new("sql-editor-go-to-error")
+                                    .small()
+                                    .ghost()
+                                    .label(crate::t!(cx, "command-go-to-error"))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.go_to_error(window, cx);
+                                    })),
+                            )
+                        })
+                        .child(
+                            Button::new("sql-editor-dismiss-error")
+                                .small()
+                                .ghost()
+                                .label(crate::t!(cx, "command-dismiss-error"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.dismiss_error(cx);
+                                })),
+                        ),
+                )
+                .children(lines.into_iter().map(|(id, label, text)| {
+                    h_flex()
+                        .id(id)
+                        .test_support()
+                        .aria_label(text.clone())
+                        .gap(scale::SPACE_SM)
+                        .child(div().flex_none().text_color(tokens.text_muted).child(label))
+                        .child(div().flex_1().child(text))
+                }))
+                .child(
+                    div()
+                        .id("sql-editor-run-error-place")
+                        .test_support()
+                        .aria_label(place.clone())
+                        .text_color(tokens.text_muted)
+                        .child(place),
+                ),
+        )
+    }
+
+    /// Where the error of the last run is, in words: its statement, and its line and column in
+    /// the text as it is now when the error is marked, else as it was when the run started.
+    pub fn error_place(&self, cx: &App) -> SharedString {
+        let Some(shown) = &self.runs.error else {
+            return SharedString::default();
+        };
+        let error = &shown.error;
+        let (_, at) = self.error_marks(cx);
+        let position = match (shown.marked, at) {
+            (true, Some(at)) => {
+                let text = self.editor.read(cx).text().to_string();
+                let index = sextant_core::query::LineIndex::new(&text);
+                Some(index.position(&text, at.start))
+            }
+            (_, _) => error.position,
+        };
+        let statement = error.statement + 1;
+        let total = error.of;
+        let place = match position {
+            Some(position) => crate::t!(
+                cx,
+                "run-error-place",
+                statement = statement,
+                total = total,
+                line = position.line + 1,
+                column = position.column + 1
+            ),
+            None => crate::t!(
+                cx,
+                "run-error-statement",
+                statement = statement,
+                total = total
+            ),
+        };
+        if shown.marked {
+            place
+        } else {
+            crate::t!(cx, "run-error-changed", place = place.to_string())
+        }
+    }
+
+    /// The line under the text: the editor's connection, which opens the picker, and the state
+    /// of the last run, with a cancel button while it runs.
+    fn render_status_line(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let tokens = *cx.tokens();
+        let manager = connections::manager(cx);
+        let profile = self
+            .connection
+            .as_ref()
+            .and_then(|id| manager.read(cx).profile(id).cloned());
+        let (connection_name, marker) = match &profile {
+            Some(profile) => (
+                SharedString::from(profile.name.clone()),
+                marker_color(profile, &tokens),
+            ),
+            None => (crate::t!(cx, "sql-editor-no-connection"), tokens.env_none),
+        };
+        let status = self.run_status(cx);
+        let status_color = if self.runs.notice.is_some() {
+            tokens.status_warning
+        } else if self.runs.error.is_some() {
+            tokens.status_danger
+        } else {
+            tokens.text_muted
+        };
+        h_flex()
+            .id("sql-editor-status")
+            .flex_none()
+            .h(scale::SIZE_STATUSBAR)
+            .px(scale::SPACE_SM)
+            .gap(scale::SPACE_SM)
+            .border_t(scale::SIZE_BORDER)
+            .border_color(tokens.border_subtle)
+            .bg(tokens.surface_chrome)
+            .text_xs()
+            .child(
+                Button::new("sql-editor-connection")
+                    .xsmall()
+                    .ghost()
+                    .tooltip(crate::t!(cx, "command-choose-connection"))
+                    .child(
+                        h_flex()
+                            .gap(scale::SPACE_XS)
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .size(scale::SIZE_DOT)
+                                    .rounded_full()
+                                    .bg(marker),
+                            )
+                            .child(
+                                div()
+                                    .id("sql-editor-connection-name")
+                                    .test_support()
+                                    .aria_label(connection_name.clone())
+                                    .child(connection_name),
+                            ),
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.choose_connection(window, cx);
+                    })),
+            )
+            .children(profile.as_ref().map(|profile| {
+                h_flex().gap(scale::SPACE_XS).children(connection_tags(
+                    "sql-editor-status",
+                    profile,
+                    &tokens,
+                    cx,
+                ))
+            }))
+            .child(
+                div()
+                    .id("sql-editor-run-status")
+                    .test_support()
+                    .role(Role::Status)
+                    .aria_label(status.clone())
+                    .flex_1()
+                    .truncate()
+                    .text_color(status_color)
+                    .child(status),
+            )
+            .when(self.is_running(), |line| {
+                line.child(
+                    Button::new("sql-editor-cancel-run")
+                        .xsmall()
+                        .ghost()
+                        .label(crate::t!(cx, "command-cancel-run"))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.cancel_run(window, cx);
+                        })),
+                )
+            })
+    }
+}
+
+/// Checks `script` before it runs on `connection`, and calls `run` if it may.
+///
+/// This is the hand-over point to the safety checks (#22): confirming destructive statements on
+/// protected connections and refusing to lift read-only.
+fn guard_script(
+    _connection: &ProfileId,
+    _script: &sextant_pg::sql::Script,
+    window: &mut Window,
+    cx: &mut App,
+    run: impl FnOnce(&mut Window, &mut App) + 'static,
+) {
+    run(window, cx);
 }
 
 /// The editor font size setting, in pixels.
@@ -574,9 +960,11 @@ pub(crate) fn new_editor(
     cx: &mut Context<Workspace>,
 ) -> Entity<SqlEditor> {
     let connection = workspace.active_connection(cx);
+    let opener = cx.weak_entity();
     let editor = cx.new(|cx| {
         let mut editor = SqlEditor::new(window, cx);
-        editor.set_connection(connection, cx);
+        editor.assign_connection(connection, cx);
+        editor.workspace = Some(opener);
         editor
     });
     workspace.open_tab(editor.clone(), window, cx);
@@ -630,9 +1018,11 @@ pub fn open_file(path: PathBuf, window: &mut Window, cx: &mut Context<Workspace>
                     Ok(script) => {
                         remember_directory(&file, cx);
                         let connection = workspace.active_connection(cx);
+                        let opener = cx.weak_entity();
                         let editor = cx.new(|cx| {
                             let mut editor = SqlEditor::for_file(file, script, window, cx);
-                            editor.set_connection(connection, cx);
+                            editor.assign_connection(connection, cx);
+                            editor.workspace = Some(opener);
                             editor
                         });
                         workspace.open_tab(editor, window, cx);

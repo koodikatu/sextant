@@ -4,7 +4,8 @@
 //! in either wire format. Decoding never fails: a value that can't be read as its type, or a
 //! type Sextant doesn't know, becomes [`Value::Unknown`] with the text the server sent. For
 //! those types the server's text form is the only readable one, so [`Decoder::format`] asks
-//! for the text format; binary data of an unknown type can only be shown as hex.
+//! for the text format, and [`RowDecoder`] requests each column in its decoder's format. Binary
+//! data of an unknown type can only be shown as hex.
 //!
 //! Domains are decoded as their base type. Text decoding expects PostgreSQL's default output
 //! settings (`DateStyle` ISO, `IntervalStyle` postgres, `bytea_output` hex); text in another
@@ -108,6 +109,10 @@ impl Decoder {
 }
 
 /// Decodes whole rows from the driver, each column in the format it was requested in.
+///
+/// Rows must be fetched with [`RowDecoder::result_formats`], through the driver's
+/// `Client::query_raw_with_result_formats` (a patch in `third_party/tokio-postgres`): the plain
+/// `query` methods request every column in binary.
 #[derive(Clone, Debug)]
 pub struct RowDecoder {
     columns: Vec<Decoder>,
@@ -135,6 +140,14 @@ impl RowDecoder {
         &self.formats
     }
 
+    /// The formats to request the columns in, as the driver takes them.
+    pub fn result_formats(&self) -> impl ExactSizeIterator<Item = tokio_postgres::types::Format> {
+        self.formats.iter().map(|format| match format {
+            Format::Text => tokio_postgres::types::Format::Text,
+            Format::Binary => tokio_postgres::types::Format::Binary,
+        })
+    }
+
     /// Decodes every value of `row`, which must have the columns this decoder was made for.
     pub fn decode(&self, row: &tokio_postgres::Row) -> Vec<Value> {
         self.columns
@@ -149,14 +162,14 @@ impl RowDecoder {
     }
 }
 
-/// The wire format the query engine requests for each result column.
+/// The wire format the query engine requests for each result column: its decoder's
+/// [`Decoder::format`]. Known types arrive in binary, which is compact and exact; everything
+/// else arrives as the server's text form, which is also the only format of a type without a
+/// binary send function.
 ///
-/// This is the one place that decides it. `tokio-postgres` binds every result column in
-/// binary and can't ask for text format per column, so every column is requested, and arrives,
-/// in binary, even when its decoder prefers text ([`Decoder::format`]): such values show as hex.
-/// Requesting [`Decoder::format`] for each column is #55.
+/// This is the one place that decides it (ADR 0013).
 fn requested_formats(columns: &[Decoder]) -> Vec<Format> {
-    vec![Format::Binary; columns.len()]
+    columns.iter().map(Decoder::format).collect()
 }
 
 /// A value's bytes as they came from the server, whatever its type.

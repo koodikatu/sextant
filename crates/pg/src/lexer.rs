@@ -14,7 +14,8 @@
 //! quoted identifier or comment runs to the end of the text and is marked as such, and a
 //! character that starts no token is [`TokenKind::Unknown`]. Every token starts and ends on a
 //! character boundary, and lexing from the start of any token gives the same tokens from there
-//! on, which is what lets an editor lex again only around an edit.
+//! on. Together with [`Token::reach`], which says how much of the text decided a token, this is
+//! what lets an editor lex again only around an edit.
 
 mod keywords;
 
@@ -86,6 +87,7 @@ pub struct Token {
     kind: TokenKind,
     range: Range<usize>,
     terminated: bool,
+    reach: usize,
 }
 
 impl Token {
@@ -114,6 +116,19 @@ impl Token {
     pub fn is_terminated(&self) -> bool {
         self.terminated
     }
+
+    /// How far into the text the lexer had looked when it made this token: one past the last
+    /// byte it read for this token or any token before it. This token and every one before it
+    /// stay the same whatever text replaces the bytes from `reach` on.
+    ///
+    /// It never decreases from one token to the next. It is at least [`end`](Self::end), and
+    /// it can be far past it: whether a lone `$` starts a dollar-quoted string depends on
+    /// whether a `$` ends the tag after it (`$tag$`). It is one past the end of the text when
+    /// the lexer looked for more: adding text at the end could then change the token, such as
+    /// `1e` followed by `5`.
+    pub fn reach(&self) -> usize {
+        self.reach
+    }
 }
 
 /// The tokens of `text`, in order. Together they cover the whole text.
@@ -122,6 +137,7 @@ pub fn tokenize(text: &str) -> Tokens<'_> {
         text,
         bytes: text.as_bytes(),
         pos: 0,
+        reach: 0,
     }
 }
 
@@ -150,7 +166,14 @@ pub fn keywords() -> &'static [&'static str] {
 /// to the end. `None` when `token` doesn't start with a dollar-quote delimiter.
 pub fn dollar_quote_body(token: &str) -> Option<Range<usize>> {
     let bytes = token.as_bytes();
-    let delimiter = dollar_delimiter(bytes, 0)?;
+    if bytes.first() != Some(&b'$') {
+        return None;
+    }
+    let tag_end = dollar_tag_end(bytes, 0);
+    if bytes.get(tag_end) != Some(&b'$') {
+        return None;
+    }
+    let delimiter = tag_end + 1;
     let rest = &bytes[delimiter..];
     let closing = &bytes[..delimiter];
     let end = if rest.len() >= delimiter && rest.ends_with(closing) {
@@ -161,11 +184,9 @@ pub fn dollar_quote_body(token: &str) -> Option<Range<usize>> {
     Some(delimiter..end.max(delimiter))
 }
 
-/// The length of the dollar-quote delimiter (`$$` or `$tag$`) at `at`, if there is one.
-fn dollar_delimiter(bytes: &[u8], at: usize) -> Option<usize> {
-    if bytes.get(at) != Some(&b'$') {
-        return None;
-    }
+/// Where the tag of a dollar-quote delimiter would end, after the `$` at `at`: at the first byte
+/// that can't be part of the tag. The delimiter is `bytes[at..=end]` if that byte is a `$`.
+fn dollar_tag_end(bytes: &[u8], at: usize) -> usize {
     let mut pos = at + 1;
     if bytes.get(pos).is_some_and(|&b| is_ident_start(b)) {
         pos += 1;
@@ -176,7 +197,7 @@ fn dollar_delimiter(bytes: &[u8], at: usize) -> Option<usize> {
             pos += 1;
         }
     }
-    (bytes.get(pos) == Some(&b'$')).then_some(pos + 1 - at)
+    pos
 }
 
 /// The iterator [`tokenize`] returns.
@@ -185,6 +206,8 @@ pub struct Tokens<'a> {
     text: &'a str,
     bytes: &'a [u8],
     pos: usize,
+    /// One past the last position read so far, including positions past the end.
+    reach: usize,
 }
 
 impl Tokens<'_> {
@@ -193,8 +216,16 @@ impl Tokens<'_> {
         self.text
     }
 
-    fn peek(&self, ahead: usize) -> Option<u8> {
-        self.bytes.get(self.pos + ahead).copied()
+    /// The byte `ahead` bytes past the current position, if there is one.
+    fn peek(&mut self, ahead: usize) -> Option<u8> {
+        self.look(self.pos + ahead)
+    }
+
+    /// The byte at `at`, if there is one. Every byte the lexer reads goes through here, so
+    /// that it knows how far it has looked.
+    fn look(&mut self, at: usize) -> Option<u8> {
+        self.reach = self.reach.max(at + 1);
+        self.bytes.get(at).copied()
     }
 
     fn skip_while(&mut self, keep: impl Fn(u8) -> bool) {
@@ -326,7 +357,8 @@ impl Tokens<'_> {
     fn word(&mut self) -> (TokenKind, bool) {
         let start = self.pos;
         self.skip_while(is_ident_cont);
-        let word = &self.bytes[start..self.pos];
+        let bytes = self.bytes;
+        let word = &bytes[start..self.pos];
         match (word, self.peek(0), self.peek(1)) {
             ([b'e' | b'E'], Some(b'\''), _) => {
                 self.pos += 1;
@@ -357,19 +389,25 @@ impl Tokens<'_> {
             self.skip_while(|b| b.is_ascii_digit());
             return (TokenKind::Parameter, true);
         }
-        let Some(delimiter) = dollar_delimiter(self.bytes, self.pos) else {
+        // The tag can be any length, so this can look far ahead: `$abc def` is a lone `$`,
+        // while `$abc$` opens a string.
+        let tag_end = dollar_tag_end(self.bytes, self.pos);
+        if self.look(tag_end) != Some(b'$') {
             return self.single(TokenKind::Unknown);
-        };
-        let open = self.pos..self.pos + delimiter;
-        self.pos = open.end;
-        let needle = &self.bytes[open];
-        match find(&self.bytes[self.pos..], needle) {
+        }
+        let bytes = self.bytes;
+        let needle = &bytes[self.pos..=tag_end];
+        self.pos = tag_end + 1;
+        match find(&bytes[self.pos..], needle) {
             Some(at) => {
                 self.pos += at + needle.len();
                 (TokenKind::DollarString, true)
             }
             None => {
-                self.pos = self.bytes.len();
+                // It looked for its closing delimiter up to the end of the text, and more text
+                // could hold it.
+                self.pos = bytes.len();
+                self.look(self.pos);
                 (TokenKind::DollarString, false)
             }
         }
@@ -450,10 +488,12 @@ impl Iterator for Tokens<'_> {
         }
         let start = self.pos;
         let (kind, terminated) = self.lex();
+        self.reach = self.reach.max(self.pos);
         Some(Token {
             kind,
             range: start..self.pos,
             terminated,
+            reach: self.reach,
         })
     }
 }
