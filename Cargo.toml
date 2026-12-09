@@ -28,7 +28,14 @@ unic-langid = "0.9"
 
 anyhow = "1"
 thiserror = "2"
+
+# Logging (ADR 0007). Library crates use only the `tracing` facade; the binary installs the
+# subscriber and the log file.
 tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["std", "fmt", "env-filter", "registry", "tracing-log"] }
+tracing-appender = "0.2"
+
+proptest = "1"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
