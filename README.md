@@ -32,6 +32,11 @@ cargo run -p sextant
 Logs go to `~/Library/Logs/Sextant/` on macOS and `~/.local/state/sextant/` on Linux. Set
 `SEXTANT_LOG=info,sextant=debug` for more detail (see [`CONTRIBUTING.md`](CONTRIBUTING.md#attaching-logs-to-a-bug-report)).
 
+Saved connections are in `connections.toml`, in `~/Library/Application Support/Sextant/` on macOS
+and `~/.config/sextant/` on Linux. Passwords are never in that file: they are kept in the macOS
+Keychain, or on Linux in the Secret Service (GNOME Keyring, KWallet, KeePassXC). Without a
+keychain, Sextant asks for the password and keeps it in memory until it quits.
+
 ## Checks
 
 `cargo xtask ci` runs what CI runs: formatting, clippy, `cargo deny`, a secret scan of the git

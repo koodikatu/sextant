@@ -1,3 +1,9 @@
 //! On-disk storage for connection profiles, settings and query history.
 //!
-//! Secrets never go through this crate's files: they are kept in the OS keychain.
+//! Secrets never go through this crate's files: they are kept in the OS keychain
+//! ([`keychain`]), or in memory when there is none.
+
+pub mod fs;
+pub mod import;
+pub mod keychain;
+pub mod profiles;

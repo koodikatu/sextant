@@ -1,0 +1,520 @@
+//! Saved connection profiles: settings in a TOML file, passwords in the keychain.
+//!
+//! [`ProfileStore`] owns the profile file and keeps it in sync with every change. Its writes
+//! are atomic. Passwords never go into the file: they are saved in a [`Keychain`], filed under
+//! the profile's [`ProfileId`]. When there is no keychain, passwords are kept in memory until the
+//! app quits, and nothing else is written.
+//!
+//! All methods do blocking I/O (files, and D-Bus or Keychain Services calls). Call them off the
+//! UI thread.
+
+use std::collections::{BTreeMap, HashMap};
+use std::io;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use sextant_core::connection::{
+    ConnectionProfile, Environment, ProfileColor, ProfileError, ProfileId, SslMode, TlsSettings,
+};
+use sextant_core::secret::Secret;
+
+use crate::fs::{read_optional, write_atomic};
+use crate::keychain::{Keychain, KeychainError};
+
+/// The name of the profile file inside the configuration directory.
+pub const PROFILES_FILE: &str = "connections.toml";
+
+/// The version of the profile file format this build writes. Files with a newer version are
+/// refused rather than overwritten, so an older build never destroys a newer one's profiles.
+pub const FORMAT_VERSION: u32 = 1;
+
+/// The comment at the top of every profile file.
+const FILE_HEADER: &str = "\
+# Sextant connection profiles.
+# Passwords are not stored in this file: they are kept in the system keychain.
+";
+
+/// A profile together with its identity in the store.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SavedProfile {
+    /// The profile's stable identity.
+    pub id: ProfileId,
+    /// The profile's settings.
+    pub profile: ConnectionProfile,
+}
+
+/// Where a password given to the store ended up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PasswordStorage {
+    /// Saved in the OS keychain.
+    Keychain,
+    /// Kept in memory until the app quits: there is no usable keychain, or the profile doesn't
+    /// save its password.
+    Session,
+}
+
+/// What to do with a profile's password when the profile is updated.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PasswordChange {
+    /// Keep the password as it is.
+    Keep,
+    /// Replace the password.
+    Set(Secret),
+    /// Forget the password, in the keychain and in memory.
+    Clear,
+}
+
+/// Why the store couldn't do what was asked.
+#[derive(Debug, thiserror::Error)]
+pub enum StoreError {
+    /// The profile file couldn't be read or written.
+    #[error("cannot access the connection file {}: {source}", path.display())]
+    Io {
+        /// The profile file.
+        path: PathBuf,
+        /// What went wrong.
+        source: io::Error,
+    },
+    /// The profile file isn't valid. It is left untouched.
+    #[error("the connection file {} is not valid: {reason}", path.display())]
+    Invalid {
+        /// The profile file.
+        path: PathBuf,
+        /// What is wrong with it.
+        reason: String,
+    },
+    /// The profile file was written by a newer version of the app. It is left untouched.
+    #[error(
+        "the connection file {} has format version {found}, but this version of the app reads \
+         up to {FORMAT_VERSION}",
+        path.display()
+    )]
+    NewerVersion {
+        /// The profile file.
+        path: PathBuf,
+        /// The file's format version.
+        found: i64,
+    },
+    /// The profile can't be saved.
+    #[error(transparent)]
+    Profile(#[from] ProfileError),
+    /// No profile has this id.
+    #[error("no connection has the id {0}")]
+    NotFound(ProfileId),
+    /// The keychain failed for a reason other than being unavailable.
+    #[error(transparent)]
+    Keychain(#[from] KeychainError),
+}
+
+/// The saved connection profiles, and their passwords.
+pub struct ProfileStore<K> {
+    path: PathBuf,
+    keychain: K,
+    profiles: Vec<SavedProfile>,
+    /// Passwords kept for this run of the app only.
+    session: HashMap<ProfileId, Secret>,
+}
+
+impl<K: Keychain> ProfileStore<K> {
+    /// Opens the profile file at `path`, which need not exist yet. Passwords go to `keychain`.
+    ///
+    /// Fails without changing anything when the file can't be read, isn't valid, or was written
+    /// by a newer version of the app.
+    pub fn open(path: impl Into<PathBuf>, keychain: K) -> Result<Self, StoreError> {
+        let path = path.into();
+        let text = read_optional(&path).map_err(|source| StoreError::Io {
+            path: path.clone(),
+            source,
+        })?;
+        let profiles = match text {
+            Some(text) => parse(&path, &text)?,
+            None => Vec::new(),
+        };
+        Ok(Self {
+            path,
+            keychain,
+            profiles,
+            session: HashMap::new(),
+        })
+    }
+
+    /// The profile file.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Every profile, in the order they were created.
+    pub fn list(&self) -> &[SavedProfile] {
+        &self.profiles
+    }
+
+    /// The profile with this id.
+    pub fn get(&self, id: &ProfileId) -> Option<&ConnectionProfile> {
+        self.position(id).ok().map(|i| &self.profiles[i].profile)
+    }
+
+    /// Saves a new profile and, if given, its password. Returns the new profile's id and where
+    /// the password went.
+    ///
+    /// The password goes to the keychain when the profile saves its password and a keychain is
+    /// available, and is kept in memory for this session otherwise.
+    pub fn create(
+        &mut self,
+        profile: ConnectionProfile,
+        password: Option<Secret>,
+    ) -> Result<(ProfileId, Option<PasswordStorage>), StoreError> {
+        profile.validate()?;
+        let id = ProfileId::new(uuid::Uuid::new_v4().to_string());
+        // The password first: if it can't be stored, no profile is created.
+        let storage = match password {
+            Some(password) => Some(self.store_password(&id, &profile, password)?),
+            None => None,
+        };
+        let mut profiles = self.profiles.clone();
+        profiles.push(SavedProfile {
+            id: id.clone(),
+            profile,
+        });
+        if let Err(err) = self.write(&profiles) {
+            // Undo the password, so no keychain entry outlives its missing profile. The write
+            // error is the one to report; a failure to undo only leaves an unused entry.
+            self.session.remove(&id);
+            if storage == Some(PasswordStorage::Keychain) {
+                let _ignored = self.keychain.delete(id.as_str());
+            }
+            return Err(err);
+        }
+        self.profiles = profiles;
+        tracing::debug!(%id, ?storage, "connection profile created");
+        Ok((id, storage))
+    }
+
+    /// Replaces the settings of the profile `id`, and changes its password as asked. Returns
+    /// where a new password went.
+    ///
+    /// When the profile no longer saves its password, its keychain entry is deleted.
+    pub fn update(
+        &mut self,
+        id: &ProfileId,
+        profile: ConnectionProfile,
+        password: PasswordChange,
+    ) -> Result<Option<PasswordStorage>, StoreError> {
+        profile.validate()?;
+        let index = self.position(id)?;
+        let mut profiles = self.profiles.clone();
+        profiles[index].profile = profile.clone();
+        self.write(&profiles)?;
+        self.profiles = profiles;
+
+        let storage = match password {
+            PasswordChange::Keep => None,
+            PasswordChange::Set(password) => Some(self.store_password(id, &profile, password)?),
+            PasswordChange::Clear => {
+                self.session.remove(id);
+                self.delete_from_keychain(id)?;
+                None
+            }
+        };
+        if !profile.save_password {
+            self.delete_from_keychain(id)?;
+        }
+        tracing::debug!(%id, ?storage, "connection profile updated");
+        Ok(storage)
+    }
+
+    /// Deletes the profile `id` and its password, from the keychain and from memory.
+    ///
+    /// The keychain entry is deleted first, so a profile is only removed once its password is
+    /// gone. When there is no keychain at all, the profile is removed anyway.
+    pub fn delete(&mut self, id: &ProfileId) -> Result<(), StoreError> {
+        let index = self.position(id)?;
+        self.delete_from_keychain(id)?;
+        self.session.remove(id);
+        let mut profiles = self.profiles.clone();
+        profiles.remove(index);
+        self.write(&profiles)?;
+        self.profiles = profiles;
+        tracing::debug!(%id, "connection profile deleted");
+        Ok(())
+    }
+
+    /// The password of the profile `id`: the one kept for this session, or else the one in the
+    /// keychain. `None` when there is neither: the app then asks for it, and can keep the
+    /// answer with [`ProfileStore::remember_for_session`].
+    pub fn password(&self, id: &ProfileId) -> Result<Option<Secret>, StoreError> {
+        let index = self.position(id)?;
+        if let Some(password) = self.session.get(id) {
+            return Ok(Some(password.clone()));
+        }
+        if !self.profiles[index].profile.save_password {
+            return Ok(None);
+        }
+        match self.keychain.get(id.as_str()) {
+            Ok(password) => Ok(password),
+            Err(KeychainError::Unavailable(reason)) => {
+                tracing::warn!(%id, %reason, "cannot read the password from the keychain");
+                Ok(None)
+            }
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    /// Keeps `password` in memory for the profile `id` until the app quits. Nothing is written.
+    pub fn remember_for_session(
+        &mut self,
+        id: &ProfileId,
+        password: Secret,
+    ) -> Result<(), StoreError> {
+        self.position(id)?;
+        self.session.insert(id.clone(), password);
+        Ok(())
+    }
+
+    fn position(&self, id: &ProfileId) -> Result<usize, StoreError> {
+        self.profiles
+            .iter()
+            .position(|saved| &saved.id == id)
+            .ok_or_else(|| StoreError::NotFound(id.clone()))
+    }
+
+    fn store_password(
+        &mut self,
+        id: &ProfileId,
+        profile: &ConnectionProfile,
+        password: Secret,
+    ) -> Result<PasswordStorage, StoreError> {
+        if profile.save_password {
+            match self.keychain.set(id.as_str(), &password) {
+                Ok(()) => {
+                    self.session.remove(id);
+                    return Ok(PasswordStorage::Keychain);
+                }
+                Err(KeychainError::Unavailable(reason)) => {
+                    tracing::warn!(
+                        %id,
+                        %reason,
+                        "no keychain: keeping the password in memory for this session"
+                    );
+                }
+                Err(err) => return Err(err.into()),
+            }
+        }
+        self.session.insert(id.clone(), password);
+        Ok(PasswordStorage::Session)
+    }
+
+    fn delete_from_keychain(&self, id: &ProfileId) -> Result<(), StoreError> {
+        match self.keychain.delete(id.as_str()) {
+            Ok(()) => Ok(()),
+            Err(KeychainError::Unavailable(reason)) => {
+                tracing::warn!(%id, %reason, "cannot delete the password from the keychain");
+                Ok(())
+            }
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    fn write(&self, profiles: &[SavedProfile]) -> Result<(), StoreError> {
+        let text = serialize(profiles).map_err(|err| StoreError::Invalid {
+            path: self.path.clone(),
+            reason: err.to_string(),
+        })?;
+        write_atomic(&self.path, text.as_bytes()).map_err(|source| StoreError::Io {
+            path: self.path.clone(),
+            source,
+        })
+    }
+}
+
+/// The profile file, as written to disk. Separate from the domain types so that the file format
+/// only changes on purpose, with a new [`FORMAT_VERSION`].
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileV1 {
+    version: u32,
+    #[serde(default, rename = "connection", skip_serializing_if = "Vec::is_empty")]
+    connections: Vec<RecordV1>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RecordV1 {
+    id: String,
+    name: String,
+    host: String,
+    port: u16,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    database: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    user: String,
+    save_password: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    environment: Option<String>,
+    #[serde(default)]
+    read_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    color: Option<String>,
+    #[serde(default)]
+    tls: TlsV1,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    options: BTreeMap<String, String>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TlsV1 {
+    #[serde(default = "default_sslmode")]
+    sslmode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    root_cert: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    client_cert: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    client_key: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    crl: Option<PathBuf>,
+}
+
+impl Default for TlsV1 {
+    fn default() -> Self {
+        Self {
+            sslmode: default_sslmode(),
+            root_cert: None,
+            client_cert: None,
+            client_key: None,
+            crl: None,
+        }
+    }
+}
+
+fn default_sslmode() -> String {
+    SslMode::default().as_str().to_owned()
+}
+
+impl From<&SavedProfile> for RecordV1 {
+    fn from(saved: &SavedProfile) -> Self {
+        let p = &saved.profile;
+        Self {
+            id: saved.id.as_str().to_owned(),
+            name: p.name.clone(),
+            host: p.host.clone(),
+            port: p.port,
+            database: p.database.clone(),
+            user: p.user.clone(),
+            save_password: p.save_password,
+            environment: p.environment.map(|env| env.key().to_owned()),
+            read_only: p.read_only,
+            color: p.color.map(|color| color.key().to_owned()),
+            tls: TlsV1 {
+                sslmode: p.tls.mode.as_str().to_owned(),
+                root_cert: p.tls.root_cert.clone(),
+                client_cert: p.tls.client_cert.clone(),
+                client_key: p.tls.client_key.clone(),
+                crl: p.tls.crl.clone(),
+            },
+            options: p.options.clone(),
+        }
+    }
+}
+
+impl TryFrom<RecordV1> for SavedProfile {
+    type Error = String;
+
+    fn try_from(record: RecordV1) -> Result<Self, Self::Error> {
+        let environment = record
+            .environment
+            .map(|key| Environment::from_key(&key).ok_or(format!("unknown environment `{key}`")))
+            .transpose()?;
+        let color = record
+            .color
+            .map(|key| ProfileColor::from_key(&key).ok_or(format!("unknown color `{key}`")))
+            .transpose()?;
+        let mode = record
+            .tls
+            .sslmode
+            .parse::<SslMode>()
+            .map_err(|err| err.to_string())?;
+        let profile = ConnectionProfile {
+            name: record.name,
+            host: record.host,
+            port: record.port,
+            database: record.database,
+            user: record.user,
+            save_password: record.save_password,
+            tls: TlsSettings {
+                mode,
+                root_cert: record.tls.root_cert,
+                client_cert: record.tls.client_cert,
+                client_key: record.tls.client_key,
+                crl: record.tls.crl,
+            },
+            environment,
+            read_only: record.read_only,
+            color,
+            options: record.options,
+        };
+        profile.validate().map_err(|err| err.to_string())?;
+        if record.id.is_empty() {
+            return Err(String::from("a connection has an empty id"));
+        }
+        Ok(Self {
+            id: ProfileId::new(record.id),
+            profile,
+        })
+    }
+}
+
+/// Reads a profile file, upgrading older formats.
+fn parse(path: &Path, text: &str) -> Result<Vec<SavedProfile>, StoreError> {
+    let invalid = |reason: String| StoreError::Invalid {
+        path: path.to_owned(),
+        reason,
+    };
+    let table: toml::Table = toml::from_str(text).map_err(|err| invalid(err.to_string()))?;
+    let version = match table.get("version") {
+        Some(toml::Value::Integer(version)) => *version,
+        Some(_) => return Err(invalid(String::from("`version` is not a number"))),
+        None => return Err(invalid(String::from("`version` is missing"))),
+    };
+    if version > i64::from(FORMAT_VERSION) {
+        return Err(StoreError::NewerVersion {
+            path: path.to_owned(),
+            found: version,
+        });
+    }
+    if version < 1 {
+        return Err(invalid(format!("unknown format version {version}")));
+    }
+    // Version 1 is the first format. Migrations from older versions go here, each one turning
+    // `table` into the next version.
+    let file: FileV1 = table
+        .try_into()
+        .map_err(|err: toml::de::Error| invalid(err.to_string()))?;
+
+    let mut profiles: Vec<SavedProfile> = Vec::with_capacity(file.connections.len());
+    for (index, record) in file.connections.into_iter().enumerate() {
+        let saved = SavedProfile::try_from(record)
+            .map_err(|reason| invalid(format!("connection {}: {reason}", index + 1)))?;
+        if profiles.iter().any(|other| other.id == saved.id) {
+            return Err(invalid(format!(
+                "connection {}: the id {} is used twice",
+                index + 1,
+                saved.id
+            )));
+        }
+        profiles.push(saved);
+    }
+    Ok(profiles)
+}
+
+/// Writes profiles in the current file format.
+fn serialize(profiles: &[SavedProfile]) -> Result<String, toml::ser::Error> {
+    let file = FileV1 {
+        version: FORMAT_VERSION,
+        connections: profiles.iter().map(RecordV1::from).collect(),
+    };
+    Ok(format!("{FILE_HEADER}\n{}", toml::to_string_pretty(&file)?))
+}
+
+#[cfg(test)]
+mod tests;
