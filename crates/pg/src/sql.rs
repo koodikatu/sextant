@@ -20,6 +20,7 @@ use std::sync::Arc;
 use sextant_core::query::{LineIndex, TextPosition};
 
 pub(crate) mod autocommit;
+pub mod changes;
 pub mod safety;
 mod words;
 

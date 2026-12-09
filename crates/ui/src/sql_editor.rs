@@ -56,6 +56,7 @@ pub use running::{ManagerExecutor, Readiness, RunNotice, ScriptExecutor, ShownEr
 
 use crate::commands::{self, CommandSpec};
 use crate::connections::{self, connection_tags, marker_color};
+use crate::schema_model::schema_model;
 use crate::settings;
 use crate::theme::{ActiveTokens as _, scale};
 use crate::workspace::{self, TabItem, Workspace};
@@ -84,8 +85,8 @@ actions!(
         /// Comment out the lines the selections touch, or uncomment them when they all are
         /// comments.
         ToggleComment,
-        /// Load the schema that autocompletion suggests from again, from the editor's
-        /// connection.
+        /// Load the schema of the editor's connection again: what autocompletion suggests and
+        /// the schema browser shows.
         RefreshCompletions,
         /// Run the selected text, or the statement at the cursor when nothing is selected.
         RunStatement,
@@ -219,7 +220,6 @@ pub(crate) fn init(cx: &mut App) {
             .default_keys(&["secondary-["]),
         ],
     );
-    completion::init(cx);
 }
 
 /// How many untitled editors have been opened, to number the next one.
@@ -397,7 +397,7 @@ impl SqlEditor {
     /// that connection's schema if it is open.
     fn assign_connection(&mut self, connection: Option<ProfileId>, cx: &mut Context<Self>) {
         if let Some(id) = &connection {
-            completion::schema_cache(id, cx);
+            schema_model(id, cx).update(cx, |model, cx| model.enable_completion(cx));
         }
         self.connection.clone_from(&connection);
         *self.completion_connection.borrow_mut() = connection;
@@ -429,10 +429,11 @@ impl SqlEditor {
         &self.editor
     }
 
-    /// Loads the schema that completion suggests from again, from the editor's connection.
+    /// Loads the schema model of the editor's connection again: everything completion and
+    /// the schema browser have loaded.
     pub fn refresh_completions(&mut self, cx: &mut Context<Self>) {
         if let Some(id) = &self.connection {
-            completion::schema_cache(id, cx).update(cx, |cache, cx| cache.refresh(cx));
+            schema_model(id, cx).update(cx, |model, cx| model.refresh_all(cx));
         }
     }
 

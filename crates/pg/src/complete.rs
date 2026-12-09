@@ -11,7 +11,7 @@
 
 mod context;
 mod fuzzy;
-mod ident;
+pub(crate) mod ident;
 
 use std::borrow::Cow;
 use std::cmp::Ordering;
@@ -187,6 +187,11 @@ impl SchemaIndex {
             search_path,
             ..Self::default()
         }
+    }
+
+    /// Sets the schemas of the session's `search_path`, in order.
+    pub fn set_search_path(&mut self, search_path: Vec<String>) {
+        self.search_path = search_path;
     }
 
     /// Sets the schemas of the database. Objects and columns loaded before stay where the

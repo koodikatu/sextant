@@ -163,13 +163,13 @@ impl GoToObject {
                 continue;
             };
             let browser = browser.read(cx);
-            let tree = browser.tree();
-            for object in tree.all_objects() {
-                let schema = tree
+            let catalog = browser.catalog(cx);
+            for object in catalog.all_objects() {
+                let schema = catalog
                     .schema(object.schema())
                     .map_or("", |schema| schema.id.name.as_str());
                 targets.push(Target {
-                    profile: browser.profile().clone(),
+                    profile: browser.profile(cx).clone(),
                     kind: object.kind(),
                     oid: object.id().oid,
                     label: format!("{schema}.{}", object_label(object)),
@@ -244,7 +244,7 @@ impl Render for GoToObject {
         let loading = self.browsers.iter().any(|(_, browser)| {
             browser
                 .upgrade()
-                .is_some_and(|browser| !browser.read(cx).loading().is_empty())
+                .is_some_and(|browser| !browser.read(cx).loading(cx).is_empty())
         });
         let status = if loading {
             t!(cx, "go-to-loading", count = self.targets.len())

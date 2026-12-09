@@ -1,11 +1,13 @@
 //! UI tests for autocompletion: a real main window driven headlessly through the keyboard,
-//! with a schema cache filled in by the test instead of a server.
+//! with a schema model whose index the test fills in instead of a server.
 
 use gpui_kit::test::TestWindowExt as _;
-use gpui_kit::{AnyWindowHandle, TestAppContext};
+use gpui_kit::{AnyWindowHandle, Entity, TestAppContext};
 use sextant_core::schema::{
-    Column, Function, FunctionKind, ObjectId, Persistence, Schema, Table, TableKind, Volatility,
+    Column, Function, FunctionKind, ObjectId, Oid, Persistence, Schema, Table, TableKind,
+    Volatility,
 };
+use sextant_pg::complete::SchemaObjects;
 
 use super::*;
 use crate::sql_editor::SqlEditor;
@@ -94,7 +96,7 @@ struct Harness {
 }
 
 impl Harness {
-    /// A window with an editor on the connection "shop", whose cache knows [`shop`].
+    /// A window with an editor on the connection "shop", whose model knows [`shop`].
     async fn open(cx: &mut TestAppContext) -> Self {
         cx.update(crate::init);
         let (window, workspace) = cx.update(crate::open_main_window).await.unwrap();
@@ -131,8 +133,8 @@ impl Harness {
 
     fn set_index(&self, cx: &mut TestAppContext, index: SchemaIndex) {
         cx.update(|cx| {
-            let cache = schema_cache(&ProfileId::new("shop"), cx);
-            cache.update(cx, |cache, cx| cache.set_index(index, cx));
+            let model = schema_model(&ProfileId::new("shop"), cx);
+            model.update(cx, |model, cx| model.set_index(index, cx));
         });
     }
 
@@ -319,13 +321,13 @@ async fn the_commands_are_in_the_palette(cx: &mut TestAppContext) {
 async fn refreshing_a_closed_connection_keeps_the_model(cx: &mut TestAppContext) {
     let ws = Harness::open(cx).await;
     ws.press(cx, "f5");
-    let (status, loading) = cx.update(|cx| {
-        let cache = schema_cache(&ProfileId::new("shop"), cx);
-        let cache = cache.read(cx);
-        (cache.status().clone(), cache.is_loading())
+    let (completes, loading) = cx.update(|cx| {
+        let model = schema_model(&ProfileId::new("shop"), cx);
+        let model = model.read(cx);
+        (model.completes(), model.is_loading())
     });
-    assert_eq!(status, CacheStatus::Ready);
-    assert!(!loading);
+    assert!(completes, "the editor completes on it");
+    assert!(!loading, "nothing loads without a connection");
     ws.type_text(cx, "SELECT * FROM cus");
     assert_eq!(ws.suggestions(cx).unwrap(), ["customers"]);
 }

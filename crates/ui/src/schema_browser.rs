@@ -1,9 +1,10 @@
 //! The schema browser: a connection's schemas and their objects as a lazy tree, with the
 //! details of the selected object beside it, and "go to object" across every open connection.
 //!
-//! - [`SchemaTree`] is the tree's model: loading, paging, expansion, filtering and selection.
-//! - [`SchemaBrowser`] is the view in a connection's tab: the tree, a details panel, and the
-//!   loads they start on the connection's metadata session.
+//! - [`SchemaTree`] is the tree's model: expansion, filtering and selection.
+//! - [`SchemaBrowser`] is the view in a connection's tab: the tree, and a details panel. What
+//!   they show comes from the connection's shared [`SchemaModel`](crate::schema_model), which
+//!   loads on the connection's metadata session; the details load on their own.
 //! - [`go_to`] opens "go to object": a fuzzy search over every object loaded in the open
 //!   connections, which loads the objects of every schema while it is open.
 //!
@@ -14,16 +15,16 @@
 
 mod details;
 pub mod go_to;
-mod source;
 mod tree;
 mod view;
 
 use gpui_kit::{App, actions};
 
 pub use details::{Details, DetailsState};
-pub use source::{Load, SchemaSource};
-pub use tree::{
-    Container, KINDS, LoadRequest, LoadState, Loaded, NodeId, Row, RowKey, SchemaTree, Toggled,
+pub use tree::{NodeId, Row, RowKey, SchemaTree, Toggled};
+
+pub use crate::schema_model::{
+    Catalog, Container, KINDS, Load, LoadRequest, LoadState, Loaded, SchemaSource,
 };
 pub use view::{BrowserEvent, DATA_PREVIEW_LIMIT, DETAILS_DELAY, SchemaBrowser, data_preview_sql};
 

@@ -1,8 +1,7 @@
 //! The schema browser in a window, driven from the keyboard, loading from a stand-in source
 //! whose loads the tests hold, release, fail and watch being cancelled.
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex};
 
 use gpui_kit::test::TestQueryExt as _;
 use gpui_kit::test::TestWindowExt as _;
@@ -12,17 +11,17 @@ use gpui_kit::{
 };
 use sextant_core::connection::ProfileId;
 use sextant_core::schema::{
-    Column, Constraint, ConstraintKind, Index, MaterializedView, ObjectId, Oid, Page, PageCursor,
+    Column, Constraint, ConstraintKind, Index, MaterializedView, ObjectId, Oid, PageCursor,
     PageRequest, Persistence, Schema, SchemaObject, SchemaObjectKind, Sequence, Table, TableKind,
     View,
 };
-use sextant_pg::QueryError;
-use sextant_pg::ddl::{Ddl, Keywords, Unsupported};
+use sextant_pg::ddl::{Ddl, Unsupported};
 use std::rc::Rc;
-use tokio::sync::oneshot;
 
 use super::go_to::{self, GoToObject as GoToDialog, Target};
 use super::*;
+use crate::schema_model::SchemaModel;
+use crate::schema_model::fake::{Call, Fake, Served};
 
 const CATALOG: Oid = Oid(11);
 const PUBLIC: Oid = Oid(2200);
@@ -39,221 +38,6 @@ const PG_CLASS: Oid = Oid(1259);
 const NOTES: Oid = Oid(16_600);
 
 const ORDERS_DDL: &str = "CREATE TABLE shop.orders (\n    id integer NOT NULL\n);\n";
-
-/// One load the browser asked for.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-enum Call {
-    Keywords,
-    Schemas(PageRequest),
-    Objects(Oid, SchemaObjectKind, PageRequest),
-    Columns(Oid),
-    Constraints(Oid),
-    Indexes(Oid),
-    Ddl(Oid),
-}
-
-impl Call {
-    fn folder(schema: Oid, kind: SchemaObjectKind) -> impl Fn(&Call) -> bool {
-        move |call| matches!(call, Call::Objects(s, k, _) if *s == schema && *k == kind)
-    }
-}
-
-/// The catalog the stand-in serves.
-#[derive(Default)]
-struct Catalog {
-    schemas: Vec<Schema>,
-    objects: HashMap<(Oid, SchemaObjectKind), Vec<SchemaObject>>,
-    columns: HashMap<Oid, Vec<Column>>,
-    constraints: HashMap<Oid, Vec<Constraint>>,
-    indexes: HashMap<Oid, Vec<Index>>,
-    ddl: HashMap<Oid, Ddl>,
-}
-
-/// Which loads fail.
-type Failing = Box<dyn Fn(&Call) -> bool + Send>;
-
-struct Shared {
-    catalog: Catalog,
-    /// While true, loads wait for [`Fake::release`].
-    hold: bool,
-    /// Loads that fail, with this message.
-    failing: Option<Failing>,
-    pending: Vec<(u64, Call, oneshot::Sender<bool>)>,
-    next: u64,
-    calls: Vec<Call>,
-    cancelled: Vec<Call>,
-}
-
-/// A schema source serving [`Catalog`].
-#[derive(Clone)]
-struct Fake(Arc<Mutex<Shared>>);
-
-impl Fake {
-    fn new(catalog: Catalog) -> Self {
-        Self(Arc::new(Mutex::new(Shared {
-            catalog,
-            hold: false,
-            failing: None,
-            pending: Vec::new(),
-            next: 0,
-            calls: Vec::new(),
-            cancelled: Vec::new(),
-        })))
-    }
-
-    fn lock(&self) -> MutexGuard<'_, Shared> {
-        self.0.lock().unwrap()
-    }
-
-    fn hold(&self, hold: bool) {
-        self.lock().hold = hold;
-    }
-
-    fn fail(&self, failing: impl Fn(&Call) -> bool + Send + 'static) {
-        self.lock().failing = Some(Box::new(failing));
-    }
-
-    fn calls(&self) -> Vec<Call> {
-        self.lock().calls.clone()
-    }
-
-    fn pending(&self) -> Vec<Call> {
-        self.lock()
-            .pending
-            .iter()
-            .map(|(_, call, _)| call.clone())
-            .collect()
-    }
-
-    fn cancelled(&self) -> Vec<Call> {
-        self.lock().cancelled.clone()
-    }
-
-    /// Lets every held load finish.
-    fn release(&self) {
-        for (_, _, done) in std::mem::take(&mut self.lock().pending) {
-            done.send(true).ok();
-        }
-    }
-
-    fn load<T: Send + 'static>(&self, call: Call, result: impl FnOnce(&Catalog) -> T) -> Load<T> {
-        let mut shared = self.lock();
-        shared.calls.push(call.clone());
-        let fails = shared
-            .failing
-            .as_ref()
-            .is_some_and(|failing| failing(&call));
-        let result = if fails {
-            Err(QueryError::Protocol("the catalog is unavailable".into()))
-        } else {
-            Ok(result(&shared.catalog))
-        };
-        if !shared.hold {
-            return Load::ready(result);
-        }
-        let (done, wait) = oneshot::channel();
-        let id = shared.next;
-        shared.next += 1;
-        shared.pending.push((id, call, done));
-        let this = self.clone();
-        Load {
-            result: Box::pin(async move {
-                match wait.await {
-                    Ok(true) => result,
-                    _ => Err(QueryError::Canceled),
-                }
-            }),
-            cancel: Arc::new(move || {
-                let mut shared = this.lock();
-                if let Some(at) = shared.pending.iter().position(|(i, ..)| *i == id) {
-                    let (_, call, done) = shared.pending.remove(at);
-                    shared.cancelled.push(call);
-                    done.send(false).ok();
-                }
-            }),
-        }
-    }
-}
-
-/// The page of `items` that `page` asks for, by name then OID, as the introspector pages.
-fn page_of<T: Clone>(items: &[T], id: impl Fn(&T) -> &ObjectId, page: &PageRequest) -> Page<T> {
-    let mut sorted: Vec<T> = items.to_vec();
-    sorted.sort_by(|a, b| {
-        let (a, b) = (id(a), id(b));
-        (a.name.as_str(), a.oid.0).cmp(&(b.name.as_str(), b.oid.0))
-    });
-    let start = page.after.as_ref().map_or(0, |after| {
-        sorted
-            .iter()
-            .take_while(|item| {
-                let item = id(item);
-                (item.name.as_str(), item.oid.0) <= (after.name.as_str(), after.oid.0)
-            })
-            .count()
-    });
-    let limit = page.effective_limit() as usize;
-    let items: Vec<T> = sorted.into_iter().skip(start).collect();
-    let more = items.len() > limit;
-    let items: Vec<T> = items.into_iter().take(limit).collect();
-    let next = more
-        .then(|| items.last().map(|last| PageCursor::after(id(last))))
-        .flatten();
-    Page { items, next }
-}
-
-impl SchemaSource for Fake {
-    fn keywords(&self) -> Load<Keywords> {
-        self.load(Call::Keywords, |_| {
-            Keywords::new(["order", "select", "user"])
-        })
-    }
-
-    fn schemas(&self, page: PageRequest) -> Load<Page<Schema>> {
-        self.load(Call::Schemas(page.clone()), move |catalog| {
-            page_of(&catalog.schemas, |schema| &schema.id, &page)
-        })
-    }
-
-    fn objects(
-        &self,
-        schema: Oid,
-        kind: SchemaObjectKind,
-        page: PageRequest,
-    ) -> Load<Page<SchemaObject>> {
-        self.load(Call::Objects(schema, kind, page.clone()), move |catalog| {
-            let objects = catalog.objects.get(&(schema, kind));
-            page_of(
-                objects.map_or(&[][..], Vec::as_slice),
-                SchemaObject::id,
-                &page,
-            )
-        })
-    }
-
-    fn columns(&self, relation: Oid) -> Load<Vec<Column>> {
-        self.load(Call::Columns(relation), move |catalog| {
-            catalog.columns.get(&relation).cloned().unwrap_or_default()
-        })
-    }
-
-    fn constraints(&self, table: Oid) -> Load<Vec<Constraint>> {
-        self.load(Call::Constraints(table), move |catalog| {
-            catalog.constraints.get(&table).cloned().unwrap_or_default()
-        })
-    }
-
-    fn indexes(&self, table: Oid) -> Load<Vec<Index>> {
-        self.load(Call::Indexes(table), move |catalog| {
-            catalog.indexes.get(&table).cloned().unwrap_or_default()
-        })
-    }
-
-    fn ddl(&self, relation: Oid) -> Load<Option<Ddl>> {
-        self.load(Call::Ddl(relation), move |catalog| {
-            catalog.ddl.get(&relation).cloned()
-        })
-    }
-}
 
 fn schema(oid: Oid, name: &str) -> Schema {
     Schema {
@@ -316,14 +100,14 @@ fn constraint(
 
 /// `pg_catalog` with one table; `public` with a table; `shop` with tables (one named with a
 /// keyword, one partitioned), a view, a materialized view and a sequence.
-fn catalog() -> Catalog {
-    let mut catalog = Catalog {
+fn served() -> Served {
+    let mut catalog = Served {
         schemas: vec![
             schema(CATALOG, "pg_catalog"),
             schema(PUBLIC, "public"),
             schema(SHOP, "shop"),
         ],
-        ..Catalog::default()
+        ..Served::default()
     };
     let mut partitioned = table(SHOP, PARTITIONED, "events");
     if let SchemaObject::Table(table) = &mut partitioned {
@@ -441,6 +225,7 @@ fn catalog() -> Catalog {
 struct Harness {
     window: AnyWindowHandle,
     browser: Entity<SchemaBrowser>,
+    model: Entity<SchemaModel>,
     fake: Fake,
     events: Arc<Mutex<Vec<BrowserEvent>>>,
 }
@@ -449,7 +234,7 @@ impl Harness {
     /// A browser of [`catalog`] with pages of `page_size`, focused, with its schemas loaded
     /// unless `hold`.
     async fn open(cx: &mut TestAppContext, page_size: u32, hold: bool) -> Self {
-        Self::open_with(cx, Fake::new(catalog()), page_size, hold).await
+        Self::open_with(cx, Fake::new(served()), page_size, hold).await
     }
 
     async fn open_with(cx: &mut TestAppContext, fake: Fake, page_size: u32, hold: bool) -> Self {
@@ -458,12 +243,14 @@ impl Harness {
         let source = fake.clone();
         let events: Arc<Mutex<Vec<BrowserEvent>>> = Arc::default();
         let seen = events.clone();
+        let model = cx.new(|_| {
+            SchemaModel::with_source(ProfileId::new("local"), Rc::new(fake.clone()), page_size)
+        });
+        let shared = model.clone();
         let (window, browser) = cx
             .update(|cx| {
                 gpui_kit::open_window(WindowOptions::default(), cx, move |_, cx| {
-                    let browser = cx.new(|cx| {
-                        SchemaBrowser::new(ProfileId::new("local"), Rc::new(source), page_size, cx)
-                    });
+                    let browser = cx.new(|cx| SchemaBrowser::new(shared, Rc::new(source), cx));
                     cx.subscribe(&browser, move |_, event: &BrowserEvent, _| {
                         seen.lock().unwrap().push(event.clone());
                     })
@@ -476,6 +263,7 @@ impl Harness {
         let harness = Self {
             window,
             browser,
+            model,
             fake,
             events,
         };
@@ -709,7 +497,7 @@ async fn collapsing_a_folder_while_it_loads_cancels_the_load(cx: &mut TestAppCon
     let tables = Call::Objects(SHOP, SchemaObjectKind::Table, PageRequest::first(100));
     assert_eq!(h.fake.pending(), std::slice::from_ref(&tables));
     assert_eq!(
-        h.browser.read_with(cx, |b, _| b.loading()),
+        h.browser.read_with(cx, |b, cx| b.loading(cx)),
         [Container::Folder(SHOP, SchemaObjectKind::Table)]
     );
 
@@ -720,10 +508,10 @@ async fn collapsing_a_folder_while_it_loads_cancels_the_load(cx: &mut TestAppCon
         "collapsing sends a cancel request"
     );
     assert!(h.fake.pending().is_empty());
-    assert!(h.browser.read_with(cx, |b, _| b.loading().is_empty()));
+    assert!(h.browser.read_with(cx, |b, cx| b.loading(cx).is_empty()));
     assert_eq!(
-        h.browser.read_with(cx, |b, _| b
-            .tree()
+        h.browser.read_with(cx, |b, cx| b
+            .catalog(cx)
             .state(Container::Folder(SHOP, SchemaObjectKind::Table))
             .clone()),
         LoadState::NotLoaded,
@@ -1122,6 +910,52 @@ async fn refresh_loads_the_selected_folder_and_details_again(cx: &mut TestAppCon
 }
 
 #[gpui_kit::test]
+async fn the_browser_and_completion_share_what_they_load(cx: &mut TestAppContext) {
+    let h = Harness::open(cx, 100, false).await;
+    h.fake.lock().catalog.search_path = vec!["shop".into()];
+    // An editor completes on the connection: the model loads the searched schemas in full.
+    h.model.update(cx, |model, cx| model.enable_completion(cx));
+    h.render(cx);
+    let suggest = |cx: &mut TestAppContext, sql: &str| {
+        let index = h.model.read_with(cx, |model, _| model.index());
+        sextant_pg::complete::complete(&index, sql, sql.len(), 10)
+            .map(|found| {
+                found
+                    .suggestions
+                    .into_iter()
+                    .map(|s| s.label)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default()
+    };
+    assert_eq!(suggest(cx, "SELECT * FROM refu"), Vec::<String>::new());
+
+    // Expanding what completion loaded loads nothing more.
+    let before = h.fake.calls().len();
+    h.open_shop_tables(cx);
+    assert_eq!(
+        h.fake.calls().len(),
+        before,
+        "{:?}",
+        &h.fake.calls()[before..]
+    );
+    assert!(h.rows(cx).contains(&"    orders".to_owned()));
+
+    // Refreshing the folder in the browser changes what completion suggests.
+    h.fake
+        .lock()
+        .catalog
+        .objects
+        .get_mut(&(SHOP, SchemaObjectKind::Table))
+        .unwrap()
+        .push(table(SHOP, Oid(16_999), "refunds"));
+    h.select(cx, "Tables, 5");
+    h.press(cx, "f5");
+    assert_eq!(suggest(cx, "SELECT * FROM refu"), ["refunds"]);
+    assert!(h.rows(cx).contains(&"    refunds".to_owned()));
+}
+
+#[gpui_kit::test]
 async fn tab_moves_between_the_tree_and_the_details(cx: &mut TestAppContext) {
     let h = Harness::open(cx, 100, false).await;
     h.open_shop_tables(cx);
@@ -1149,7 +983,7 @@ async fn tab_moves_between_the_tree_and_the_details(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 async fn the_browser_scrolls_smoothly_through_ten_thousand_tables(cx: &mut TestAppContext) {
-    let mut catalog = catalog();
+    let mut catalog = served();
     let tables: Vec<SchemaObject> = (0..10_000u32)
         .map(|i| table(PUBLIC, Oid(100_000 + i), &format!("table_{i:05}")))
         .collect();
@@ -1179,8 +1013,8 @@ async fn the_browser_scrolls_smoothly_through_ten_thousand_tables(cx: &mut TestA
         h.press(cx, "enter");
     }
     assert_eq!(
-        h.browser.read_with(cx, |b, _| b
-            .tree()
+        h.browser.read_with(cx, |b, cx| b
+            .catalog(cx)
             .objects(PUBLIC, SchemaObjectKind::Table)
             .len()),
         10_000
@@ -1306,7 +1140,7 @@ async fn closing_go_to_cancels_its_loads(cx: &mut TestAppContext) {
     cancelled.sort_by_key(|c| format!("{c:?}"));
     pending.sort_by_key(|c| format!("{c:?}"));
     assert_eq!(cancelled, pending);
-    assert!(h.browser.read_with(cx, |b, _| b.loading().is_empty()));
+    assert!(h.browser.read_with(cx, |b, cx| b.loading(cx).is_empty()));
 }
 
 #[gpui_kit::test]

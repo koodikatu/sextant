@@ -1,12 +1,13 @@
 //! The schema browser view: the tree on the left, the details of the selected object on the
 //! right.
 //!
-//! The view owns the loads the tree asks for. Each runs on the connection's metadata session as
-//! a cancellable operation; its result goes back to the [`SchemaTree`]. A load that is no
-//! longer wanted (its folder collapsed, the browser closed) is cancelled with a real cancel
-//! request.
+//! The tree's lists load through the connection's shared [`SchemaModel`], on its metadata
+//! session; each change to the model rebuilds the [`SchemaTree`]'s rows. A load only the
+//! browser wants that is no longer wanted (its folder collapsed, the browser closed) is
+//! cancelled with a real cancel request. The details of the selected object load from the
+//! connection's introspector directly.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -16,9 +17,10 @@ use gpui_kit::base::input::Copy as InputCopy;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::{Icon, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
-    App, ClipboardItem, Context, ElementId, EventEmitter, FocusHandle, Focusable, FontWeight,
-    HighlightStyle, KeyDownEvent, Role, ScrollHandle, ScrollStrategy, SharedString, StyledText,
-    Task, TestSupportExt as _, UniformListScrollHandle, Window, div, prelude::*, px, uniform_list,
+    App, ClipboardItem, Context, ElementId, Entity, EventEmitter, FocusHandle, Focusable,
+    FontWeight, HighlightStyle, KeyDownEvent, Role, ScrollHandle, ScrollStrategy, SharedString,
+    StyledText, Subscription, Task, TestSupportExt as _, UniformListScrollHandle, Window, div,
+    prelude::*, px, uniform_list,
 };
 use sextant_core::connection::ProfileId;
 use sextant_core::schema::{
@@ -28,13 +30,15 @@ use sextant_pg::QueryError;
 use sextant_pg::ddl::{Ddl, Keywords, Unsupported};
 
 use super::details::{self, Details, DetailsState};
-use super::source::SchemaSource;
-use super::tree::{Container, LoadRequest, LoadState, Loaded, NodeId, RowKey, SchemaTree};
+use super::tree::{NodeId, RowKey, SchemaTree};
 use super::{
     Activate, BROWSER_CONTEXT, ClearFilter, Collapse, CopyDdl, CopyName, CopyQualifiedName,
     DETAILS_CONTEXT, DeleteFilterCharacter, Expand, FocusDetails, FocusTree, OpenData, Refresh,
     ScrollDetailsDown, ScrollDetailsUp, SelectFirst, SelectLast, SelectNext, SelectPageDown,
     SelectPageUp, SelectPrevious, TREE_CONTEXT,
+};
+use crate::schema_model::{
+    Catalog, Container, LoadState, SchemaModel, SchemaModelEvent, SchemaSource, failure_message,
 };
 use crate::t;
 use crate::theme::{ActiveTokens as _, scale};
@@ -72,7 +76,7 @@ pub fn data_preview_sql(schema: &str, name: &str, keywords: &Keywords) -> String
     )
 }
 
-/// A load in flight.
+/// A details load in flight.
 struct InFlight {
     id: u64,
     cancel: Arc<dyn Fn() + Send + Sync>,
@@ -81,12 +85,11 @@ struct InFlight {
 
 /// A connection's schema browser.
 pub struct SchemaBrowser {
-    profile: ProfileId,
+    model: Entity<SchemaModel>,
     source: Rc<dyn SchemaSource>,
     tree: SchemaTree,
     keywords: Keywords,
-    loads: HashMap<Container, InFlight>,
-    /// The loads started to load everything for "go to object".
+    /// The lists loading to load everything for "go to object".
     search_loads: HashSet<Container>,
     searching: bool,
     next_load: u64,
@@ -97,17 +100,18 @@ pub struct SchemaBrowser {
     list_scroll: UniformListScrollHandle,
     details_scroll: ScrollHandle,
     _keywords: Task<()>,
+    _model: [Subscription; 2],
 }
 
 impl EventEmitter<BrowserEvent> for SchemaBrowser {}
 
 impl SchemaBrowser {
-    /// A browser of the connection of `profile`, loading from `source`. Starts loading the
-    /// schemas at once.
+    /// A browser of the connection whose schema `model` holds. The model loads the tree;
+    /// keywords and the details of the selected object load from `source`. Starts loading the
+    /// schemas at once, unless the model has them.
     pub fn new(
-        profile: ProfileId,
+        model: Entity<SchemaModel>,
         source: Rc<dyn SchemaSource>,
-        page_size: u32,
         cx: &mut Context<Self>,
     ) -> Self {
         let keywords = source.keywords();
@@ -117,12 +121,36 @@ impl SchemaBrowser {
                 this.update(cx, |this, _| this.keywords = keywords).ok();
             }
         });
-        let mut this = Self {
-            profile,
+        // The model changes as anything loads, completion's loads too: keep the selected row
+        // in view only when it moved.
+        let changed = cx.observe(&model, |this: &mut Self, model, cx| {
+            let before = this.tree.selected_index();
+            this.tree.sync(model.read(cx).catalog());
+            if this.tree.selected_index() != before {
+                this.after_change(cx);
+            } else {
+                this.follow_selection(cx);
+            }
+        });
+        let finished = cx.subscribe(&model, |this: &mut Self, _, event, cx| {
+            let SchemaModelEvent::Finished(container) = event;
+            if this.search_loads.remove(container) && this.searching {
+                this.continue_search(cx);
+            }
+        });
+        // What only the browser wants stops loading when it closes.
+        cx.on_release(|this: &mut Self, cx| {
+            this.model.update(cx, |model, cx| model.cancel_browsing(cx));
+        })
+        .detach();
+        model.update(cx, |model, cx| model.load(Container::Root, cx));
+        let mut tree = SchemaTree::new();
+        tree.sync(model.read(cx).catalog());
+        Self {
+            model,
             source,
-            tree: SchemaTree::new(page_size),
+            tree,
             keywords: Keywords::default(),
-            loads: HashMap::new(),
             search_loads: HashSet::new(),
             searching: false,
             next_load: 0,
@@ -133,15 +161,23 @@ impl SchemaBrowser {
             list_scroll: UniformListScrollHandle::new(),
             details_scroll: ScrollHandle::new(),
             _keywords: keywords_task,
-        };
-        let request = this.tree.start();
-        this.run(request, cx);
-        this
+            _model: [changed, finished],
+        }
     }
 
     /// The saved connection this browser shows.
-    pub fn profile(&self) -> &ProfileId {
-        &self.profile
+    pub fn profile<'a>(&self, cx: &'a App) -> &'a ProfileId {
+        self.model.read(cx).profile()
+    }
+
+    /// The schema model the browser shows.
+    pub fn model(&self) -> &Entity<SchemaModel> {
+        &self.model
+    }
+
+    /// What the model has loaded.
+    pub fn catalog<'a>(&self, cx: &'a App) -> &'a Catalog {
+        self.model.read(cx).catalog()
     }
 
     /// The tree's model.
@@ -159,9 +195,9 @@ impl SchemaBrowser {
         &self.keywords
     }
 
-    /// The containers loading right now.
-    pub fn loading(&self) -> Vec<Container> {
-        self.loads.keys().copied().collect()
+    /// The lists loading right now.
+    pub fn loading(&self, cx: &App) -> Vec<Container> {
+        self.model.read(cx).loading()
     }
 
     /// The focus handle of the details panel.
@@ -170,83 +206,28 @@ impl SchemaBrowser {
     }
 
     /// `object`'s name with its schema, quoted for SQL where needed.
-    pub fn qualified_name(&self, object: &SchemaObject) -> String {
+    pub fn qualified_name(&self, object: &SchemaObject, cx: &App) -> String {
         let schema = self
-            .tree
+            .catalog(cx)
             .schema(object.schema())
             .map_or("", |schema| schema.id.name.as_str());
         self.keywords.qualify(schema, &object.id().name)
     }
 
-    /// Starts `request`, cancelling a load of the same container that is still running.
-    fn run(&mut self, request: LoadRequest, cx: &mut Context<Self>) {
-        let LoadRequest { container, page } = request;
-        if let Some(old) = self.loads.remove(&container) {
-            (old.cancel)();
+    /// Asks the model to load `container`, if the tree wants it.
+    fn load(&mut self, container: Option<Container>, cx: &mut Context<Self>) {
+        if let Some(container) = container {
+            self.model.update(cx, |model, cx| model.load(container, cx));
         }
-        let id = self.next_load;
-        self.next_load += 1;
-        let (result, cancel) = match container {
-            Container::Root => {
-                let load = self.source.schemas(page);
-                let result: std::pin::Pin<Box<dyn Future<Output = _> + Send>> =
-                    Box::pin(async move { load.result.await.map(Loaded::Schemas) });
-                (result, load.cancel)
-            }
-            Container::Folder(schema, kind) => {
-                let load = self.source.objects(schema, kind, page);
-                let result: std::pin::Pin<Box<dyn Future<Output = _> + Send>> =
-                    Box::pin(async move { load.result.await.map(Loaded::Objects) });
-                (result, load.cancel)
-            }
-        };
-        let task = cx.spawn(async move |this, cx| {
-            let result = result.await;
-            this.update(cx, |this, cx| this.finished(container, id, result, cx))
-                .ok();
-        });
-        self.loads.insert(
-            container,
-            InFlight {
-                id,
-                cancel,
-                _task: task,
-            },
-        );
     }
 
-    fn finished(
-        &mut self,
-        container: Container,
-        id: u64,
-        result: Result<Loaded, QueryError>,
-        cx: &mut Context<Self>,
-    ) {
-        if self.loads.get(&container).is_none_or(|load| load.id != id) {
-            return;
+    /// Cancels the load of `container`, when collapsing made it pointless.
+    fn cancel(&mut self, container: Option<Container>, cx: &mut Context<Self>) {
+        if let Some(container) = container {
+            self.search_loads.remove(&container);
+            self.model
+                .update(cx, |model, cx| model.cancel(container, cx));
         }
-        self.loads.remove(&container);
-        let from_search = self.search_loads.remove(&container);
-        match result {
-            Err(QueryError::Canceled) => {
-                self.tree.cancel(container);
-            }
-            result => {
-                let result = result.map_err(|err| failure_message(&err, cx).to_string());
-                self.tree.finish(container, result);
-            }
-        }
-        if from_search && self.searching {
-            self.continue_search(cx);
-        }
-        self.after_change(cx);
-    }
-
-    fn cancel(&mut self, container: Container) {
-        if let Some(load) = self.loads.remove(&container) {
-            (load.cancel)();
-        }
-        self.search_loads.remove(&container);
     }
 
     /// Starts loading every object of the user's schemas, for "go to object", until
@@ -256,33 +237,36 @@ impl SchemaBrowser {
         self.continue_search(cx);
     }
 
-    /// Stops loading for "go to object": what is still loading for it is cancelled.
+    /// Stops loading for "go to object": what is still loading only for it is cancelled.
     pub fn stop_search(&mut self, cx: &mut Context<Self>) {
         self.searching = false;
-        for container in std::mem::take(&mut self.search_loads) {
-            if let Some(load) = self.loads.remove(&container) {
-                (load.cancel)();
+        let loads = std::mem::take(&mut self.search_loads);
+        self.model.update(cx, |model, cx| {
+            for container in loads {
+                model.cancel(container, cx);
             }
-            self.tree.cancel(container);
-        }
+        });
         cx.notify();
     }
 
     fn continue_search(&mut self, cx: &mut Context<Self>) {
-        for request in self.tree.load_everything() {
-            self.search_loads.insert(request.container);
-            self.run(request, cx);
-        }
+        let started = self.model.update(cx, |model, cx| model.load_everything(cx));
+        self.search_loads.extend(started);
     }
 
-    /// Called after every change to the tree: keeps the selected row in view and the details
-    /// panel on the selected object.
+    /// Called after every change to the tree's selection: keeps the selected row in view and
+    /// the details panel on the selected object.
     fn after_change(&mut self, cx: &mut Context<Self>) {
         if let Some(index) = self.tree.selected_index() {
             self.list_scroll
                 .scroll_to_item(index, ScrollStrategy::Nearest);
         }
-        let selected = self.tree.selected_object().cloned();
+        self.follow_selection(cx);
+    }
+
+    /// Keeps the details panel on the selected object.
+    fn follow_selection(&mut self, cx: &mut Context<Self>) {
+        let selected = self.tree.selected_object(self.catalog(cx)).cloned();
         let shown = self.details.as_ref().map(DetailsState::object);
         let same =
             |a: &SchemaObject, b: &SchemaObject| a.kind() == b.kind() && a.id().oid == b.id().oid;
@@ -309,8 +293,8 @@ impl SchemaBrowser {
         self.details = Some(DetailsState::Loading(object.clone()));
         self.details_scroll
             .set_offset(gpui_kit::point(px(0.), px(0.)));
-        let id = self.next_load;
         self.next_load += 1;
+        let id = self.next_load;
         let source = self.source.clone();
         let task = cx.spawn(async move |this, cx| {
             if !delay.is_zero() {
@@ -361,7 +345,7 @@ impl SchemaBrowser {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let revealed = self.tree.reveal(kind, oid);
+        let revealed = self.tree.reveal(kind, oid, self.model.read(cx).catalog());
         if revealed {
             self.focus.focus(window, cx);
             self.after_change(cx);
@@ -381,16 +365,14 @@ impl SchemaBrowser {
     }
 
     fn expand(&mut self, cx: &mut Context<Self>) {
-        if let Some(request) = self.tree.move_right() {
-            self.run(request, cx);
-        }
+        let load = self.tree.move_right(self.model.read(cx).catalog());
+        self.load(load, cx);
         self.after_change(cx);
     }
 
     fn collapse(&mut self, cx: &mut Context<Self>) {
-        if let Some(container) = self.tree.move_left() {
-            self.cancel(container);
-        }
+        let cancel = self.tree.move_left(self.model.read(cx).catalog());
+        self.cancel(cancel, cx);
         self.after_change(cx);
     }
 
@@ -404,38 +386,36 @@ impl SchemaBrowser {
             RowKey::Node(NodeId::Object(..)) => self.open_data(cx),
             RowKey::Node(node) => self.toggle(node, cx),
             RowKey::LoadMore(container) | RowKey::Loading(container) => {
-                if let Some(request) = self.tree.load_more(container) {
-                    self.run(request, cx);
-                }
+                self.model
+                    .update(cx, |model, cx| model.load_more(container, cx));
             }
             RowKey::Failed(container) => {
-                let request = self.tree.reload(container);
-                self.run(request, cx);
+                self.model
+                    .update(cx, |model, cx| model.refresh(&[container], cx));
             }
         }
         self.after_change(cx);
     }
 
     fn toggle(&mut self, node: NodeId, cx: &mut Context<Self>) {
-        match self.tree.toggle(node) {
-            super::Toggled::Expanded(Some(request)) => self.run(request, cx),
-            super::Toggled::Collapsed(Some(container)) => self.cancel(container),
-            _ => {}
+        match self.tree.toggle(node, self.model.read(cx).catalog()) {
+            super::Toggled::Expanded(load) => self.load(load, cx),
+            super::Toggled::Collapsed(cancel) => self.cancel(cancel, cx),
         }
     }
 
     /// Asks the owner to show the selected table's or view's rows.
     pub fn open_data(&mut self, cx: &mut Context<Self>) {
+        let catalog = self.model.read(cx).catalog();
         let Some(object) = self
             .tree
-            .selected_object()
+            .selected_object(catalog)
             .filter(|o| o.has_rows())
             .cloned()
         else {
             return;
         };
-        let schema = self
-            .tree
+        let schema = catalog
             .schema(object.schema())
             .map(|schema| schema.id.name.clone())
             .unwrap_or_default();
@@ -444,10 +424,12 @@ impl SchemaBrowser {
     }
 
     /// Loads the selected item again: an object's folder (and its details), a folder, or a
-    /// schema's folders and the list of schemas. Without a selection, the schemas.
+    /// schema's folders and the list of schemas. Without a selection, the schemas. The
+    /// connection's schema model loads them, so completion sees what changed too.
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        let catalog = self.model.read(cx).catalog();
         let targets = match self.tree.selected() {
-            Some(RowKey::Node(node)) => self.tree.refresh_targets(node),
+            Some(RowKey::Node(node)) => self.tree.refresh_targets(node, catalog),
             Some(
                 RowKey::Loading(container)
                 | RowKey::Failed(container)
@@ -455,28 +437,28 @@ impl SchemaBrowser {
             ) => vec![container],
             None => vec![Container::Root],
         };
-        for container in targets {
-            let request = self.tree.reload(container);
-            self.run(request, cx);
-        }
-        if let Some(object) = self.tree.selected_object().cloned() {
+        let selected = self.tree.selected_object(catalog).cloned();
+        self.model
+            .update(cx, |model, cx| model.refresh(&targets, cx));
+        if let Some(object) = selected {
             self.load_details(object, Duration::ZERO, cx);
         }
         self.after_change(cx);
     }
 
     /// The text "copy name" copies for the selected row.
-    pub fn selected_name(&self, qualified: bool) -> Option<String> {
+    pub fn selected_name(&self, qualified: bool, cx: &App) -> Option<String> {
+        let catalog = self.catalog(cx);
         match self.tree.selected()? {
             RowKey::Node(NodeId::Schema(oid)) => Some(
                 self.keywords
-                    .quote(&self.tree.schema(oid)?.id.name)
+                    .quote(&catalog.schema(oid)?.id.name)
                     .into_owned(),
             ),
             RowKey::Node(NodeId::Object(..)) => {
-                let object = self.tree.selected_object()?;
+                let object = self.tree.selected_object(catalog)?;
                 Some(if qualified {
-                    self.qualified_name(object)
+                    self.qualified_name(object, cx)
                 } else {
                     self.keywords.quote(&object.id().name).into_owned()
                 })
@@ -486,7 +468,7 @@ impl SchemaBrowser {
     }
 
     fn copy_name(&mut self, qualified: bool, cx: &mut Context<Self>) {
-        if let Some(name) = self.selected_name(qualified) {
+        if let Some(name) = self.selected_name(qualified, cx) {
             cx.write_to_clipboard(ClipboardItem::new_string(name));
         }
     }
@@ -501,7 +483,7 @@ impl SchemaBrowser {
 
     /// Sets the filter, as typing does.
     pub fn set_filter(&mut self, filter: &str, cx: &mut Context<Self>) {
-        self.tree.set_filter(filter);
+        self.tree.set_filter(filter, self.model.read(cx).catalog());
         self.list_scroll.scroll_to_item(0, ScrollStrategy::Top);
         self.after_change(cx);
     }
@@ -542,9 +524,6 @@ impl SchemaBrowser {
 impl Drop for SchemaBrowser {
     fn drop(&mut self) {
         // Dropping an operation doesn't stop it on the server: cancel what is still running.
-        for load in self.loads.values() {
-            (load.cancel)();
-        }
         if let Some(load) = &self.details_load {
             (load.cancel)();
         }
@@ -554,15 +533,6 @@ impl Drop for SchemaBrowser {
 impl Focusable for SchemaBrowser {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus.clone()
-    }
-}
-
-/// A failed load described for the user.
-fn failure_message(err: &QueryError, cx: &App) -> SharedString {
-    match err {
-        QueryError::Server(server) => SharedString::from(server.message.clone()),
-        QueryError::ConnectionLost => t!(cx, "schema-load-connection-lost"),
-        other => SharedString::from(other.to_string()),
     }
 }
 
@@ -636,9 +606,10 @@ fn filter_ranges(text: &str, filter: &str) -> Vec<Range<usize>> {
 
 impl SchemaBrowser {
     fn row_text(&self, key: RowKey, cx: &App) -> (SharedString, Option<SharedString>) {
+        let catalog = self.catalog(cx);
         match key {
             RowKey::Node(NodeId::Schema(oid)) => (
-                self.tree
+                catalog
                     .schema(oid)
                     .map(|s| SharedString::from(s.id.name.clone()))
                     .unwrap_or_default(),
@@ -646,11 +617,11 @@ impl SchemaBrowser {
             ),
             RowKey::Node(NodeId::Folder(schema, kind)) => {
                 let container = Container::Folder(schema, kind);
-                let loaded = self.tree.objects(schema, kind).len();
-                let count = match self.tree.state(container) {
+                let loaded = catalog.objects(schema, kind).len();
+                let count = match catalog.state(container) {
                     LoadState::NotLoaded => None,
                     LoadState::Loading | LoadState::Failed(_) if loaded == 0 => None,
-                    _ => Some(if self.tree.has_more(container) {
+                    _ => Some(if catalog.has_more(container) {
                         t!(cx, "schema-folder-count-more", count = loaded)
                     } else {
                         t!(cx, "schema-folder-count", count = loaded)
@@ -659,7 +630,7 @@ impl SchemaBrowser {
                 (kind_name(kind, cx), count)
             }
             RowKey::Node(NodeId::Object(kind, oid)) => {
-                let Some(object) = self.tree.object(kind, oid) else {
+                let Some(object) = catalog.object(kind, oid) else {
                     return (SharedString::default(), None);
                 };
                 let note = match object {
@@ -681,7 +652,7 @@ impl SchemaBrowser {
             }
             RowKey::Loading(_) => (t!(cx, "schema-loading"), None),
             RowKey::Failed(container) => {
-                let message = match self.tree.state(container) {
+                let message = match catalog.state(container) {
                     LoadState::Failed(message) => message.clone(),
                     _ => String::new(),
                 };
@@ -720,7 +691,7 @@ impl SchemaBrowser {
         let color = match row.key {
             RowKey::Failed(_) => tokens.status_danger,
             RowKey::Node(NodeId::Schema(oid))
-                if self.tree.schema(oid).is_some_and(|s| s.is_system) =>
+                if self.catalog(cx).schema(oid).is_some_and(|s| s.is_system) =>
             {
                 tokens.text_muted
             }
@@ -998,7 +969,7 @@ impl SchemaBrowser {
 
     fn details_header(&self, object: &SchemaObject, cx: &App) -> impl IntoElement + use<> {
         let tokens = *cx.tokens();
-        let name = self.qualified_name(object);
+        let name = self.qualified_name(object, cx);
         v_flex()
             .gap(scale::SPACE_XXS)
             .child(

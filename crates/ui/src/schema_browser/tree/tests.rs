@@ -1,6 +1,11 @@
+use std::ops::{Deref, DerefMut};
+
 use super::*;
+use crate::schema_model::{LoadRequest, Loaded};
 use proptest::prelude::*;
-use sextant_core::schema::{ObjectId, Persistence, Table, TableKind, View};
+use sextant_core::schema::{
+    ObjectId, Page, PageCursor, PageRequest, Persistence, Schema, Table, TableKind, View,
+};
 
 const PUBLIC: Oid = Oid(2200);
 const SHOP: Oid = Oid(16_400);
@@ -37,6 +42,155 @@ fn view(schema: Oid, oid: u32, name: &str) -> SchemaObject {
     })
 }
 
+/// A tree and the catalog it shows, driven the way the browser drives the tree and the
+/// schema model: what the tree asks to load starts loading in the catalog at once.
+struct Tree {
+    tree: SchemaTree,
+    catalog: Catalog,
+    page_size: u32,
+}
+
+impl Deref for Tree {
+    type Target = SchemaTree;
+
+    fn deref(&self) -> &SchemaTree {
+        &self.tree
+    }
+}
+
+impl DerefMut for Tree {
+    fn deref_mut(&mut self) -> &mut SchemaTree {
+        &mut self.tree
+    }
+}
+
+impl Tree {
+    fn new(page_size: u32) -> Self {
+        Self {
+            tree: SchemaTree::new(),
+            catalog: Catalog::default(),
+            page_size,
+        }
+    }
+
+    fn sync(&mut self) {
+        self.tree.sync(&self.catalog);
+    }
+
+    fn load(&mut self, container: Option<Container>) -> Option<LoadRequest> {
+        let request = self.catalog.start_first(container?, self.page_size);
+        self.sync();
+        Some(request)
+    }
+
+    fn start(&mut self) -> LoadRequest {
+        self.reload(Container::Root)
+    }
+
+    fn finish(&mut self, container: Container, result: Result<Loaded, String>) {
+        self.catalog.finish(container, result);
+        self.sync();
+    }
+
+    fn expand(&mut self, node: NodeId) -> Option<LoadRequest> {
+        let load = self.tree.expand(node, &self.catalog);
+        self.load(load)
+    }
+
+    fn collapse(&mut self, node: NodeId) -> Option<Container> {
+        let cancel = self.tree.collapse(node, &self.catalog);
+        self.cancel(cancel?)
+    }
+
+    fn toggle(&mut self, node: NodeId) -> Toggled {
+        let toggled = self.tree.toggle(node, &self.catalog);
+        match toggled {
+            Toggled::Expanded(load) => {
+                self.load(load);
+            }
+            Toggled::Collapsed(Some(container)) => {
+                self.cancel(container);
+            }
+            Toggled::Collapsed(None) => {}
+        }
+        toggled
+    }
+
+    fn move_right(&mut self) -> Option<LoadRequest> {
+        let load = self.tree.move_right(&self.catalog);
+        self.load(load)
+    }
+
+    fn move_left(&mut self) -> Option<Container> {
+        let cancel = self.tree.move_left(&self.catalog);
+        self.cancel(cancel?)
+    }
+
+    fn load_more(&mut self, container: Container) -> Option<LoadRequest> {
+        let request = self.catalog.start_next(container, self.page_size);
+        self.sync();
+        request
+    }
+
+    fn reload(&mut self, container: Container) -> LoadRequest {
+        let request = self.catalog.start_first(container, self.page_size);
+        self.sync();
+        request
+    }
+
+    fn cancel(&mut self, container: Container) -> Option<Container> {
+        let cancelled = self.catalog.cancel(container);
+        self.sync();
+        cancelled.then_some(container)
+    }
+
+    fn load_everything(&mut self) -> Vec<LoadRequest> {
+        let requests = self.catalog.load_everything(self.page_size);
+        self.sync();
+        requests
+    }
+
+    fn set_filter(&mut self, filter: &str) {
+        self.tree.set_filter(filter, &self.catalog);
+    }
+
+    fn reveal(&mut self, kind: SchemaObjectKind, oid: Oid) -> bool {
+        self.tree.reveal(kind, oid, &self.catalog)
+    }
+
+    fn refresh_targets(&self, node: NodeId) -> Vec<Container> {
+        self.tree.refresh_targets(node, &self.catalog)
+    }
+
+    fn selected_object(&self) -> Option<&SchemaObject> {
+        self.tree.selected_object(&self.catalog)
+    }
+
+    fn state(&self, container: Container) -> &LoadState {
+        self.catalog.state(container)
+    }
+
+    fn has_more(&self, container: Container) -> bool {
+        self.catalog.has_more(container)
+    }
+
+    fn schema(&self, oid: Oid) -> Option<&Schema> {
+        self.catalog.schema(oid)
+    }
+
+    fn schemas(&self) -> &[Schema] {
+        self.catalog.schemas()
+    }
+
+    fn objects(&self, schema: Oid, kind: SchemaObjectKind) -> &[SchemaObject] {
+        self.catalog.objects(schema, kind)
+    }
+
+    fn all_objects(&self) -> impl Iterator<Item = &SchemaObject> {
+        self.catalog.all_objects()
+    }
+}
+
 fn last_page<T>(items: Vec<T>) -> Page<T> {
     Page { items, next: None }
 }
@@ -54,8 +208,8 @@ fn table_node(oid: u32) -> RowKey {
 }
 
 /// A tree with `public`, `shop` and `pg_catalog` loaded, nothing expanded.
-fn loaded() -> SchemaTree {
-    let mut tree = SchemaTree::new(2);
+fn loaded() -> Tree {
+    let mut tree = Tree::new(2);
     let request = tree.start();
     assert_eq!(request.container, Container::Root);
     assert_eq!(request.page, PageRequest::first(2));
@@ -72,7 +226,7 @@ fn loaded() -> SchemaTree {
 
 /// [`loaded`], with the tables of `shop` loaded and shown: `customers`, `orders`, and a next
 /// page.
-fn with_shop_tables() -> SchemaTree {
+fn with_shop_tables() -> Tree {
     let mut tree = loaded();
     assert_eq!(tree.expand(NodeId::Schema(SHOP)), None);
     let request = tree.expand(NodeId::Folder(SHOP, SchemaObjectKind::Table));
@@ -101,7 +255,7 @@ fn keys(tree: &SchemaTree) -> Vec<RowKey> {
 
 #[test]
 fn the_schemas_load_first_with_a_loading_row_until_they_arrive() {
-    let mut tree = SchemaTree::new(10);
+    let mut tree = Tree::new(10);
     tree.start();
     assert_eq!(keys(&tree), [RowKey::Loading(Container::Root)]);
     assert_eq!(tree.state(Container::Root), &LoadState::Loading);
@@ -427,6 +581,8 @@ fn loading_everything_asks_for_every_folder_of_the_user_schemas_page_by_page() {
         tree.finish(request.container, Ok(Loaded::Objects(last_page(vec![]))));
     }
     assert!(tree.load_everything().is_empty(), "everything is loaded");
+    assert!(tree.catalog.is_complete(tables_folder(PUBLIC)));
+    assert_eq!(tree.catalog.folders().count(), 2 * KINDS.len());
     assert!(!tree.is_expanded(NodeId::Folder(PUBLIC, SchemaObjectKind::Table)));
 }
 

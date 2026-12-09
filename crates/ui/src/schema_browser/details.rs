@@ -7,7 +7,7 @@ use sextant_core::schema::{Column, Constraint, ConstraintKind, Index, SchemaObje
 use sextant_pg::QueryError;
 use sextant_pg::ddl::Ddl;
 
-use super::source::{Load, SchemaSource};
+use crate::schema_model::{Load, SchemaSource};
 
 /// The details of one object.
 #[derive(Clone, Debug, PartialEq)]
