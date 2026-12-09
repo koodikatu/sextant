@@ -7470,6 +7470,8 @@ dependencies = [
 name = "sextant-core"
 version = "0.1.0"
 dependencies = [
+ "criterion",
+ "insta",
  "jiff 1.1.0",
  "proptest",
  "ryu",
@@ -7527,6 +7529,7 @@ dependencies = [
  "fluent-bundle",
  "fluent-langneg",
  "fluent-syntax",
+ "futures-util",
  "gpui-kit",
  "insta",
  "proptest",
