@@ -75,7 +75,9 @@ impl Palette {
             green: Color::rgb(0x29_6b_27),
             amber: Color::rgb(0x82_55_00),
             orange: Color::rgb(0x97_48_07),
-            red: Color::rgb(0xad_31_1c),
+            // Deep enough to stay apart from `amber` for people with deuteranopia, who see both
+            // as similar browns when they are as light as each other.
+            red: Color::rgb(0x9c_28_28),
             violet: Color::rgb(0x6a_3f_c4),
             cyan: Color::rgb(0x09_67_75),
         },

@@ -1,6 +1,6 @@
 # ADR 0009: PostgreSQL connection layer: rustls, two sessions, cancellable operations
 
-- Status: accepted
+- Status: accepted; the crypto provider is amended by ADR 0012
 - Date: 2026-12-09
 
 ## Context
@@ -20,11 +20,9 @@ could stop the next statement instead of the one the user meant.
 
 ## Decision
 
-- **TLS with rustls and the *ring* crypto provider**, through our own `tokio-postgres`
-  connector. No OpenSSL, no system TLS library, no C toolchain beyond what *ring* needs, and the
-  same behaviour on macOS and Linux. rustls 0.23.48 deprecates its *ring* provider for lacking
-  post-quantum key exchange; we keep *ring* deliberately (see Consequences). aws-lc-rs, the
-  alternative, compiles a large C library and carries the OpenSSL license.
+- **TLS with rustls**, through our own `tokio-postgres` connector. No OpenSSL, no system TLS
+  library, and the same behaviour on macOS and Linux. The crypto provider was *ring*; ADR 0012
+  replaces it with aws-lc-rs for post-quantum key exchange.
 - **libpq's `sslmode` semantics, implemented in `sextant-pg`:** `allow` tries without TLS and
   falls back to TLS when the server refuses; `prefer` does the reverse; `require` checks the
   server like `verify-ca` when a root certificate is given; `verify-ca` checks the chain but not
@@ -57,8 +55,8 @@ could stop the next statement instead of the one the user meant.
 
 ## Consequences
 
-- TLS behaves the same everywhere and needs no system libraries. Post-quantum key exchange is
-  not available until we move to a provider that has it; a follow-up issue tracks that.
+- TLS behaves the same everywhere and needs no system libraries. Post-quantum key exchange
+  came with ADR 0012.
 - SCRAM channel binding (`SCRAM-SHA-256-PLUS`) is not offered yet, so `channel_binding=require`
   is refused. A follow-up issue tracks it.
 - Statements on one session queue behind each other. Running statements in parallel needs more

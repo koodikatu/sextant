@@ -197,6 +197,22 @@ impl TestServer {
 
     /// Starts PostgreSQL `major` with TLS in a new container. See [`TlsTestServer`].
     pub async fn start_tls(major: u32) -> Result<TlsTestServer, Error> {
+        Self::start_tls_with(major, "").await
+    }
+
+    /// Starts PostgreSQL `major` with TLS, like [`TestServer::start_tls`], but the server offers
+    /// only the hybrid post-quantum key exchange X25519MLKEM768: a TLS session starts only if
+    /// the client negotiates it.
+    ///
+    /// Needs PostgreSQL [`POST_QUANTUM_MIN_VERSION`] or later, whose `ssl_groups` setting can
+    /// name the group, and an image built with OpenSSL 3.5 or later. Older versions refuse the
+    /// setting and the server does not start.
+    pub async fn start_tls_post_quantum_only(major: u32) -> Result<TlsTestServer, Error> {
+        Self::start_tls_with(major, POST_QUANTUM_ONLY_CONF).await
+    }
+
+    /// Starts PostgreSQL `major` with TLS and `extra_conf` appended to `postgresql.conf`.
+    async fn start_tls_with(major: u32, extra_conf: &str) -> Result<TlsTestServer, Error> {
         let certificates = TestCertificates::create()?;
         let mut request = image(major);
         for (name, contents) in [
@@ -209,7 +225,7 @@ impl TestServer {
         }
         let request = request.with_copy_to(
             CopyTargetOptions::new("/docker-entrypoint-initdb.d/sextant_tls.sh").with_mode(0o755),
-            tls_init_script().into_bytes(),
+            tls_init_script(extra_conf).into_bytes(),
         );
         let server = Self::start_container(request).await?;
         Ok(TlsTestServer {
@@ -275,10 +291,18 @@ hostssl all sextant_plain_only all reject
 host all all all scram-sha-256
 ";
 
+/// The first PostgreSQL major version that can offer post-quantum key exchange: its
+/// `ssl_groups` setting accepts any group OpenSSL knows, where the older `ssl_ecdh_curve` only
+/// takes one elliptic curve.
+pub const POST_QUANTUM_MIN_VERSION: u32 = 18;
+
+/// The server settings of [`TestServer::start_tls_post_quantum_only`].
+const POST_QUANTUM_ONLY_CONF: &str = "ssl_groups = 'X25519MLKEM768'\n";
+
 /// Runs as the `postgres` user once the database cluster exists, before the server starts for
 /// good: installs the certificates where the server accepts them (owned by `postgres`, mode
-/// 0600), turns TLS on and creates the test roles.
-fn tls_init_script() -> String {
+/// 0600), turns TLS on with `extra_conf` and creates the test roles.
+fn tls_init_script(extra_conf: &str) -> String {
     format!(
         r#"set -e
 for f in server.crt server.key ca.crt pg_hba.conf; do
@@ -290,7 +314,7 @@ ssl = on
 ssl_cert_file = 'server.crt'
 ssl_key_file = 'server.key'
 ssl_ca_file = 'ca.crt'
-CONF
+{extra_conf}CONF
 psql -v ON_ERROR_STOP=1 --username "$POSTGRES_USER" --dbname "$POSTGRES_DB" <<'SQL'
 CREATE ROLE {TLS_ONLY_USER} LOGIN PASSWORD '{TLS_USER_PASSWORD}';
 CREATE ROLE {PLAIN_ONLY_USER} LOGIN PASSWORD '{TLS_USER_PASSWORD}';
@@ -537,6 +561,19 @@ mod tests {
     use super::*;
 
     const SUPPORTED: &str = r#"["15", "16", "17", "18", "19"]"#;
+
+    #[test]
+    fn extra_settings_go_into_the_tls_servers_configuration() {
+        let plain = tls_init_script("");
+        assert!(plain.contains("ssl_ca_file = 'ca.crt'\nCONF\n"), "{plain}");
+        assert!(!plain.contains("ssl_groups"));
+
+        let post_quantum = tls_init_script(POST_QUANTUM_ONLY_CONF);
+        assert!(
+            post_quantum.contains("ssl_ca_file = 'ca.crt'\nssl_groups = 'X25519MLKEM768'\nCONF\n"),
+            "{post_quantum}"
+        );
+    }
 
     #[test]
     fn requested_version_wins() {

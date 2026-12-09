@@ -7,6 +7,7 @@ pub mod fonts;
 pub mod i18n;
 pub mod keymap;
 pub mod palette;
+pub mod settings;
 pub mod theme;
 pub mod workspace;
 
@@ -28,8 +29,9 @@ actions!(
 );
 
 /// Registers the bundled fallback fonts if the system needs them, initializes gpui-kit, the message
-/// catalog and the theme, then registers every command and applies the default keymap. Call once
-/// at startup, before opening a window. To also use the user's keymap file, call
+/// catalog, the theme and the default settings, then registers every command and applies the
+/// default keymap. Call once at startup, before opening a window. To also use the user's settings
+/// and keymap files, call [`settings::watch`] and
 /// [`keymap::watch`] afterwards.
 pub fn init(cx: &mut App) {
     // First: gpui-kit's theme resolves fonts while it initializes.
@@ -37,6 +39,7 @@ pub fn init(cx: &mut App) {
     gpui_kit::init(cx);
     i18n::init(cx);
     theme::init(cx);
+    settings::init(cx);
     cx.on_action(|_: &Quit, cx| cx.quit());
     commands::register(
         cx,
@@ -83,8 +86,12 @@ pub fn open_main_window(
     });
     cx.spawn(async move |cx| {
         let (window, workspace) = opening.await?;
-        // Problems found in the keymap before the window existed show once it is open.
-        window.update(cx, |_, window, cx| keymap::show_problems(window, cx))?;
+        // Problems found in the settings and the keymap before the window existed show once it
+        // is open.
+        window.update(cx, |_, window, cx| {
+            settings::show_problems(window, cx);
+            keymap::show_problems(window, cx);
+        })?;
         Ok((window, workspace))
     })
 }
