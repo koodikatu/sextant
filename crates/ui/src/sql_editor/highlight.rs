@@ -2,9 +2,10 @@
 //! ([`sextant_pg::lexer`], ADR 0015).
 //!
 //! [`SqlHighlighter`] keeps the tokens of the whole text. After an edit it lexes again only from
-//! the last token the edit can have changed, and stops as soon as the new tokens line up with
-//! the old ones again, so typing costs the same in a 10-line script and a 10,000-line one. The
-//! editor then asks for the styles of the lines it draws.
+//! the first token the edit can have changed, the first whose [`reach`](lexer::Token::reach)
+//! is past the edit's start, and stops as soon as the new tokens line up with the old ones again,
+//! so typing costs the same in a 10-line script and a 10,000-line one. The editor then asks for
+//! the styles of the lines it draws.
 //!
 //! Words are told apart by where they stand, as PostgreSQL would read them: a key word right
 //! before or after a `.` is a name (`t.name`), and the name after `::` is a type. The body of a
@@ -21,11 +22,6 @@ use sextant_pg::lexer::{self, TokenKind};
 
 /// The language name the editor knows SQL by.
 pub const LANGUAGE: &str = "sql";
-
-/// How far past its end PostgreSQL's lexer can look to decide where a token ends: in `1e+5`,
-/// the `1` is only a whole token once three more bytes are known. An edit this close to a token
-/// can change it.
-const LOOKAHEAD: usize = 4;
 
 /// What a token is, as the editor colors it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -84,6 +80,9 @@ enum Tag {
 struct Lexeme {
     start: usize,
     end: usize,
+    /// How far the text had been read to lex this token and the ones before it
+    /// ([`lexer::Token::reach`]): an edit from here on leaves them as they are.
+    reach: usize,
     kind: TokenKind,
     tag: Tag,
     /// For a dollar-quoted string: where its body is, and the body's tokens, relative to the
@@ -98,8 +97,9 @@ struct Body {
 }
 
 impl Lexeme {
-    /// The token `kind` with text `text`, at `start` in the text it came from.
-    fn new(kind: TokenKind, text: &str, start: usize) -> Self {
+    /// The token `kind` with text `text`, at `start` in the text it came from, lexed by reading
+    /// that text up to `reach`.
+    fn new(kind: TokenKind, text: &str, start: usize, reach: usize) -> Self {
         let tag = match kind {
             TokenKind::Word if text.eq_ignore_ascii_case("as") => Tag::As,
             TokenKind::Word if text.eq_ignore_ascii_case("do") => Tag::Do,
@@ -124,6 +124,7 @@ impl Lexeme {
         Self {
             start,
             end: start + text.len(),
+            reach,
             kind,
             tag,
             body,
@@ -133,6 +134,7 @@ impl Lexeme {
     fn shift(&mut self, delta: isize) {
         self.start = self.start.saturating_add_signed(delta);
         self.end = self.end.saturating_add_signed(delta);
+        self.reach = self.reach.saturating_add_signed(delta);
     }
 }
 
@@ -146,7 +148,14 @@ fn is_sql_language(text: &str) -> bool {
 fn lex(text: &str, offset: usize) -> Vec<Lexeme> {
     lexer::tokenize(text)
         .filter(|token| token.kind() != TokenKind::Whitespace)
-        .map(|token| Lexeme::new(token.kind(), &text[token.range()], offset + token.start()))
+        .map(|token| {
+            Lexeme::new(
+                token.kind(),
+                &text[token.range()],
+                offset + token.start(),
+                offset + token.reach(),
+            )
+        })
         .collect()
 }
 
@@ -179,14 +188,15 @@ impl SqlHighlighter {
     /// Lexes again around `edit`, which turned the old text into `text`.
     fn relex(&mut self, edit: &InputEdit, text: &Rope) {
         let delta = edit.new_end_byte as isize - edit.old_end_byte as isize;
-        // Tokens that end well before the edit can't have changed; lexing starts right after
-        // the last of them, where a new token starts.
+        // Tokens lexed without reading the edited text can't have changed; lexing starts right
+        // after the last of them, where a new token starts. Their reach never decreases, so they
+        // are a prefix of the tokens.
         let first = self
             .tokens
-            .partition_point(|token| token.end + LOOKAHEAD <= edit.start_byte);
-        let restart = first
-            .checked_sub(1)
-            .map_or(0, |index| self.tokens[index].end);
+            .partition_point(|token| token.reach <= edit.start_byte);
+        let (restart, kept_reach) = first.checked_sub(1).map_or((0, 0), |index| {
+            (self.tokens[index].end, self.tokens[index].reach)
+        });
         let tail = text.slice(restart..).to_string();
 
         let mut fresh = Vec::new();
@@ -195,21 +205,21 @@ impl SqlHighlighter {
             if token.kind() == TokenKind::Whitespace {
                 continue;
             }
-            let start = restart + token.start();
-            if start >= edit.new_end_byte
-                && let Some(old) = self.matching_old_token(
-                    first,
-                    start,
-                    token.end() + restart,
-                    token.kind(),
-                    edit,
-                    delta,
-                )
+            let span = restart + token.start()..restart + token.end();
+            let reach = kept_reach.max(restart + token.reach());
+            if span.start >= edit.new_end_byte
+                && let Some(old) =
+                    self.matching_old_token(first, &span, reach, token.kind(), edit, delta)
             {
                 resume = old;
                 break;
             }
-            fresh.push(Lexeme::new(token.kind(), &tail[token.range()], start));
+            fresh.push(Lexeme::new(
+                token.kind(),
+                &tail[token.range()],
+                span.start,
+                reach,
+            ));
         }
         for token in &mut self.tokens[resume..] {
             token.shift(delta);
@@ -217,18 +227,18 @@ impl SqlHighlighter {
         self.tokens.splice(first..resume, fresh);
     }
 
-    /// The index of the old token, past the edit, that the new token at `start..end` is, moved
-    /// by `delta`. From there on, the old tokens are still right.
+    /// The index of the old token, past the edit, that the new token at `span` with `reach` is,
+    /// moved by `delta`. From there on, the old tokens are still right.
     fn matching_old_token(
         &self,
         from: usize,
-        start: usize,
-        end: usize,
+        span: &Range<usize>,
+        reach: usize,
         kind: TokenKind,
         edit: &InputEdit,
         delta: isize,
     ) -> Option<usize> {
-        let old_start = start.checked_add_signed(-delta)?;
+        let old_start = span.start.checked_add_signed(-delta)?;
         if old_start < edit.old_end_byte {
             return None;
         }
@@ -237,7 +247,9 @@ impl SqlHighlighter {
                 .binary_search_by_key(&old_start, |token| token.start)
                 .ok()?;
         let old = &self.tokens[index];
-        (old.kind == kind && old.end.checked_add_signed(delta) == Some(end)).then_some(index)
+        let moved = |at: usize| at.checked_add_signed(delta);
+        (old.kind == kind && moved(old.end) == Some(span.end) && moved(old.reach) == Some(reach))
+            .then_some(index)
     }
 
     /// The highlighted parts of `range` of the text, in order and not overlapping. Text that is
