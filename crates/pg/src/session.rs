@@ -611,11 +611,7 @@ async fn open_once(
         }
         other => other,
     })?;
-    let encryption = if connector.was_used() {
-        Encryption::Tls(attempt.verification)
-    } else {
-        Encryption::None
-    };
+    let encryption = connector.encryption();
     let (health_sender, health) = watch::channel(Health::Open);
     let (time_zone_sender, time_zone) = watch::channel(ZoneSetting::new(
         connection.parameter(TIME_ZONE).unwrap_or("UTC"),

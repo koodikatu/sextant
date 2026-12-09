@@ -579,6 +579,7 @@ impl TestCertificates {
         for (name, contents) in [
             ("ca.crt", certificates.ca_pem.clone()),
             ("other-ca.crt", other_ca_pem),
+            ("server.crt", certificates.server_cert_pem.clone()),
             ("client.crt", client_cert.pem()),
             ("client.key", client_key.serialize_pem()),
             ("revoked-server.crl", crl.pem().map_err(fail)?),
@@ -601,6 +602,12 @@ impl TestCertificates {
     /// A certificate authority that issued neither certificate.
     pub fn other_ca_cert(&self) -> PathBuf {
         self.path("other-ca.crt")
+    }
+
+    /// The TLS test server's certificate, for [`TLS_SERVER_NAME`], issued by
+    /// [`TestCertificates::ca_cert`].
+    pub fn server_cert(&self) -> PathBuf {
+        self.path("server.crt")
     }
 
     /// The client certificate of [`CERT_USER`].
