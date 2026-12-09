@@ -12,6 +12,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
+use gpui_kit::base::input::Copy as InputCopy;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::{Icon, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
@@ -909,6 +910,7 @@ impl Render for SchemaBrowser {
             .size_full()
             .on_action(cx.listener(|this, _: &OpenData, _, cx| this.open_data(cx)))
             .on_action(cx.listener(|this, _: &CopyName, _, cx| this.copy_name(false, cx)))
+            .on_action(cx.listener(|this, _: &InputCopy, _, cx| this.copy_name(false, cx)))
             .on_action(cx.listener(|this, _: &CopyQualifiedName, _, cx| this.copy_name(true, cx)))
             .on_action(cx.listener(|this, _: &CopyDdl, _, cx| this.copy_ddl(cx)))
             .on_action(cx.listener(|this, _: &Refresh, _, cx| this.refresh(cx)))

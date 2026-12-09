@@ -18,10 +18,29 @@ workspace-sidebar-empty = No connections yet.
 workspace-editor-title = Editor
 # The title of the results panel at the bottom. Also its accessible name.
 workspace-results-title = Results
-# Shown in the results panel before any query has run.
-workspace-results-empty = Run a query to see its results here.
 # Tooltip of the small button that closes a tab.
 workspace-tab-close = Close tab
+# Accessible name of the dot on a tab whose changes are not saved.
+workspace-tab-unsaved = Unsaved changes
+# Asked when closing a tab with unsaved changes. $title is the tab's title, such as a file name.
+workspace-close-tab-prompt = Save the changes to { $title }?
+workspace-close-tab-detail = Your changes will be lost if you don't save them.
+# The answers to that question.
+workspace-prompt-save = Save
+workspace-prompt-dont-save = Don't save
+workspace-prompt-cancel = Cancel
+# Asked when closing a window or quitting while tabs have unsaved changes.
+# Variables:
+#   $count (Number) - how many tabs have unsaved changes.
+workspace-discard-prompt = { $count ->
+    [one] A tab has unsaved changes.
+   *[other] { $count } tabs have unsaved changes.
+}
+workspace-discard-detail = Your changes will be lost. To keep them, cancel and save them first.
+# The answer that closes the window and loses the changes.
+workspace-discard-close-window = Close without saving
+# The answer that quits and loses the changes.
+workspace-discard-quit = Quit without saving
 
 # The heading of the empty editor area, shown when no tab is open.
 # Variables:
@@ -45,6 +64,124 @@ workspace-resize-mode-sidebar = Sidebar
 workspace-resize-mode-results = Results
 # In the resize hint, after the Escape key, which ends resizing.
 workspace-resize-mode-done = Done
+
+## Results panel: the grid of a query's results, at the bottom of the window
+
+# The title in the results panel's header. Also the accessible name of the grid.
+results-title = Results
+results-empty = Run a query to see its results here.
+# The tab of one result when a script returned several.
+# Variables:
+#   $number (Number) - the result's number, counted from 1.
+results-tab = Result { $number }
+# Shown in the grid of a result with no rows.
+results-no-rows = No rows
+# Shown in the grid when the filter matches none of the fetched rows.
+results-no-matching-rows = No rows match the filter
+# Placeholder of the box that filters the fetched rows.
+results-filter-placeholder = Filter rows
+# Button shown when fetching stopped at the fetch limit: fetches more rows.
+results-fetch-more = Fetch more
+# Button shown while a query runs: cancels it.
+results-cancel = Cancel
+# A binary (bytea) value in a cell: its hex digits, then its size.
+# Variables:
+#   $value (String) - the start of the value in hex, such as \x0102…
+#   $bytes (Number) - the size of the value in bytes.
+results-cell-bytes = { $value } ({ $bytes ->
+    [one] 1 byte
+   *[other] { $bytes } bytes
+})
+
+# Status line of the results panel, for the result shown.
+# Variables:
+#   $rows (Number) - how many rows were fetched.
+results-status-streaming = { $rows ->
+    [one] 1 row so far…
+   *[other] { $rows } rows so far…
+}
+results-status-paused = { $rows ->
+    [one] Paused at the fetch limit after 1 row. More rows are waiting.
+   *[other] Paused at the fetch limit after { $rows } rows. More rows are waiting.
+}
+# Variables:
+#   $rows (Number) - how many rows the result has.
+#   $duration (String) - how long the query took, such as "35 ms".
+results-status-complete = { $rows ->
+    [one] 1 row in { $duration }
+   *[other] { $rows } rows in { $duration }
+}
+results-status-canceled-after = { $rows ->
+    [one] Canceled after 1 row
+   *[other] Canceled after { $rows } rows
+}
+results-status-failed-after = { $rows ->
+    [one] Failed after 1 row
+   *[other] Failed after { $rows } rows
+}
+# The status line with a note after it, such as the filter's.
+# Variables:
+#   $status (String) - the status.
+#   $note (String) - the note.
+results-status-with-note = { $status } · { $note }
+# Note while the fetched rows are being sorted or filtered.
+results-status-sorting = Sorting…
+# Note while a filter is on.
+# Variables:
+#   $shown (Number) - how many fetched rows match the filter.
+results-status-matching = { $shown ->
+    [one] 1 matches the filter
+   *[other] { $shown } match the filter
+}
+# Status line while a script runs and has returned no rows yet.
+results-status-running = Running…
+# Status line of a script that was canceled before it returned rows.
+results-status-canceled = Canceled
+# Status line of a script that ended without returning rows.
+results-status-done = Done
+# Status line of a script whose last statement changed rows or returned none.
+# Variables:
+#   $rows (Number) - how many rows the statement changed.
+#   $duration (String) - how long it took, such as "35 ms".
+results-status-statement-done = { $rows ->
+    [one] 1 row affected in { $duration }
+   *[other] { $rows } rows affected in { $duration }
+}
+# Status line of a script that could not go on.
+# Variables:
+#   $reason (String) - why, such as "The connection to the server was lost."
+results-status-interrupted = Stopped: { $reason }
+# Shown under the header when a statement of the script failed.
+# Variables:
+#   $statement (Number) - the statement's number in the script, counted from 1.
+#   $message (String) - the error message, usually PostgreSQL's own.
+results-error-statement = Statement { $statement } failed: { $message }
+results-error-canceled = The query was canceled.
+results-error-connection-lost = The connection to the server was lost.
+results-error-protocol = The server sent an unexpected response.
+results-error-runtime-stopped = Sextant stopped the connection.
+# A duration below a second.
+# Variables:
+#   $ms (Number) - milliseconds.
+results-duration-ms = { $ms } ms
+# A duration of a second or more.
+# Variables:
+#   $seconds (String) - seconds with one decimal, such as "1.5".
+results-duration-s = { $seconds } s
+
+# The title of the cell viewer, which shows one value in full.
+# Variables:
+#   $column (String) - the column's name.
+#   $type (String) - the column's type, such as "jsonb".
+results-viewer-title = { $column } ({ $type })
+# Shown in the cell viewer for a NULL value.
+results-viewer-null = NULL: no value
+# Shown in the cell viewer under a value too long to show whole.
+# Variables:
+#   $chars (Number) - how many characters are shown.
+results-viewer-truncated = Showing the first { $chars } characters. Copy value copies all of it.
+# Button in the cell viewer that copies the whole value.
+results-viewer-copy = Copy value
 
 ## Commands: the names of actions in the command palette and in the keymap file
 
@@ -96,40 +233,114 @@ command-use-light-theme = Use the light theme
 # Always shows the dark theme, whatever the operating system's appearance.
 command-use-dark-theme = Use the dark theme
 # Schema browser: moves the selection in the tree of schemas and objects.
-command-schema-select-next = Select next item
-command-schema-select-previous = Select previous item
-command-schema-select-first = Select first item
-command-schema-select-last = Select last item
-command-schema-select-page-down = Select one page down
-command-schema-select-page-up = Select one page up
+command-schema-select-next = Schema browser: select next item
+command-schema-select-previous = Schema browser: select previous item
+command-schema-select-first = Schema browser: select first item
+command-schema-select-last = Schema browser: select last item
+command-schema-select-page-down = Schema browser: select one page down
+command-schema-select-page-up = Schema browser: select one page up
 # Schema browser: opens the selected schema or folder, or moves into it when it is open.
-command-schema-expand = Expand
+command-schema-expand = Schema browser: expand
 # Schema browser: closes the selected schema or folder, or moves to the one containing it.
-command-schema-collapse = Collapse
+command-schema-collapse = Schema browser: collapse
 # Schema browser: opens a table's data, opens or closes a folder, or loads more objects.
-command-schema-activate = Open selected item
+command-schema-activate = Schema browser: open selected item
 # Schema browser: shows the first rows of the selected table or view.
-command-schema-open-data = Open data
+command-schema-open-data = Schema browser: open data
 # Schema browser: copies the selected object's name, quoted for SQL where needed.
-command-schema-copy-name = Copy name
+command-schema-copy-name = Schema browser: copy name
 # Schema browser: copies the selected object's name with its schema, such as "public.orders".
-command-schema-copy-qualified-name = Copy qualified name
+command-schema-copy-qualified-name = Schema browser: copy qualified name
 # Schema browser: copies the SQL that creates the selected object.
-command-schema-copy-ddl = Copy DDL
+command-schema-copy-ddl = Schema browser: copy DDL
 # Schema browser: loads the selected item again from the database.
-command-schema-refresh = Refresh
+command-schema-refresh = Schema browser: refresh
 # Schema browser: removes the text typed to filter the tree.
-command-schema-clear-filter = Clear filter
+command-schema-clear-filter = Schema browser: clear filter
 # Schema browser: deletes the last character typed to filter the tree.
-command-schema-delete-filter-character = Delete last filter character
+command-schema-delete-filter-character = Schema browser: delete last filter character
 # Schema browser: moves the keyboard focus to the details of the selected object.
-command-schema-focus-details = Focus details
+command-schema-focus-details = Schema browser: focus details
 # Schema browser: moves the keyboard focus from the details back to the tree.
-command-schema-focus-tree = Focus schema tree
-command-schema-scroll-details-down = Scroll details down
-command-schema-scroll-details-up = Scroll details up
+command-schema-focus-tree = Schema browser: focus tree
+command-schema-scroll-details-down = Schema browser: scroll details down
+command-schema-scroll-details-up = Schema browser: scroll details up
 # Finds a table, view or other database object by name in every open connection, and shows it.
 command-go-to-object = Go to object
+command-results-move-up = Results: move up
+command-results-move-down = Results: move down
+command-results-move-left = Results: move left
+command-results-move-right = Results: move right
+command-results-move-page-up = Results: move one page up
+command-results-move-page-down = Results: move one page down
+command-results-move-to-row-start = Results: move to the first column
+command-results-move-to-row-end = Results: move to the last column
+command-results-move-to-top = Results: move to the first row
+command-results-move-to-bottom = Results: move to the last row
+command-results-select-up = Results: extend the selection up
+command-results-select-down = Results: extend the selection down
+command-results-select-left = Results: extend the selection left
+command-results-select-right = Results: extend the selection right
+command-results-select-page-up = Results: extend the selection one page up
+command-results-select-page-down = Results: extend the selection one page down
+command-results-select-to-row-start = Results: extend the selection to the first column
+command-results-select-to-row-end = Results: extend the selection to the last column
+command-results-select-to-top = Results: extend the selection to the first row
+command-results-select-to-bottom = Results: extend the selection to the last row
+command-results-select-rows = Results: select whole rows
+command-results-select-all = Results: select all
+command-results-copy-with-headers = Results: copy with column names
+command-results-copy-as-csv = Results: copy as CSV
+command-results-copy-as-json = Results: copy as JSON
+command-results-copy-as-sql-values = Results: copy as SQL values
+command-results-open-cell-viewer = Results: show the whole value
+command-results-sort-by-column = Results: sort by this column
+command-results-filter-rows = Results: filter rows
+command-results-widen-column = Results: widen the column
+command-results-narrow-column = Results: narrow the column
+command-results-fit-column = Results: fit the column to its values
+command-results-next-result = Results: next result
+command-results-previous-result = Results: previous result
+# Fetches more rows of a result that stopped at the fetch limit.
+command-results-fetch-more = Results: fetch more rows
+# Cancels the running query with a cancel request to the server.
+command-results-cancel-query = Results: cancel the query
+command-new-sql-editor = New SQL editor
+command-open-sql-file = Open SQL file
+command-save = Save
+command-save-as = Save as
+# Comments out the selected lines with "--", or uncomments them.
+command-toggle-comment = Toggle line comment
+command-undo = Undo
+command-redo = Redo
+command-cut = Cut
+command-copy = Copy
+command-paste = Paste
+command-select-all = Select all
+command-find = Find
+command-replace = Find and replace
+# Adds another text cursor on the line above, for editing several lines at once.
+command-add-cursor-above = Add cursor above
+command-add-cursor-below = Add cursor below
+command-indent = Indent
+command-outdent = Outdent
+
+## SQL editor
+
+# The title of a SQL editor whose script hasn't been saved to a file yet.
+# Variables:
+#   $number (Number) - counts up for each new editor: Untitled-1, Untitled-2, ...
+sql-editor-untitled = Untitled-{ $number }
+# Accessible name of the SQL editor's text area.
+sql-editor-label = SQL editor
+# The button of the file dialog that opens SQL files.
+sql-editor-open-button = Open
+# Title of the error shown when a file can't be opened. $file is its name.
+sql-editor-open-failed = { $file } could not be opened
+# Title of the error shown when a file can't be saved. $file is its name.
+sql-editor-save-failed = { $file } could not be saved
+# Shown under the open error when the file isn't UTF-8 text.
+sql-editor-not-utf8 = The file is not UTF-8 text, the only encoding the editor reads.
 
 ## Status bar: the line at the bottom of the window that shows the active tab's connection
 
@@ -335,6 +546,13 @@ palette-placeholder = Type a command
 palette-label = Search commands
 # Shown in the command palette when no command matches what was typed.
 palette-no-match = No matching commands
+# The comment at the top of the state file, where the app keeps what it remembers between runs,
+# such as the commands recently run from the command palette. The file is rewritten by the app.
+# Variables:
+#   $app (String) - the product name, "Sextant". Never translate or hardcode it.
+state-file-header =
+    What { $app } remembers between runs, such as the commands you ran recently from the command
+    palette. { $app } rewrites this file as you use it, so changes made here may be lost.
 
 ## Keymap file: shortcuts the user changed. Variables named $file hold the file name,
 ## "keymap.toml". $action holds an action's name in the file, such as "workspace::CloseTab".

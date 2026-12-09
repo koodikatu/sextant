@@ -41,6 +41,7 @@ pub mod ddl;
 mod error;
 mod execute;
 pub mod introspect;
+pub mod lexer;
 mod operation;
 mod runtime;
 mod session;

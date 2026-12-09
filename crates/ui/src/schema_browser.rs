@@ -58,7 +58,7 @@ actions!(
         Collapse,
         /// Open the selected object's data, expand or collapse the selected folder, or load more.
         Activate,
-        /// Open the data of the selected table or view in a new tab.
+        /// Show the first rows of the selected table or view in the results panel.
         OpenData,
         /// Copy the selected object's name, quoted for SQL where needed.
         CopyName,
@@ -87,6 +87,9 @@ actions!(
 
 /// Registers the schema browser's commands and their default shortcuts. Called by
 /// [`crate::init`].
+///
+/// Plain copy is the app-wide `input::Copy` command (`secondary-c`): in the browser it copies
+/// the selected object's name, so [`CopyName`] has no shortcut of its own by default.
 pub(crate) fn init(cx: &mut App) {
     let tree = |spec: CommandSpec| spec.context(TREE_CONTEXT);
     let browser = |spec: CommandSpec| spec.context(BROWSER_CONTEXT);
@@ -148,8 +151,7 @@ pub(crate) fn init(cx: &mut App) {
             .default_keys(&["secondary-enter"]),
             browser(CommandSpec::new(CopyName, |cx| {
                 t!(cx, "command-schema-copy-name")
-            }))
-            .default_keys(&["secondary-c"]),
+            })),
             browser(CommandSpec::new(CopyQualifiedName, |cx| {
                 t!(cx, "command-schema-copy-qualified-name")
             }))

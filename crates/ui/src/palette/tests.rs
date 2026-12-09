@@ -1,4 +1,7 @@
 use std::fs;
+use std::io;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
 
 use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{AnyWindowHandle, TestAppContext};
@@ -129,6 +132,20 @@ struct Harness {
 impl Harness {
     async fn open(cx: &mut TestAppContext) -> Self {
         cx.update(crate::init);
+        Self::open_window(cx).await
+    }
+
+    /// Starts the app the way `main` does, keeping the recently run commands in the state file
+    /// at `path`, and waits until the file has been read.
+    async fn open_with_state(cx: &mut TestAppContext, path: &Path) -> Self {
+        cx.update(crate::init);
+        let loaded = cx.update(|cx| load_recent(path.to_path_buf(), cx));
+        cx.run_until_parked();
+        loaded.await;
+        Self::open_window(cx).await
+    }
+
+    async fn open_window(cx: &mut TestAppContext) -> Self {
         let (window, workspace) = cx.update(crate::open_main_window).await.unwrap();
         let harness = Self { window, workspace };
         harness.render(cx);
@@ -227,17 +244,25 @@ async fn every_command_that_applies_is_listed_with_its_shortcut(cx: &mut TestApp
             .iter()
             .map(|command| command.name())
             // The palette doesn't list itself, the keymap file can only be opened once the app
-            // watches one, and the connection commands apply in the connection list, the form
-            // and a connection's tab, not in the empty editor. The schema browser's commands
-            // apply in a schema browser, except "go to object", which applies everywhere.
+            // watches one, the connection commands apply in the connection list, the form and a
+            // connection's tab, not in the empty editor, editing commands (other than Copy,
+            // which applies everywhere) need an editor, and the schema browser's commands apply
+            // in a schema browser, except "go to object", which applies everywhere.
             .filter(|name| {
                 !matches!(
                     *name,
-                    "workspace::OpenCommandPalette" | "sextant::OpenKeymapFile"
+                    "workspace::OpenCommandPalette"
+                        | "sextant::OpenKeymapFile"
+                        | "sql_editor::Save"
+                        | "sql_editor::SaveAs"
+                        | "sql_editor::ToggleComment"
                 ) && !name.starts_with("connections::")
+                    && (!name.starts_with("input::") || *name == "input::Copy")
                     && (!name.starts_with("schema_browser::")
                         || *name == "schema_browser::GoToObject")
             })
+            // The results grid's commands apply only while it has focus, not in the editor.
+            .filter(|name| !name.starts_with("results::"))
             .collect()
     });
     let mut sorted = listed.clone();
@@ -450,4 +475,272 @@ fn every_action_in_the_app_is_a_registered_command(cx: &mut TestAppContext) {
             }
         }
     });
+}
+
+// The recently run commands across restarts.
+
+/// What was logged while a [`Logs::capture`] guard was held, on this thread.
+#[derive(Clone, Default)]
+struct Logs(Arc<Mutex<Vec<u8>>>);
+
+impl Logs {
+    fn capture(&self) -> tracing::subscriber::DefaultGuard {
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(self.clone())
+            .with_max_level(tracing::Level::DEBUG)
+            .finish();
+        tracing::subscriber::set_default(subscriber)
+    }
+
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+    }
+}
+
+impl io::Write for Logs {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Logs {
+    type Writer = Self;
+
+    fn make_writer(&'a self) -> Self {
+        self.clone()
+    }
+}
+
+impl Harness {
+    /// Runs the command labeled `label` from the palette.
+    fn run_command(&self, cx: &mut TestAppContext, label: &str) {
+        let palette = self.open_palette(cx);
+        self.type_text(cx, label);
+        assert_eq!(
+            palette
+                .read_with(cx, |palette, _| palette.labels())
+                .first()
+                .map(AsRef::as_ref),
+            Some(label)
+        );
+        self.press(cx, "enter");
+        assert!(self.palette(cx).is_none());
+    }
+
+    /// Whether a notification or a dialog is shown.
+    fn shows_anything(&self, cx: &mut TestAppContext) -> bool {
+        cx.update_window(self.window, |_, window, cx| {
+            window.has_active_dialog(cx) || !window.notifications(cx).is_empty()
+        })
+        .unwrap()
+    }
+}
+
+#[gpui_kit::test]
+async fn a_command_run_from_the_palette_is_still_first_after_a_restart(
+    first_run: &mut TestAppContext,
+    second_run: &mut TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state").join(STATE_FILE);
+
+    let ws = Harness::open_with_state(first_run, &path).await;
+    assert!(!path.exists(), "nothing is written until a command runs");
+    ws.run_command(first_run, "Focus the results");
+    ws.run_command(first_run, "Show or hide the sidebar");
+    let text = fs::read_to_string(&path).unwrap();
+    let saved = state::parse(&text);
+    assert_eq!(saved.problems, []);
+    assert_eq!(
+        saved.state.recent_commands(),
+        ["workspace::ToggleSidebar", "workspace::FocusResults"]
+    );
+    // Only the actions' names, below the header.
+    assert!(
+        text.starts_with("# What Sextant remembers between runs"),
+        "{text}"
+    );
+
+    // The second run starts from the same file.
+    let ws = Harness::open_with_state(second_run, &path).await;
+    let palette = ws.open_palette(second_run);
+    let names = palette.read_with(second_run, |palette, _| palette.names());
+    assert_eq!(
+        names[..2],
+        ["workspace::ToggleSidebar", "workspace::FocusResults"]
+    );
+    let labels = palette.read_with(second_run, |palette, _| palette.labels());
+    assert_eq!(labels[0].as_ref(), "Show or hide the sidebar");
+}
+
+#[gpui_kit::test]
+async fn a_corrupted_state_file_gives_an_empty_list_and_is_logged(cx: &mut TestAppContext) {
+    let logs = Logs::default();
+    let _capture = logs.capture();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(STATE_FILE);
+    fs::write(
+        &path,
+        "version = 1\n[palette\nrecent = [\"workspace::ToggleSidebar\"\n",
+    )
+    .unwrap();
+
+    let ws = Harness::open_with_state(cx, &path).await;
+    assert!(cx.update(|cx| recent(cx).is_empty()));
+    assert!(!ws.shows_anything(cx), "no warning is shown");
+    let logged = logs.text();
+    assert!(
+        logged.contains("recently run commands not restored")
+            && logged.contains("isn't valid TOML"),
+        "{logged}"
+    );
+    // Nothing from the file reaches the log.
+    assert!(!logged.contains("workspace::ToggleSidebar"), "{logged}");
+
+    // The palette works as before, and the next command replaces the file.
+    let palette = ws.open_palette(cx);
+    let labels = palette.read_with(cx, |palette, _| palette.labels());
+    assert_eq!(labels[0].as_ref(), "Close tab");
+    ws.press(cx, "escape");
+    ws.run_command(cx, "Focus the results");
+    let saved = state::parse(&fs::read_to_string(&path).unwrap());
+    assert_eq!(saved.problems, []);
+    assert_eq!(saved.state.recent_commands(), ["workspace::FocusResults"]);
+}
+
+#[gpui_kit::test]
+async fn an_unreadable_state_file_gives_an_empty_list_and_is_logged(cx: &mut TestAppContext) {
+    let logs = Logs::default();
+    let _capture = logs.capture();
+    let dir = tempfile::tempdir().unwrap();
+    // A directory where the file should be: reading it fails on every platform.
+    let path = dir.path().join(STATE_FILE);
+    fs::create_dir(&path).unwrap();
+
+    let ws = Harness::open_with_state(cx, &path).await;
+    assert!(cx.update(|cx| recent(cx).is_empty()));
+    assert!(!ws.shows_anything(cx));
+    assert!(
+        logs.text().contains("the state file can't be read"),
+        "{}",
+        logs.text()
+    );
+
+    // Saving fails too: it is logged, and the command is still remembered for the session.
+    ws.run_command(cx, "Focus the results");
+    assert_eq!(
+        cx.update(|cx| recent(cx).to_vec()),
+        ["workspace::FocusResults"]
+    );
+    assert!(!ws.shows_anything(cx));
+    assert!(
+        logs.text()
+            .contains("cannot save the recently run commands"),
+        "{}",
+        logs.text()
+    );
+}
+
+#[gpui_kit::test]
+async fn commands_that_no_longer_exist_are_dropped(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(STATE_FILE);
+    fs::write(
+        &path,
+        "version = 1\n[palette]\nrecent = [\"workspace::Removed\", \"workspace::ToggleSidebar\", \"workspace::FocusResults\"]\n",
+    )
+    .unwrap();
+
+    let ws = Harness::open_with_state(cx, &path).await;
+    assert_eq!(
+        cx.update(|cx| recent(cx).to_vec()),
+        ["workspace::ToggleSidebar", "workspace::FocusResults"]
+    );
+    assert!(!ws.shows_anything(cx));
+}
+
+#[gpui_kit::test]
+async fn the_file_is_written_in_the_background(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(STATE_FILE);
+    Harness::open_with_state(cx, &path).await;
+
+    cx.update(|cx| remember("workspace::ToggleSidebar", cx));
+    assert!(
+        !path.exists(),
+        "running a command doesn't wait for the file"
+    );
+    cx.update(|cx| remember("workspace::FocusResults", cx));
+    cx.run_until_parked();
+    // Writes land in order: the last list wins.
+    let saved = state::parse(&fs::read_to_string(&path).unwrap());
+    assert_eq!(
+        saved.state.recent_commands(),
+        ["workspace::FocusResults", "workspace::ToggleSidebar"]
+    );
+}
+
+#[gpui_kit::test]
+async fn commands_run_before_the_file_is_read_stay_first(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(STATE_FILE);
+    fs::write(
+        &path,
+        "version = 1\n[palette]\nrecent = [\"workspace::FocusResults\", \"workspace::ToggleSidebar\"]\n",
+    )
+    .unwrap();
+    cx.update(crate::init);
+
+    let loaded = cx.update(|cx| load_recent(path.clone(), cx));
+    // Not read yet: this command is neither saved nor lost.
+    cx.update(|cx| remember("workspace::ToggleSidebar", cx));
+    cx.run_until_parked();
+    loaded.await;
+    cx.run_until_parked();
+
+    let expected = ["workspace::ToggleSidebar", "workspace::FocusResults"];
+    assert_eq!(cx.update(|cx| recent(cx).to_vec()), expected);
+    let saved = state::parse(&fs::read_to_string(&path).unwrap());
+    assert_eq!(saved.state.recent_commands(), expected);
+}
+
+#[gpui_kit::test]
+async fn a_state_file_from_a_newer_build_is_kept(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(STATE_FILE);
+    let newer = "version = 99\n[palette]\nrecent = [\"workspace::ToggleSidebar\"]\n";
+    fs::write(&path, newer).unwrap();
+
+    let ws = Harness::open_with_state(cx, &path).await;
+    assert!(cx.update(|cx| recent(cx).is_empty()));
+    ws.run_command(cx, "Focus the results");
+    assert_eq!(
+        cx.update(|cx| recent(cx).to_vec()),
+        ["workspace::FocusResults"]
+    );
+    assert_eq!(fs::read_to_string(&path).unwrap(), newer);
+}
+
+#[gpui_kit::test]
+fn without_a_state_file_commands_are_remembered_for_the_session(cx: &mut TestAppContext) {
+    cx.update(crate::init);
+    cx.update(|cx| remember("workspace::ToggleSidebar", cx));
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|cx| recent(cx).to_vec()),
+        ["workspace::ToggleSidebar"]
+    );
+}
+
+#[test]
+fn the_state_file_lives_in_the_state_directory() {
+    if let (Some(path), Some(dir)) = (default_state_path(), sextant_store::fs::default_state_dir())
+    {
+        assert_eq!(path, dir.join(STATE_FILE));
+    }
 }

@@ -14,10 +14,13 @@ use gpui_kit::{
 };
 use sextant_core::connection::{ConnectionProfile, ProfileId, SslMode};
 use sextant_core::schema::{DEFAULT_PAGE_SIZE, Oid, SchemaObjectKind};
+use sextant_core::value::Value;
+use sextant_pg::Outcome;
 use sextant_pg::test_support::TestDatabase;
 use sextant_store::keychain::{Keychain, KeychainError};
 use sextant_store::profiles::PROFILES_FILE;
 use sextant_ui::connections::{self, SessionState};
+use sextant_ui::results::{Cell, ResultsPanel};
 use sextant_ui::schema_browser::{
     Container, DETAILS_DELAY, DetailsState, LoadState, RowKey, SchemaBrowser,
 };
@@ -43,7 +46,9 @@ fn fixture() -> Vec<String> {
          );
          CREATE INDEX orders_placed_at_idx ON shop.orders (placed_at);
          CREATE TABLE shop.\"order\" (id integer);
-         INSERT INTO shop.customers VALUES (1, 'Ada');
+         INSERT INTO shop.customers VALUES (1, 'Ada'), (2, 'Grace');
+         INSERT INTO shop.orders (customer_id) VALUES (1), (2), (1);
+         INSERT INTO shop.\"order\" VALUES (7);
          CREATE SCHEMA big;"
             .to_owned(),
     ];
@@ -463,15 +468,21 @@ async fn go_to_finds_an_object_and_shows_its_details_and_data(cx: &mut TestAppCo
         cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
         Some(ddl)
     );
+    // Opening the data runs the query on the SQL session and shows the rows in the results
+    // panel, with the focus there.
     app.press(cx, "secondary-enter");
-    let data = app.window(cx, |_, cx| app.workspace.read(cx).last_open_data().cloned());
+    let results = app.window(cx, |_, cx| app.workspace.read(cx).results().clone());
+    wait_until(cx, &results, |panel, _| panel.outcome().is_some()).await;
     assert_eq!(
-        data,
-        Some((
-            id.clone(),
-            "SELECT * FROM shop.orders LIMIT 1000".to_owned()
-        ))
+        results.read_with(cx, |panel, _| panel.outcome().cloned()),
+        Some(Outcome::Completed)
     );
+    assert_eq!(rows_and_columns(cx, &results), Some((3, 3)));
+    assert_eq!(value(cx, &results, Cell::new(1, 1)), Some(Value::Int4(2)));
+    let focused = app.window(cx, |window, cx| {
+        app.workspace.read(cx).focused_area(window, cx)
+    });
+    assert_eq!(focused, Some(Area::Results));
 
     // A table named with a keyword is quoted.
     app.press(cx, "secondary-p");
@@ -487,6 +498,36 @@ async fn go_to_finds_an_object_and_shows_its_details_and_data(cx: &mut TestAppCo
         cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
         Some("\"order\"")
     );
+    // Its data opens too: the query quotes its name.
+    app.press(cx, "secondary-enter");
+    wait_until(cx, &results, |panel, _| panel.outcome().is_some()).await;
+    assert_eq!(
+        results.read_with(cx, |panel, _| panel.outcome().cloned()),
+        Some(Outcome::Completed)
+    );
+    assert_eq!(rows_and_columns(cx, &results), Some((1, 1)));
+    assert_eq!(value(cx, &results, Cell::new(0, 0)), Some(Value::Int4(7)));
+}
+
+/// How many rows the results panel's active result has fetched, and how many columns it has.
+fn rows_and_columns(
+    cx: &mut TestAppContext,
+    results: &Entity<ResultsPanel>,
+) -> Option<(usize, usize)> {
+    results.read_with(cx, |panel, cx| {
+        panel.read_active(cx, |grid| {
+            (grid.set().fetched(), grid.set().columns().len())
+        })
+    })
+}
+
+/// The value in `cell` of the results panel's active result.
+fn value(cx: &mut TestAppContext, results: &Entity<ResultsPanel>, cell: Cell) -> Option<Value> {
+    results.read_with(cx, |panel, cx| {
+        panel
+            .read_active(cx, |grid| grid.set().value(cell).cloned())
+            .flatten()
+    })
 }
 
 fn schema_oid_in(browser: &SchemaBrowser, name: &str) -> Oid {
