@@ -261,7 +261,7 @@ impl Session {
             };
             let result = match self.open_block(options, script.sql(statement)).await {
                 Ok(()) => run.statement(self, script, statement).await,
-                Err(err) => Err(err),
+                Err(err) => Err(StatementError::Driver(err)),
             };
             // Notices raised at the very end are on their way.
             self.settled().await;
@@ -279,7 +279,11 @@ impl Session {
                     error: QueryError::RuntimeStopped,
                     position: None,
                 }),
-                Err(err) => Err(failure(
+                Err(StatementError::Canceled) => Err(Failure {
+                    error: QueryError::Canceled,
+                    position: None,
+                }),
+                Err(StatementError::Driver(err)) => Err(failure(
                     QueryError::from_driver(&err, control.is_canceled()),
                     script,
                     statement,
@@ -387,6 +391,20 @@ struct Run<'a> {
     batch_rows: usize,
 }
 
+/// How a statement failed.
+#[derive(Debug)]
+enum StatementError {
+    Driver(tokio_postgres::Error),
+    /// The script was canceled after the statement was prepared, before it ran.
+    Canceled,
+}
+
+impl From<tokio_postgres::Error> for StatementError {
+    fn from(err: tokio_postgres::Error) -> Self {
+        StatementError::Driver(err)
+    }
+}
+
 /// No parameters: scripts are sent as they are.
 fn no_params() -> std::iter::Empty<&'static (dyn ToSql + Sync)> {
     std::iter::empty()
@@ -399,14 +417,17 @@ impl Run<'_> {
         session: &Session,
         script: &Script,
         statement: &Statement,
-    ) -> Result<u64, tokio_postgres::Error> {
+    ) -> Result<u64, StatementError> {
         let client = session.client();
         let sql = script.sql(statement);
         match &statement.kind {
             StatementKind::Sql => {
-                let prepared = client.prepare(sql).await?;
+                let prepared = session.prepare(self.control, sql).await?;
+                if self.control.is_canceled() {
+                    return Err(StatementError::Canceled);
+                }
                 if prepared.columns().is_empty() {
-                    return client.execute_raw(&prepared, no_params()).await;
+                    return Ok(client.execute_raw(&prepared, no_params()).await?);
                 }
                 let decoder = RowDecoder::new(prepared.columns());
                 self.columns(prepared.columns().iter().map(column).collect())
@@ -428,7 +449,7 @@ impl Run<'_> {
                 for chunk in data.as_bytes().chunks(COPY_CHUNK) {
                     sink.send(Cursor::new(chunk.to_vec())).await?;
                 }
-                sink.as_mut().finish().await
+                Ok(sink.as_mut().finish().await?)
             }
             StatementKind::CopyToStdout => {
                 let output = client.copy_out(sql).await?;

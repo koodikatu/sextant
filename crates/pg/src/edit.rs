@@ -30,7 +30,6 @@ use sextant_core::edit::{Mapping, NewValue, PendingEdits, RowId};
 use sextant_core::query::Row;
 use sextant_core::results::RowBuffer;
 use sextant_core::value::TimeZone;
-use tokio_postgres::Client;
 use tokio_postgres::types::{Format, IsNull, ToSql, Type, to_sql_checked};
 
 use crate::ddl::{Keywords, quote_literal};
@@ -354,7 +353,7 @@ impl Session {
             .map_err(|err| failed(None, &err))?;
         let mut rows = Vec::with_capacity(statements.len());
         for (index, (sql, params)) in statements.iter().enumerate() {
-            match run_statement(client, sql, params).await {
+            match run_statement(self, control, sql, params).await {
                 Ok(row) => rows.push(row),
                 Err(err) => {
                     let error = match err {
@@ -362,6 +361,7 @@ impl Session {
                             QueryError::from_driver(&err, control.is_canceled()).into()
                         }
                         StatementError::RowNotFound => EditError::RowNotFound,
+                        StatementError::Canceled => QueryError::Canceled.into(),
                     };
                     self.undo(control, in_block).await;
                     return Err(EditFailure {
@@ -416,6 +416,8 @@ impl Session {
 enum StatementError {
     Driver(tokio_postgres::Error),
     RowNotFound,
+    /// The edits were canceled after the statement was prepared, before it ran.
+    Canceled,
 }
 
 impl From<tokio_postgres::Error> for StatementError {
@@ -427,11 +429,16 @@ impl From<tokio_postgres::Error> for StatementError {
 /// Runs one statement and returns the row it returned, if it returns rows. A statement that
 /// changes no row fails.
 async fn run_statement(
-    client: &Client,
+    session: &Session,
+    control: &Control,
     sql: &str,
     params: &[Option<String>],
 ) -> Result<Option<Row>, StatementError> {
-    let prepared = client.prepare(sql).await?;
+    let client = session.client();
+    let prepared = session.prepare(control, sql).await?;
+    if control.is_canceled() {
+        return Err(StatementError::Canceled);
+    }
     let params: Vec<TextParam<'_>> = params.iter().map(|p| TextParam(p.as_deref())).collect();
     if prepared.columns().is_empty() {
         let changed = client.execute_raw(&prepared, params.iter()).await?;

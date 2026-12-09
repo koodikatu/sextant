@@ -1,0 +1,347 @@
+//! Result types the driver doesn't know (enums, domains, composites, extension types) are looked
+//! up on the metadata session, on every supported major version: with `log_statement = 'all'`,
+//! the user's session logs only the user's statements, and values decode exactly as with the
+//! driver's own lookup on the same session.
+
+// The checks below live in helper functions shared by the tests, which clippy doesn't count as
+// test code; failing loudly with the SQL that failed is what they are for.
+#![allow(clippy::unwrap_used, clippy::panic)]
+
+use std::pin::pin;
+use std::sync::Arc;
+
+use futures_util::TryStreamExt;
+use sextant_core::edit::{NewValue, PendingEdits, RowId};
+use sextant_core::query::Column;
+use sextant_core::results::RowBuffer;
+use sextant_core::schema::Oid;
+use sextant_core::value::Value;
+use sextant_pg::edit::{ApplyOptions, EditPlan};
+use sextant_pg::sql::Script;
+use sextant_pg::test_support::{self, TestDatabase, TestServer};
+use sextant_pg::{Connection, Event, Outcome, RowDecoder, Runtime, Session};
+use tokio_postgres::Client;
+use tokio_postgres::types::ToSql;
+
+/// A runtime and a connection to `db`. Keep the runtime as long as the connection.
+async fn connect(db: &TestDatabase) -> (Runtime, Connection) {
+    let runtime = Runtime::new().unwrap();
+    let connection = runtime.connect(db.connect_params()).await.unwrap();
+    (runtime, connection)
+}
+
+/// Types of every kind the driver doesn't know, and a table that uses them.
+const SCHEMA: &str = "
+CREATE EXTENSION citext;
+CREATE EXTENSION hstore;
+CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy');
+CREATE DOMAIN positive AS int4 CHECK (VALUE > 0);
+CREATE DOMAIN cheerful AS mood CHECK (VALUE <> 'sad');
+CREATE DOMAIN scores AS int4[];
+CREATE TYPE pair AS (feeling mood, score positive);
+CREATE TYPE floatrange AS RANGE (subtype = float8);
+CREATE TYPE moodrange AS RANGE (subtype = mood);
+CREATE TABLE diary (id int4 PRIMARY KEY, feeling mood, note citext);
+INSERT INTO diary VALUES (1, 'ok', 'Fine'), (2, 'happy', 'Great');
+";
+
+/// One expression of each kind, as the columns of one `SELECT`.
+const EVERY_KIND: &str = "SELECT \
+    'happy'::mood AS feeling, \
+    ARRAY['sad', NULL, 'ok']::mood[] AS feelings, \
+    7::positive AS score, \
+    'ok'::cheerful AS cheer, \
+    '{1,2}'::scores AS scores, \
+    ROW('ok', 3)::pair AS pair, \
+    ARRAY[ROW('sad', 1)::pair] AS pairs, \
+    '[1.5,2.5)'::floatrange AS floats, \
+    '[sad,happy]'::moodrange AS moods, \
+    'MiXeD'::citext AS name, \
+    ARRAY['a'::citext] AS names, \
+    'a=>1'::hstore AS tags, \
+    d AS row \
+    FROM diary d WHERE d.id = 1";
+
+/// Runs `sql` through the query engine and returns every event, through [`Event::Ended`].
+async fn run(session: &Session, sql: &str) -> Vec<Event> {
+    let mut execution = session.execute(Script::new(sql));
+    let mut events = Vec::new();
+    while let Some(event) = execution.next().await {
+        events.push(event);
+    }
+    events
+}
+
+/// The columns and rows of the one statement of `sql`, which must complete.
+async fn result(session: &Session, sql: &str) -> (Arc<[Column]>, Vec<Vec<Value>>) {
+    let events = run(session, sql).await;
+    let mut columns = None;
+    let mut rows = Vec::new();
+    for event in &events {
+        match event {
+            Event::Columns { columns: c, .. } => columns = Some(c.clone()),
+            Event::Rows { rows: r, .. } => rows.extend(r.iter().cloned()),
+            Event::Ended(Outcome::Completed) => {}
+            Event::Ended(outcome) => panic!("{sql}: {outcome:?} after {events:?}"),
+            _ => {}
+        }
+    }
+    (columns.unwrap_or_else(|| panic!("{sql}: no columns")), rows)
+}
+
+/// What the query engine showed before the types were looked up elsewhere: the driver's own
+/// lookup, on the session that runs `sql`, and the same decoders.
+async fn with_drivers_lookup(client: &Client, sql: &str) -> (Vec<String>, Vec<Vec<Value>>) {
+    let prepared = client.prepare(sql).await.unwrap();
+    let decoder = RowDecoder::new(prepared.columns());
+    let rows = client
+        .query_raw_with_result_formats(
+            &prepared,
+            std::iter::empty::<&(dyn ToSql + Sync)>(),
+            decoder.result_formats(),
+        )
+        .await
+        .unwrap();
+    let mut rows = pin!(rows);
+    let mut values = Vec::new();
+    while let Some(row) = rows.try_next().await.unwrap() {
+        values.push(decoder.decode(&row));
+    }
+    let names = prepared
+        .columns()
+        .iter()
+        .map(|column| column.type_().name().to_owned())
+        .collect();
+    (names, values)
+}
+
+fn type_names(columns: &[Column]) -> Vec<String> {
+    columns
+        .iter()
+        .map(|column| column.type_name.clone())
+        .collect()
+}
+
+#[tokio::test]
+async fn the_users_session_logs_only_the_users_statements() {
+    let server = TestServer::start_logging_statements(test_support::version().unwrap())
+        .await
+        .unwrap();
+    let db = server.create_database().await.unwrap();
+    db.connect()
+        .await
+        .unwrap()
+        .batch_execute(SCHEMA)
+        .await
+        .unwrap();
+    let (_runtime, connection) = connect(&db).await;
+    let user = connection.user();
+
+    let (columns, rows) = result(user, EVERY_KIND).await;
+    assert_eq!(rows[0][0], Value::Enum("happy".into()));
+    assert_eq!(rows[0][2], Value::Int4(7));
+    assert_eq!(rows[0][5], Value::Unknown("(ok,3)".into()));
+    assert_eq!(rows[0][9], Value::Unknown("MiXeD".into()));
+    // The server describes a domain's values as its base type's.
+    assert_eq!(
+        &type_names(&columns)[..4],
+        ["mood", "_mood", "int4", "mood"]
+    );
+    // The second time, the session knows the types.
+    result(user, EVERY_KIND).await;
+
+    // Inline edits prepare their statements the same way.
+    let select = "SELECT * FROM diary ORDER BY id";
+    let (columns, rows) = result(user, select).await;
+    let mut buffer = RowBuffer::new(columns.clone());
+    buffer.push(rows);
+    let target = connection
+        .introspector()
+        .edit_target(Oid(columns[0].table_oid.unwrap()))
+        .await
+        .unwrap();
+    let mapping = sextant_core::edit::Mapping::new(&columns, target).unwrap();
+    let keywords = connection.introspector().keywords().await.unwrap();
+    let zone = user.time_zone();
+    let mut edits = PendingEdits::default();
+    let original = buffer.value(0, 1);
+    edits.set(
+        RowId::Fetched(0),
+        1,
+        NewValue::Text("sad".into()),
+        original,
+        &zone,
+    );
+    let plan = EditPlan::new(&mapping, &buffer, &edits, &keywords, &zone);
+    user.apply_edits(&plan, ApplyOptions { commit: true })
+        .await
+        .unwrap();
+
+    let logged = server.logged_statements().await.unwrap();
+    let on = |process_id: u32| -> Vec<String> {
+        logged
+            .iter()
+            .filter(|statement| statement.process_id == process_id)
+            .map(|statement| statement.sql.clone())
+            .collect()
+    };
+    let mut expected = vec![
+        EVERY_KIND.to_owned(),
+        EVERY_KIND.to_owned(),
+        select.to_owned(),
+    ];
+    expected.push("BEGIN".to_owned());
+    expected.extend(plan.statements().iter().map(|s| s.sql.clone()));
+    expected.push("COMMIT".to_owned());
+    assert_eq!(on(user.process_id()), expected);
+
+    let lookups: Vec<String> = on(connection.metadata().process_id())
+        .into_iter()
+        .filter(|sql| sql.contains("pg_catalog.pg_type"))
+        .collect();
+    assert_eq!(
+        lookups.len(),
+        1,
+        "the session remembers the types for the second run and the edit: {lookups:?}"
+    );
+    assert_eq!(
+        db.connect()
+            .await
+            .unwrap()
+            .query_one("SELECT feeling::text FROM diary WHERE id = 1", &[])
+            .await
+            .unwrap()
+            .get::<_, String>(0),
+        "sad"
+    );
+}
+
+#[tokio::test]
+async fn values_decode_as_with_the_drivers_own_lookup() {
+    let db = TestDatabase::create().await.unwrap();
+    let setup = db.connect().await.unwrap();
+    setup.batch_execute(SCHEMA).await.unwrap();
+    let (_runtime, connection) = connect(&db).await;
+
+    let (columns, rows) = result(connection.user(), EVERY_KIND).await;
+    let (names, expected) = with_drivers_lookup(&setup, EVERY_KIND).await;
+    assert_eq!(type_names(&columns), names);
+    assert_eq!(rows, expected);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0][3],
+        Value::Enum("ok".into()),
+        "a domain decodes as its base type"
+    );
+    assert!(matches!(rows[0][1], Value::Array(_)), "{:?}", rows[0][1]);
+    assert!(matches!(rows[0][8], Value::Range(_)), "{:?}", rows[0][8]);
+}
+
+#[tokio::test]
+async fn a_type_the_metadata_session_cannot_see_yet_arrives_as_text() {
+    let db = TestDatabase::create().await.unwrap();
+    let (_runtime, connection) = connect(&db).await;
+    let user = connection.user();
+    run(user, "BEGIN; CREATE TYPE fresh AS ENUM ('new')").await;
+
+    // Created in the user's open transaction: the metadata session can't see it.
+    let (columns, rows) = result(user, "SELECT 'new'::fresh").await;
+    let oid = columns[0].type_oid;
+    assert_eq!(columns[0].type_name, oid.to_string());
+    assert_eq!(rows, [[Value::Unknown("new".into())]]);
+    assert!(user.transaction().is_open());
+
+    run(user, "COMMIT").await;
+    let (columns, rows) = result(user, "SELECT 'new'::fresh").await;
+    assert_eq!(columns[0].type_name, "fresh");
+    assert_eq!(rows, [[Value::Enum("new".into())]]);
+}
+
+#[tokio::test]
+async fn without_the_metadata_session_values_arrive_as_text() {
+    let db = TestDatabase::create().await.unwrap();
+    let admin = db.connect().await.unwrap();
+    admin.batch_execute(SCHEMA).await.unwrap();
+    let (_runtime, connection) = connect(&db).await;
+    let metadata = connection.metadata();
+    let process_id = i32::try_from(metadata.process_id()).unwrap();
+    admin
+        .execute("SELECT pg_terminate_backend($1)", &[&process_id])
+        .await
+        .unwrap();
+    metadata.lost().await;
+
+    let (columns, rows) = result(connection.user(), "SELECT 'happy'::mood, '{ok}'::mood[]").await;
+    assert_eq!(
+        rows,
+        [[
+            Value::Unknown("happy".into()),
+            Value::Unknown("{ok}".into())
+        ]]
+    );
+    assert_eq!(columns[0].type_name, columns[0].type_oid.to_string());
+}
+
+#[tokio::test]
+async fn canceling_while_the_types_are_looked_up_runs_nothing() {
+    let db = TestDatabase::create().await.unwrap();
+    let admin = db.connect().await.unwrap();
+    admin.batch_execute(SCHEMA).await.unwrap();
+    let (_runtime, connection) = connect(&db).await;
+
+    // The metadata session waits for a lock the test holds, and the lookup waits behind it.
+    admin
+        .batch_execute("SELECT pg_advisory_lock(60)")
+        .await
+        .unwrap();
+    let blocked = connection
+        .metadata()
+        .query_text("SELECT pg_advisory_lock_shared(60)");
+    let mut execution = connection.user().execute(Script::new(
+        "INSERT INTO diary VALUES (3, 'sad', 'Meh') RETURNING feeling",
+    ));
+    assert_eq!(
+        execution.next().await,
+        Some(Event::Started { statement: 0 })
+    );
+    execution.cancel();
+    let mut events = Vec::new();
+    while let Some(event) = execution.next().await {
+        events.push(event);
+    }
+    assert_eq!(
+        events.last(),
+        Some(&Event::Ended(Outcome::Canceled)),
+        "{events:?}"
+    );
+
+    admin
+        .batch_execute("SELECT pg_advisory_unlock(60)")
+        .await
+        .unwrap();
+    blocked.await.unwrap();
+    let count: i64 = admin
+        .query_one("SELECT count(*) FROM diary", &[])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(count, 2, "the statement never ran");
+}
+
+#[tokio::test]
+async fn a_session_that_outlives_its_connection_shows_values_as_text() {
+    let db = TestDatabase::create().await.unwrap();
+    db.connect()
+        .await
+        .unwrap()
+        .batch_execute(SCHEMA)
+        .await
+        .unwrap();
+    let (_runtime, connection) = connect(&db).await;
+    let user = connection.user().clone();
+
+    // The metadata session closes with the connection, even while the user's session lives on.
+    drop(connection);
+    let (_, rows) = result(&user, "SELECT 'happy'::mood").await;
+    assert_eq!(rows, [[Value::Unknown("happy".into())]]);
+}
