@@ -160,35 +160,45 @@ A maintainer reviews the PR and, once CI is green, adds it to the merge queue (s
 - All review conversations must be resolved.
 - PRs are squash-merged, so `main` has a linear history.
 
+No approving review is required, because the project has a single maintainer for now; the
+maintainer still reads every PR before merging it.
+
 ### How a PR gets merged
 
 PRs merge through a [merge queue](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/configuring-pull-request-merges/managing-a-merge-queue),
 so nobody has to merge `main` into a green PR and wait for CI again each time another PR merges.
 
 1. **Queue it.** When the PR's checks are green and it has no conflicts with `main`, a maintainer
-   adds it to the queue: **Merge when ready** on the PR page, or `gh pr merge <number>`. If
-   checks are still running, the same button or command turns on auto-merge, and the PR joins
-   the queue once they pass. The PR doesn't need to be up to date with `main` for this.
+   adds it to the queue: **Merge when ready** on the PR page, or
+   `gh pr merge <number> --squash`. If checks are still running, the same button or command
+   turns on auto-merge, and the PR joins the queue once they pass. The PR doesn't need to be up
+   to date with `main` for this.
 2. **The queue tests it.** The queue puts the PR on top of the latest `main` and of the PRs
    queued ahead of it, in a temporary `gh-readonly-queue/main/…` branch, and runs CI there (the
    `merge_group` event). Several queued PRs are tested at once, each together with the ones ahead
    of it.
 3. **The queue merges it.** When **CI passed** is green on that branch, the queue squash-merges
-   the PR on its own. The squash commit takes the PR title, or the commit subject if the PR has a
-   single commit, so keep both Conventional Commits written for users.
+   the PR on its own. Nobody can edit the squash commit message at that point: it comes from the
+   PR title (or, for a PR with a single commit, from that commit). So before queueing, make sure
+   the PR title, and the commit subject of a single-commit PR, are Conventional Commits written
+   for users.
 
-**If the PR is removed from the queue**, the PR timeline says why: CI failed on its group, CI
-didn't report in time, it conflicts with a PR ahead of it, or someone removed it. The rest of the
-queue carries on without it. Fix the cause on the branch, wait for the PR's checks to go green
-again, and queue it again. When a PR ahead of yours fails, yours stays in the queue: the queue
-tests it again without the failed PR, and you don't have to do anything.
+**If the PR is removed from the queue**, the PR timeline says why, and the merge-group run shows
+which job failed. The rest of the queue carries on without it. What to do depends on the cause:
+
+- **A job never got a runner** (see [below](#when-a-job-never-gets-a-runner)): nothing is wrong
+  with the PR. The **CI retry** workflow doesn't re-run merge-group runs, so queue the PR again
+  right away. The branch doesn't need an update.
+- **A PR ahead of yours failed:** the queue normally tests yours again without it, and you don't
+  have to do anything. If your PR was removed as well, queue it again.
+- **CI really failed on the combined code**, or CI didn't report in time: reproduce it on your
+  branch with `main` merged in, fix it on the branch, wait for the PR's checks to go green, and
+  queue it again.
+- **A conflict with `main` or with a PR ahead of it:** see below.
 
 **Conflicts with `main`** still have to be resolved on the branch; the queue can't resolve them.
 Merge `main` into the branch (or use **Update branch** on the PR), resolve the conflicts, push,
 and queue the PR again once its checks are green.
-
-No approving review is required, because the project has a single maintainer for now; the
-maintainer still reads every PR before merging it.
 
 ### When a job never gets a runner
 
