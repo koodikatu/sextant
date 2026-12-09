@@ -1,6 +1,8 @@
 //! The design tokens: every color the interface uses, derived from a [`Palette`].
 
-use super::{Appearance, Color, Palette};
+use sextant_core::connection::ProfileColor;
+
+use super::{Appearance, Color, Hues, Palette};
 
 /// Every color the interface uses, named by its role.
 ///
@@ -76,6 +78,9 @@ pub struct Tokens {
     pub env_prod: Color,
     /// Connections with no environment set.
     pub env_none: Color,
+    /// The colors a user can give a connection instead of its environment's (see
+    /// [`Tokens::connection_color`]). Each one marks a connection on every surface.
+    pub connection_hues: Hues,
 
     /// Auto-commit is on.
     pub txn_auto: Color,
@@ -235,6 +240,7 @@ impl Tokens {
             env_staging: hues.amber,
             env_prod: hues.red,
             env_none: text_muted,
+            connection_hues: hues,
 
             txn_auto: text_muted,
             txn_open: hues.blue,
@@ -253,6 +259,21 @@ impl Tokens {
             grid_edited: status_warning_soft,
             grid_added: status_success_soft,
             grid_deleted: status_danger_soft,
+        }
+    }
+
+    /// The color of a connection the user gave `color`.
+    pub fn connection_color(&self, color: ProfileColor) -> Color {
+        let hues = &self.connection_hues;
+        match color {
+            ProfileColor::Blue => hues.blue,
+            ProfileColor::Teal => hues.teal,
+            ProfileColor::Green => hues.green,
+            ProfileColor::Amber => hues.amber,
+            ProfileColor::Orange => hues.orange,
+            ProfileColor::Red => hues.red,
+            ProfileColor::Violet => hues.violet,
+            ProfileColor::Cyan => hues.cyan,
         }
     }
 
@@ -705,6 +726,34 @@ mod tests {
                     assert_contrast(theme, name, color, surface, NON_TEXT);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn connection_colors_mark_connections_on_every_surface() {
+        for (theme, palette) in THEMES {
+            let tokens = Tokens::derive(&palette);
+            let colors: Vec<_> = ProfileColor::ALL
+                .into_iter()
+                .map(|color| tokens.connection_color(color))
+                .collect();
+            for (index, color) in colors.iter().enumerate() {
+                // Every name gives its own hue.
+                assert!(!colors[index + 1..].contains(color), "{theme}");
+                for surface in tokens.surfaces() {
+                    assert_contrast(theme, "connection", *color, surface, NON_TEXT);
+                }
+            }
+            assert_eq!(tokens.connection_color(ProfileColor::Red), tokens.env_prod);
+            // A production connection's band, tab banner and status bar are filled with the
+            // production color; their text must read on it.
+            assert_contrast(
+                theme,
+                "production band text",
+                tokens.status_danger_contrast,
+                tokens.env_prod,
+                TEXT,
+            );
         }
     }
 

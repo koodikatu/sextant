@@ -7534,6 +7534,7 @@ dependencies = [
  "skrifa 0.44.0",
  "sys-locale",
  "tempfile",
+ "tokio",
  "tracing",
  "unic-langid",
 ]

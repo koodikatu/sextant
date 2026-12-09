@@ -226,15 +226,14 @@ async fn every_command_that_applies_is_listed_with_its_shortcut(cx: &mut TestApp
         crate::commands::commands(cx)
             .iter()
             .map(|command| command.name())
-            // Not handled yet: nothing would happen. The palette doesn't list itself, and the
-            // keymap file can only be opened once the app watches one.
+            // The palette doesn't list itself, the keymap file can only be opened once the app
+            // watches one, and the connection commands apply in the connection list, the form
+            // and a connection's tab, not in the empty editor.
             .filter(|name| {
                 !matches!(
                     *name,
-                    "workspace::NewConnection"
-                        | "workspace::OpenCommandPalette"
-                        | "sextant::OpenKeymapFile"
-                )
+                    "workspace::OpenCommandPalette" | "sextant::OpenKeymapFile"
+                ) && !name.starts_with("connections::")
             })
             .collect()
     });

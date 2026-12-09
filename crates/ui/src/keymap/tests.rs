@@ -491,7 +491,10 @@ async fn opening_the_keymap_file_creates_it_from_the_template(cx: &mut TestAppCo
     assert!(
         text.contains("# \"workspace::NextTab\" = [\"ctrl-tab\", \"ctrl-pagedown\"]  # Next tab")
     );
-    assert!(text.contains("# \"workspace::NewConnection\" = []  # New connection"));
+    assert!(
+        text.contains("# \"workspace::NewConnection\" = \"secondary-shift-n\"  # New connection")
+    );
+    assert!(text.contains("# \"connections::Disconnect\" = []  # Disconnect"));
     // The template is valid and changes nothing until the user edits it.
     assert_eq!(KeymapFile::parse(&text).unwrap(), KeymapFile::default());
 
