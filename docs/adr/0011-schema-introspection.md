@@ -1,4 +1,4 @@
-# ADR 0010: Schema introspection: lazy, keyset-paged loads on the metadata session
+# ADR 0011: Schema introspection: lazy, keyset-paged loads on the metadata session
 
 - Status: accepted
 - Date: 2026-12-09

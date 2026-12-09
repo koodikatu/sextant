@@ -7429,7 +7429,9 @@ dependencies = [
 name = "sextant-core"
 version = "0.1.0"
 dependencies = [
+ "jiff 1.1.0",
  "proptest",
+ "ryu",
  "thiserror 2.0.21",
 ]
 
@@ -7437,7 +7439,9 @@ dependencies = [
 name = "sextant-pg"
 version = "0.1.0"
 dependencies = [
+ "criterion",
  "insta",
+ "jiff 1.1.0",
  "proptest",
  "rcgen",
  "rustls",
