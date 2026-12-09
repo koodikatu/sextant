@@ -600,6 +600,38 @@ async fn a_panel_size_set_in_the_view_resizes_the_panel(cx: &mut TestAppContext)
 }
 
 #[gpui_kit::test]
+async fn an_editor_font_size_set_in_the_view_resizes_open_editors_at_once(cx: &mut TestAppContext) {
+    let app = Harness::open(cx, None).await;
+    app.press(cx, "secondary-n");
+    let editor = app
+        .workspace
+        .read_with(cx, |workspace, _| {
+            workspace.tabs_of::<crate::sql_editor::SqlEditor>().last()
+        })
+        .unwrap();
+    let font_size = |cx: &mut TestAppContext| editor.read_with(cx, |editor, _| editor.font_size());
+    let default = sextant_store::settings::DEFAULT_EDITOR_FONT_SIZE;
+    assert_eq!(font_size(cx), px(default as f32));
+
+    let view = app.open_settings(cx);
+    app.search(cx, &view, "font");
+    let input = view.read_with(cx, |view, _| {
+        view.number_input(SettingKey::EditorFontSize)
+            .unwrap()
+            .clone()
+    });
+    app.focus(cx, &input);
+    app.press(cx, "secondary-a backspace");
+    app.type_text(cx, "20");
+    assert_eq!(font_size(cx), px(20.));
+    // The arrow keys step it, and reset gives the default back, each applied at once.
+    app.press(cx, "up");
+    assert_eq!(font_size(cx), px(21.));
+    app.click(cx, "setting-reset-editor.font_size");
+    assert_eq!(font_size(cx), px(default as f32));
+}
+
+#[gpui_kit::test]
 async fn opening_the_settings_file_creates_it_with_every_setting(cx: &mut TestAppContext) {
     let app = Harness::open(cx, None).await;
     cx.dispatch_action(app.window, OpenSettingsFile);

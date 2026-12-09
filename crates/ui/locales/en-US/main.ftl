@@ -301,6 +301,109 @@ results-viewer-truncated = Showing the first { $chars } characters. Copy value c
 # Button in the cell viewer that copies the whole value.
 results-viewer-copy = Copy value
 
+## Exporting results to a file.
+
+# Title of the export dialog.
+results-export-title = Export results
+# Label of the choice of file format.
+results-export-format = Format
+results-export-format-csv = CSV
+results-export-format-json = JSON
+results-export-format-insert = SQL INSERT
+# Label of the choice of CSV field delimiter, and the delimiters.
+results-export-delimiter = Delimiter
+results-export-delimiter-comma = Comma
+results-export-delimiter-semicolon = Semicolon
+results-export-delimiter-tab = Tab
+results-export-delimiter-pipe = Pipe
+# Switch: whether the CSV file starts with a line of column names.
+results-export-header = Column names in the first line
+# Label of the choice of JSON layout, and the layouts.
+results-export-json-style = Layout
+results-export-json-array = One array
+results-export-json-lines = JSON Lines, one row per line
+# Field: the table the SQL INSERT statements insert into.
+results-export-table = Table
+# Field: the most rows one INSERT statement inserts.
+results-export-batch = Rows per INSERT
+# Label of the choice of rows, shown when not every row was fetched.
+results-export-rows = Rows
+# The rows fetched into the grid.
+# Variables:
+#   $rows (Number) - how many.
+results-export-rows-fetched = { $rows ->
+    [one] The row fetched
+   *[other] The { $rows } rows fetched
+}
+# The rows the grid shows through its filter.
+# Variables:
+#   $rows (Number) - how many.
+results-export-rows-shown = { $rows ->
+    [one] The row shown
+   *[other] The { $rows } rows shown
+}
+# Every row of the query, which runs again for the export.
+results-export-rows-all = All rows (runs the query again)
+# Note when the statement may change data, so only the fetched rows can be exported.
+results-export-rows-no-rerun = This statement may change data, so it doesn't run again: only the fetched rows are exported.
+# Label of the file to export to.
+results-export-file = File
+# Button that opens the system's save dialog to choose the file.
+results-export-browse = Browse…
+# The file name an export suggests when the result doesn't come from one table.
+results-export-file-name = results
+# Buttons of the export dialog.
+results-export-cancel = Cancel
+results-export-start = Export
+# Problems that keep the export from starting.
+results-export-problem-file = Choose the file to export to.
+results-export-problem-table = Enter the table the INSERT statements insert into.
+# Variables:
+#   $max (Number) - the most rows an INSERT statement may hold.
+results-export-problem-batch = Enter the rows per INSERT, a number from 1 to { $max }.
+# Shown when the system's save dialog could not open.
+# Variables:
+#   $reason (String) - the system's reason.
+results-export-browse-failed = The save dialog could not open: { $reason }
+# Shown when "export" is chosen while an export runs.
+results-export-busy = An export is already running. Wait for it, or cancel it first.
+# Shown when "export" is chosen and no result is shown.
+results-export-nothing = There are no results to export. Run a query first.
+# The progress of an export of the rows fetched, in the results header.
+# Variables:
+#   $rows (Number) - rows written so far.
+#   $total (Number) - rows to write.
+results-export-progress-of = Exporting… { $rows } of { $total } rows
+# The progress of an export of all rows of a query, in the results header.
+# Variables:
+#   $rows (Number) - rows written so far.
+results-export-progress = { $rows ->
+    [one] Exporting… 1 row
+   *[other] Exporting… { $rows } rows
+}
+# The results header after the export was canceled, until it stops.
+results-export-canceling = Canceling the export…
+# Button in the results header that cancels the running export.
+results-export-stop = Cancel export
+# Notification when an export is done.
+# Variables:
+#   $rows (Number) - rows written.
+#   $file (String) - the file's name.
+results-export-done = { $rows ->
+    [one] Exported 1 row to { $file }.
+   *[other] Exported { $rows } rows to { $file }.
+}
+# Button of that notification: shows the file in the system's file manager.
+results-export-show-in-folder = Show in folder
+# Notification when an export was canceled.
+results-export-canceled = Export canceled. The partly written file was removed.
+# Notification when an export failed.
+# Variables:
+#   $reason (String) - why, such as the system's or the server's message.
+results-export-failed = Export failed: { $reason }
+# Why an export failed: the statement returned no rows to write.
+results-export-no-result = the statement returned no rows to export.
+
 ## Commands: the names of actions in the command palette and in the keymap file
 
 command-quit = Quit
@@ -452,6 +555,10 @@ command-results-discard-row-changes = Results: discard the changes of the select
 command-results-discard-all-changes = Results: discard all changes
 # Shows the SQL of the staged changes, to apply them.
 command-results-review-changes = Results: review and apply changes
+# Opens the dialog that exports the result shown to a CSV, JSON or SQL file.
+command-results-export = Results: export…
+# Cancels the export that runs, and removes its partly written file.
+command-results-cancel-export = Results: cancel the export
 command-new-sql-editor = New SQL editor
 command-open-sql-file = Open SQL file
 command-save = Save

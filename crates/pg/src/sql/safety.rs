@@ -1,5 +1,5 @@
-//! Finding destructive statements before they run, and statements that would make a read-only
-//! session writable.
+//! Finding destructive statements before they run, statements that would make a read-only
+//! session writable, and queries that only read, which can safely run again.
 //!
 //! On a protected connection, Sextant asks before it runs a statement that destroys data or
 //! objects: `DROP`, `TRUNCATE`, `ALTER TABLE ... DROP COLUMN`, and `UPDATE` or `DELETE` without a
@@ -146,6 +146,91 @@ pub fn lifts_read_only(sql: &str) -> bool {
             let unquoted = word.text.trim_matches('\'');
             word.text.starts_with('\'') && SETTINGS.iter().any(|s| unquoted.eq_ignore_ascii_case(s))
         })
+}
+
+/// Whether `sql` only reads data, so running it again, to export all of its rows, changes
+/// nothing: a `SELECT`, `VALUES`, `TABLE` or `SHOW`, also after `WITH`, or a plain `EXPLAIN`.
+///
+/// Anything that writes makes it not only read: `INSERT`, `UPDATE`, `DELETE` or `MERGE`
+/// anywhere in it (in a `WITH` query too), `SELECT ... INTO`, which creates a table, and
+/// `EXPLAIN ANALYZE` of such a statement. Row locks (`FOR UPDATE`, `FOR NO KEY UPDATE`) only
+/// read. Where a word can't be told apart from a writing one, such as a column named `delete`
+/// without quotes, the statement is not taken as only reading. What functions the query calls
+/// do is not visible: a `SELECT` of a function that writes counts as only reading, as it did
+/// when the user ran it.
+pub fn only_reads(sql: &str) -> bool {
+    let all = words(sql);
+    let words = match explained(&all) {
+        Explained::Plain => &all[..],
+        Explained::Runs(from) => &all[from..],
+        Explained::DoesNotRun => return !all.is_empty(),
+    };
+    let Some(first) = words.first() else {
+        return false;
+    };
+    if !first.is_any(&["select", "values", "table", "with", "show"]) {
+        return false;
+    }
+    !words.iter().enumerate().any(|(at, word)| {
+        if word.is_any(&["insert", "delete", "merge", "into"]) {
+            return true;
+        }
+        // `FOR UPDATE` and `FOR NO KEY UPDATE` lock rows; any other `UPDATE` writes.
+        let locks = at
+            .checked_sub(1)
+            .and_then(|before| words.get(before))
+            .is_some_and(|before| before.is_any(&["for", "key"]));
+        word.is("update") && !locks
+    })
+}
+
+/// The one table a simple query reads, as it is written: `orders` in
+/// `SELECT * FROM orders WHERE id > 10`, `sales."Orders"` in `TABLE sales."Orders"`. `None`
+/// when the query is not a plain `SELECT` or `TABLE` of one table: with a join, a list of
+/// tables, a subquery or function in `FROM`, `WITH`, or `UNION`, `INTERSECT` or `EXCEPT`.
+pub fn source_table(sql: &str) -> Option<String> {
+    /// The clauses that may follow the table of a one-table query.
+    const CLAUSES: [&str; 9] = [
+        "where", "group", "having", "window", "order", "limit", "offset", "fetch", "for",
+    ];
+    let words = words(sql);
+    let first = words.first()?;
+    let mut at = if first.is("table") {
+        1
+    } else if first.is("select") {
+        1 + words
+            .iter()
+            .position(|word| word.depth == 0 && word.is("from"))?
+    } else {
+        return None;
+    };
+    if words.get(at)?.is("only") {
+        at += 1;
+    }
+    let start = words.get(at)?.start;
+    let (end, mut next) = qualified_name(&words, at)?;
+    if words.get(next).is_some_and(|word| word.is_punct("*")) {
+        next += 1;
+    }
+    // An alias: `AS name`, or a name that isn't a clause.
+    if words.get(next).is_some_and(|word| word.is("as")) {
+        next += 1;
+        words.get(next).filter(|word| word.is_name())?;
+        next += 1;
+    } else if words
+        .get(next)
+        .is_some_and(|word| word.is_name() && !word.is_any(&CLAUSES))
+    {
+        next += 1;
+    }
+    let one_table = match words.get(next) {
+        None => true,
+        Some(word) => word.depth == 0 && word.is_any(&CLAUSES),
+    };
+    let combined = words[next..]
+        .iter()
+        .any(|word| word.depth == 0 && word.is_any(&["union", "intersect", "except"]));
+    (one_table && !combined).then(|| sql[start..end].to_owned())
 }
 
 /// Whether a setting's value turns it on. `DEFAULT` returns to the session's starting value,

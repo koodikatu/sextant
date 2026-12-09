@@ -230,6 +230,90 @@ fn only_statements_that_turn_read_only_off_lift_it() {
     }
 }
 
+/// Queries that only read, so exporting all their rows may run them again.
+const READING: &[&str] = &[
+    "SELECT * FROM orders",
+    "select 1",
+    "VALUES (1, 'a'), (2, 'b')",
+    "TABLE public.orders",
+    "SHOW search_path",
+    "WITH recent AS (SELECT * FROM orders WHERE at > now() - interval '1 day') SELECT * FROM recent",
+    "SELECT * FROM orders FOR UPDATE",
+    "SELECT * FROM orders FOR NO KEY UPDATE SKIP LOCKED",
+    "SELECT 'insert into t values (1)' AS sql, \"delete\" FROM t",
+    "EXPLAIN DELETE FROM orders",
+    "EXPLAIN ANALYZE SELECT * FROM orders",
+    "/* report */ SELECT count(*) FROM orders -- all of them",
+];
+
+/// Statements that write, or can't be told apart from ones that do.
+const WRITING: &[&str] = &[
+    "INSERT INTO orders VALUES (1) RETURNING *",
+    "UPDATE orders SET a = 1 WHERE id = 2 RETURNING *",
+    "DELETE FROM orders WHERE id = 1 RETURNING *",
+    "MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN DELETE",
+    "WITH gone AS (DELETE FROM orders WHERE id = 1 RETURNING *) SELECT * FROM gone",
+    "WITH moved AS (UPDATE t SET a = 1 RETURNING *) SELECT * FROM moved",
+    "SELECT * INTO archive FROM orders",
+    "EXPLAIN ANALYZE DELETE FROM orders",
+    "EXPLAIN (ANALYZE) UPDATE t SET a = 1",
+    "SELECT delete FROM t",
+    "CALL refresh()",
+    "FETCH 10 FROM c",
+    "COPY orders TO STDOUT",
+    "CREATE TABLE t AS SELECT 1",
+    "",
+];
+
+#[test]
+fn only_queries_without_writes_only_read() {
+    for sql in READING {
+        assert!(only_reads(sql), "{sql}");
+    }
+    for sql in WRITING {
+        assert!(!only_reads(sql), "{sql}");
+    }
+}
+
+#[test]
+fn a_simple_query_names_the_table_it_reads() {
+    for (sql, table) in [
+        ("SELECT * FROM orders", "orders"),
+        (
+            "select id, name from public.\"Order Items\" where id > 1",
+            "public.\"Order Items\"",
+        ),
+        (
+            "SELECT * FROM ONLY sales.orders AS o ORDER BY o.id LIMIT 10",
+            "sales.orders",
+        ),
+        ("SELECT o.* FROM orders o WHERE o.total > 0", "orders"),
+        ("SELECT * FROM orders * FOR UPDATE", "orders"),
+        ("SELECT extract(year FROM at) FROM orders", "orders"),
+        ("TABLE app.orders", "app.orders"),
+        ("SELECT a FROM t GROUP BY a HAVING count(*) > 1", "t"),
+    ] {
+        assert_eq!(source_table(sql).as_deref(), Some(table), "{sql}");
+    }
+    for sql in [
+        "SELECT * FROM orders JOIN items USING (order_id)",
+        "SELECT * FROM orders o NATURAL JOIN items",
+        "SELECT * FROM orders, items",
+        "SELECT * FROM generate_series(1, 10)",
+        "SELECT * FROM (SELECT 1) AS s",
+        "SELECT * FROM a UNION SELECT * FROM b",
+        "SELECT * FROM a WHERE x EXCEPT SELECT * FROM b",
+        "WITH x AS (SELECT 1) SELECT * FROM x",
+        "SELECT 1",
+        "SELECT * FROM",
+        "SELECT * FROM t AS",
+        "VALUES (1)",
+        "",
+    ] {
+        assert_eq!(source_table(sql), None, "{sql}");
+    }
+}
+
 /// Puts a comment or white space between every two tokens of `sql`.
 fn padded(sql: &str, pads: &[u8]) -> String {
     let mut out = String::new();
@@ -257,6 +341,8 @@ proptest! {
     fn any_text_is_read_without_panicking(text in "\\PC{0,200}") {
         let _ = dangers(&text);
         let _ = lifts_read_only(&text);
+        let _ = only_reads(&text);
+        let _ = source_table(&text);
         let _ = script_dangers(&Script::new(text));
     }
 
