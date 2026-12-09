@@ -23,6 +23,10 @@ fn main() {
         .with_assets(gpui_kit::assets::Assets)
         .run(|cx| {
             sextant_ui::init(cx);
+            match sextant_ui::keymap::default_path() {
+                Some(path) => sextant_ui::keymap::watch(path, cx),
+                None => tracing::warn!("no home directory: using the default shortcuts only"),
+            }
 
             cx.on_window_closed(|cx, _| {
                 if cx.windows().is_empty() {

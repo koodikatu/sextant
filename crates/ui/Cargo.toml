@@ -23,6 +23,7 @@ gpui-kit = { workspace = true, features = ["test-support"] }
 fluent-syntax.workspace = true
 proptest.workspace = true
 skrifa.workspace = true
+tempfile = "3"
 
 [lints]
 workspace = true
