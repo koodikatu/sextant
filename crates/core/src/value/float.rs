@@ -267,7 +267,7 @@ mod tests {
             (9007199254740993.0, "9.007199254740992e+15"),
             // The 16-digit candidate lies exactly halfway to the next float down; PostgreSQL
             // doesn't accept it and prints 17 digits.
-            (-1.901_521_097_179_036_2e17, "-1.9015210971790362e+17"),
+            (-1.901_521_097_179_036e17, "-1.9015210971790362e+17"),
             (f64::NAN, "NaN"),
             (f64::INFINITY, "Infinity"),
             (f64::NEG_INFINITY, "-Infinity"),
@@ -288,8 +288,8 @@ mod tests {
             (0.0001, "0.0001"),
             (0.00001, "1e-05"),
             (f32::MAX, "3.4028235e+38"),
-            // Exactly halfway between two shortest candidates: the even one, as Ryu does.
-            (-309_857.125, "-309857.12"),
+            // -309857.125 exactly: halfway between two shortest candidates, Ryu takes the even one.
+            (-309_857.13, "-309857.12"),
             (1e-45, "1e-45"),
             (f32::NAN, "NaN"),
             (f32::NEG_INFINITY, "-Infinity"),

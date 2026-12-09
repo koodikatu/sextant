@@ -2,6 +2,10 @@
 //! type is selected in both wire formats, compared with the server's own text form, and sent
 //! back to the server, which must read it as the same value.
 
+// The checks below live in helper functions shared by the tests, which clippy doesn't count as
+// test code; failing loudly with the SQL that failed is what they are for.
+#![allow(clippy::unwrap_used, clippy::panic)]
+
 use sextant_core::value::{TimeZone, TimestampTz, Value};
 use sextant_pg::test_support::TestDatabase;
 use sextant_pg::{Decoder, Format, RowDecoder, Runtime, resolve_time_zone};
