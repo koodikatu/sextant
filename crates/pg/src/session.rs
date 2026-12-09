@@ -3,10 +3,12 @@
 
 use std::future::Future;
 use std::sync::Arc;
+use std::task::Poll;
 use std::time::Duration;
 
+use jiff::tz::TimeZone;
 use tokio::runtime::Handle;
-use tokio::sync::{Mutex, watch};
+use tokio::sync::{Mutex, mpsc, oneshot, watch};
 use tokio_postgres::{CancelToken, Client, SimpleQueryMessage, Socket};
 
 use crate::connect::{ConnectParams, TargetSession, connection_attempt};
@@ -119,6 +121,9 @@ struct SessionInner {
     connector: Connector,
     encryption: Encryption,
     health: watch::Receiver<Health>,
+    time_zone: watch::Receiver<ZoneSetting>,
+    /// Asks the connection task to confirm that it has published everything it read so far.
+    settle: mpsc::UnboundedSender<oneshot::Sender<()>>,
     turn: Mutex<()>,
     runtime: Handle,
     cancel_timeout: Duration,
@@ -153,6 +158,19 @@ impl Session {
             return Health::Lost(LostReason::RuntimeStopped);
         }
         health
+    }
+
+    /// The session's `TimeZone` setting, as the server last reported it. It follows
+    /// `SET TIME ZONE`: once an operation has finished, this reflects what it changed.
+    pub fn time_zone_name(&self) -> String {
+        self.inner.time_zone.borrow().name.clone()
+    }
+
+    /// The time zone to show timestamps with time zone in: the session's `TimeZone` setting,
+    /// so values look as they do in `psql` on the same session. If Sextant doesn't know the
+    /// setting's name, UTC; the UTC offset is always shown, so values stay unambiguous.
+    pub fn time_zone(&self) -> TimeZone {
+        self.inner.time_zone.borrow().zone.clone()
     }
 
     /// Resolves when the session's connection is lost. Any executor can await it.
@@ -238,6 +256,7 @@ impl Session {
             return Err(QueryError::ConnectionLost);
         }
         let result = work(self.inner.client.clone()).await;
+        self.settled().await;
         if let Some(request) = control.finish() {
             // Hold the turn until the server has the cancel request, so it can't hit the
             // next operation.
@@ -245,6 +264,38 @@ impl Session {
         }
         drop(turn);
         result.map_err(|err| QueryError::from_driver(&err, control.is_canceled()))
+    }
+}
+
+impl Session {
+    /// Waits until the connection task has published the settings the server reported along
+    /// with the last result, such as a new `TimeZone`. The task does that before it handles
+    /// the request, so a finished operation's changes are always visible.
+    async fn settled(&self) {
+        let (done, confirmed) = oneshot::channel();
+        if self.inner.settle.send(done).is_ok() {
+            let _ = confirmed.await;
+        }
+    }
+}
+
+/// The session's `TimeZone` setting and the time zone it names.
+#[derive(Clone, Debug)]
+struct ZoneSetting {
+    name: String,
+    zone: TimeZone,
+}
+
+impl ZoneSetting {
+    fn new(name: &str) -> ZoneSetting {
+        let zone = crate::value::resolve_time_zone(name).unwrap_or_else(|| {
+            tracing::warn!("unknown session time zone; showing timestamps with time zone in UTC");
+            TimeZone::UTC
+        });
+        ZoneSetting {
+            name: name.to_owned(),
+            zone,
+        }
     }
 }
 
@@ -355,8 +406,18 @@ async fn open_once(
         Encryption::None
     };
     let (health_sender, health) = watch::channel(Health::Open);
+    let (time_zone_sender, time_zone) = watch::channel(ZoneSetting::new(
+        connection.parameter(TIME_ZONE).unwrap_or("UTC"),
+    ));
+    let (settle, settle_requests) = mpsc::unbounded_channel();
     let runtime = Handle::current();
-    runtime.spawn(drive(kind, connection, health_sender));
+    runtime.spawn(drive(
+        kind,
+        connection,
+        health_sender,
+        time_zone_sender,
+        settle_requests,
+    ));
     Ok(Session {
         inner: Arc::new(SessionInner {
             kind,
@@ -365,6 +426,8 @@ async fn open_once(
             connector,
             encryption,
             health,
+            time_zone,
+            settle,
             turn: Mutex::new(()),
             runtime,
             cancel_timeout: params.connect_timeout.unwrap_or(CANCEL_TIMEOUT),
@@ -421,16 +484,41 @@ fn driver_config(
     config
 }
 
-/// Drives a session's connection until it ends, then records why.
+/// The run-time parameter with the session's time zone, which the server reports whenever it
+/// changes.
+const TIME_ZONE: &str = "TimeZone";
+
+/// Drives a session's connection until it ends, then records why. Publishes the session's time
+/// zone whenever the server reports a new one.
 ///
 /// Notices are dropped rather than logged: they can contain data (development rules §6).
 async fn drive(
     kind: SessionKind,
     mut connection: tokio_postgres::Connection<Socket, TlsStream>,
     health: watch::Sender<Health>,
+    time_zone: watch::Sender<ZoneSetting>,
+    mut settle_requests: mpsc::UnboundedReceiver<oneshot::Sender<()>>,
 ) {
     let reason = loop {
-        match std::future::poll_fn(|cx| connection.poll_message(cx)).await {
+        let message = std::future::poll_fn(|cx| {
+            let message = connection.poll_message(cx);
+            if let Some(name) = connection.parameter(TIME_ZONE) {
+                time_zone.send_if_modified(|current| {
+                    let changed = current.name != name;
+                    if changed {
+                        *current = ZoneSetting::new(name);
+                    }
+                    changed
+                });
+            }
+            // Everything read so far is published: confirm to operations that wait for it.
+            while let Poll::Ready(Some(done)) = settle_requests.poll_recv(cx) {
+                let _ = done.send(());
+            }
+            message
+        })
+        .await;
+        match message {
             // Notices and notifications: nothing listens to them yet.
             Some(Ok(_)) => {}
             Some(Err(err)) => break LostReason::from_driver(&err),
