@@ -43,3 +43,16 @@ pub const SIZE_BORDER: Pixels = px(1.);
 pub const TEXT_UI: Pixels = px(13.);
 /// Size of SQL and data.
 pub const TEXT_MONO: Pixels = px(13.);
+/// Width of the focus outline around the focused area.
+pub const SIZE_FOCUS_RING: Pixels = px(2.);
+
+/// Initial width of the sidebar.
+pub const SIZE_SIDEBAR: Pixels = px(260.);
+/// Narrowest the sidebar can be dragged.
+pub const SIZE_SIDEBAR_MIN: Pixels = px(180.);
+/// Widest the sidebar can be dragged.
+pub const SIZE_SIDEBAR_MAX: Pixels = px(560.);
+/// Initial height of the results panel.
+pub const SIZE_RESULTS: Pixels = px(280.);
+/// Lowest the results panel can be dragged.
+pub const SIZE_RESULTS_MIN: Pixels = px(120.);

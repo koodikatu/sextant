@@ -6648,6 +6648,7 @@ dependencies = [
  "fluent-langneg",
  "fluent-syntax",
  "gpui-kit",
+ "proptest",
  "sextant-core",
  "sextant-pg",
  "sextant-store",
