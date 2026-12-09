@@ -512,6 +512,28 @@ async fn escape_cancels_the_running_query(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+async fn closing_the_editor_cancels_its_running_query(cx: &mut TestAppContext) {
+    let app = Harness::open(cx).await;
+    app.editor(cx, "SELECT pg_sleep(60)|");
+    app.press(cx, "secondary-enter");
+    app.send(cx, [Event::Started { statement: 0 }]);
+    assert!(!app.executor.canceled());
+    let workspace = app.workspace.clone();
+    cx.update_window(app.window, |_, window, cx| {
+        workspace.update(cx, |workspace, cx| {
+            let last = workspace.tab_count() - 1;
+            workspace.discard_tab(last, window, cx);
+        });
+    })
+    .unwrap();
+    app.render(cx);
+    assert!(
+        app.executor.canceled(),
+        "the query was canceled with its editor"
+    );
+}
+
+#[gpui_kit::test]
 async fn an_error_in_the_middle_of_a_script_points_at_its_place(cx: &mut TestAppContext) {
     let app = Harness::open(cx).await;
     let text = "SELECT 1;\n\nSELECT note,\n       nope\n  FROM t;\nSELECT 3;";

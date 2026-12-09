@@ -154,6 +154,16 @@ pub(super) struct ActiveRun {
     _reader: Option<Task<()>>,
 }
 
+/// An editor that closes while its script runs cancels the script: nothing would show its
+/// results, and it would hold the session.
+impl Drop for ActiveRun {
+    fn drop(&mut self) {
+        if !self.model.is_ended() {
+            (self.cancel)();
+        }
+    }
+}
+
 /// A script waiting for its connection to open.
 pub(super) struct PendingRun {
     connection: ProfileId,
