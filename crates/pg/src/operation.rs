@@ -1,0 +1,394 @@
+//! Running work on the PostgreSQL runtime, with one `cancel()` per operation.
+//!
+//! An [`Operation`] is the UI's end of a channel: the work runs as a task on the
+//! [`Runtime`](crate::Runtime), and the result comes back through a one-shot channel that any
+//! executor can await, so the UI never awaits Tokio I/O itself (ADR 0002).
+//!
+//! Cancelling a statement that is running on the server sends a real PostgreSQL cancel request.
+//! A cancel request hits whatever the server process is running when it arrives, so a session
+//! runs one operation at a time, and the next one waits until the cancel request of the previous
+//! one has been delivered. A cancel can therefore never stop a later statement by accident.
+
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::task::{Context, Poll};
+use std::time::Duration;
+
+use tokio::runtime::Handle;
+use tokio::sync::{Notify, oneshot};
+use tokio::task::{AbortHandle, JoinHandle};
+use tokio_postgres::CancelToken;
+
+use crate::tls::Connector;
+
+/// Why an operation ended without a result of its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Interruption {
+    /// [`Operation::cancel`] was called.
+    Canceled,
+    /// The runtime stopped before the operation finished.
+    RuntimeStopped,
+}
+
+/// Work running on the PostgreSQL runtime. Await it for the result, and call
+/// [`Operation::cancel`] (or [`CancelHandle::cancel`]) to stop it.
+///
+/// Dropping an `Operation` does not stop the work: cancelling is always explicit.
+#[must_use = "an operation runs whether or not it is awaited; keep it to get the result or cancel"]
+pub struct Operation<T, E> {
+    result: oneshot::Receiver<Result<T, E>>,
+    handle: CancelHandle,
+    interrupted: fn(Interruption) -> E,
+}
+
+impl<T, E> Operation<T, E> {
+    /// Stops the operation. See [`CancelHandle::cancel`].
+    pub fn cancel(&self) {
+        self.handle.cancel();
+    }
+
+    /// A handle that cancels this operation, for code that doesn't hold the operation itself,
+    /// such as a keybinding while another task awaits the result.
+    pub fn cancel_handle(&self) -> CancelHandle {
+        self.handle.clone()
+    }
+}
+
+impl<T, E> Future for Operation<T, E> {
+    type Output = Result<T, E>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        match Pin::new(&mut self.result).poll(cx) {
+            Poll::Ready(Ok(result)) => Poll::Ready(result),
+            Poll::Ready(Err(_)) => {
+                let why = if self.handle.is_cancel_requested() {
+                    Interruption::Canceled
+                } else {
+                    Interruption::RuntimeStopped
+                };
+                Poll::Ready(Err((self.interrupted)(why)))
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+impl<T, E> std::fmt::Debug for Operation<T, E> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Operation")
+            .field("handle", &self.handle)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Cancels one [`Operation`]. Cheap to clone; every clone cancels the same operation.
+#[derive(Clone)]
+pub struct CancelHandle {
+    control: Arc<Control>,
+}
+
+impl CancelHandle {
+    /// Stops the operation, and returns at once without waiting for it to stop.
+    ///
+    /// - Still waiting for its turn on the session: it never runs, and ends as canceled.
+    /// - Running a statement: a PostgreSQL cancel request is sent to the server. The statement
+    ///   ends with the server's cancel, and the session stays usable. If it finishes before
+    ///   the request arrives, its result is kept.
+    /// - Opening a connection: the attempt is abandoned.
+    /// - Already finished, or already cancelled: nothing happens.
+    pub fn cancel(&self) {
+        self.control.cancel();
+    }
+
+    /// Whether [`CancelHandle::cancel`] was called before the operation finished.
+    pub fn is_cancel_requested(&self) -> bool {
+        self.control.state().canceled
+    }
+}
+
+impl std::fmt::Debug for CancelHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let state = self.control.state();
+        f.debug_struct("CancelHandle")
+            .field("phase", &state.phase)
+            .field("canceled", &state.canceled)
+            .finish()
+    }
+}
+
+/// Where an operation is in its life.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Phase {
+    /// Waiting for its turn on the session.
+    Queued,
+    /// Running on the server.
+    Running,
+    /// Done, with or without a result.
+    Finished,
+}
+
+#[derive(Debug)]
+struct State {
+    phase: Phase,
+    canceled: bool,
+    /// The cancel request on its way to the server, if one was sent.
+    request: Option<JoinHandle<()>>,
+}
+
+/// How an operation is stopped.
+enum Stop {
+    /// Abort the task: for work with nothing running on the server, like a connection attempt.
+    Abort(OnceLock<AbortHandle>),
+    /// Send a PostgreSQL cancel request for the session's server process.
+    Request(CancelRequest),
+}
+
+/// What sending a cancel request needs.
+pub(crate) struct CancelRequest {
+    pub(crate) token: CancelToken,
+    pub(crate) tls: Connector,
+    pub(crate) runtime: Handle,
+    /// How long delivering the request may take.
+    pub(crate) timeout: Duration,
+}
+
+pub(crate) struct Control {
+    state: Mutex<State>,
+    wake: Notify,
+    stop: Stop,
+}
+
+impl Control {
+    fn new(stop: Stop) -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(State {
+                phase: Phase::Queued,
+                canceled: false,
+                request: None,
+            }),
+            wake: Notify::new(),
+            stop,
+        })
+    }
+
+    /// Control for an operation on a session, stopped by a cancel request.
+    pub(crate) fn for_session(request: CancelRequest) -> Arc<Self> {
+        Self::new(Stop::Request(request))
+    }
+
+    fn state(&self) -> MutexGuard<'_, State> {
+        // The state is a few plain fields that are always consistent, so a panic elsewhere
+        // while the lock was held leaves nothing to repair.
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn cancel(&self) {
+        let mut state = self.state();
+        if state.canceled || state.phase == Phase::Finished {
+            return;
+        }
+        state.canceled = true;
+        match &self.stop {
+            Stop::Abort(task) => {
+                if let Some(task) = task.get() {
+                    task.abort();
+                }
+            }
+            Stop::Request(request) => match state.phase {
+                Phase::Queued => self.wake.notify_one(),
+                Phase::Running => {
+                    tracing::debug!("sending a cancel request");
+                    state.request = Some(request.runtime.spawn(send_cancel_request(
+                        request.token.clone(),
+                        request.tls.clone(),
+                        request.timeout,
+                    )));
+                }
+                Phase::Finished => {}
+            },
+        }
+    }
+
+    /// Whether the operation was canceled.
+    pub(crate) fn is_canceled(&self) -> bool {
+        self.state().canceled
+    }
+
+    /// Resolves once the operation is canceled.
+    pub(crate) async fn canceled(&self) {
+        loop {
+            if self.is_canceled() {
+                return;
+            }
+            self.wake.notified().await;
+        }
+    }
+
+    /// Marks the operation as running. False if it was canceled first, and must not run.
+    pub(crate) fn start(&self) -> bool {
+        let mut state = self.state();
+        if state.canceled {
+            state.phase = Phase::Finished;
+            return false;
+        }
+        state.phase = Phase::Running;
+        true
+    }
+
+    /// Marks the operation as finished, and returns the cancel request still on its way, which
+    /// the session waits for before it runs anything else.
+    pub(crate) fn finish(&self) -> Option<JoinHandle<()>> {
+        let mut state = self.state();
+        state.phase = Phase::Finished;
+        state.request.take()
+    }
+}
+
+async fn send_cancel_request(token: CancelToken, tls: Connector, timeout: Duration) {
+    match tokio::time::timeout(timeout, token.cancel_query(tls)).await {
+        Ok(Ok(())) => tracing::debug!("cancel request delivered"),
+        Ok(Err(err)) => tracing::warn!(
+            error = crate::ConnectError::from_driver(err).category(),
+            "could not send a cancel request"
+        ),
+        Err(_) => tracing::warn!("the cancel request timed out"),
+    }
+}
+
+/// Runs `work` on `runtime` as an operation that cancelling aborts.
+pub(crate) fn spawn_abortable<T, E, F>(
+    runtime: &Handle,
+    work: F,
+    interrupted: fn(Interruption) -> E,
+) -> Operation<T, E>
+where
+    F: Future<Output = Result<T, E>> + Send + 'static,
+    T: Send + 'static,
+    E: Send + 'static,
+{
+    let control = Control::new(Stop::Abort(OnceLock::new()));
+    let (sender, result) = oneshot::channel();
+    let task = runtime.spawn(async move {
+        // The receiver may be gone: the caller dropped the operation.
+        let _ = sender.send(work.await);
+    });
+    if let Stop::Abort(slot) = &control.stop {
+        let _ = slot.set(task.abort_handle());
+    }
+    Operation {
+        result,
+        handle: CancelHandle { control },
+        interrupted,
+    }
+}
+
+/// Runs `work` on `runtime` under `control`, which the work uses to wait for its turn and to
+/// honour cancel requests.
+pub(crate) fn spawn_controlled<T, E, F>(
+    runtime: &Handle,
+    control: Arc<Control>,
+    work: F,
+    interrupted: fn(Interruption) -> E,
+) -> Operation<T, E>
+where
+    F: Future<Output = Result<T, E>> + Send + 'static,
+    T: Send + 'static,
+    E: Send + 'static,
+{
+    let (sender, result) = oneshot::channel();
+    runtime.spawn(async move {
+        let _ = sender.send(work.await);
+    });
+    Operation {
+        result,
+        handle: CancelHandle { control },
+        interrupted,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum TestError {
+        Canceled,
+        Stopped,
+    }
+
+    fn interrupted(why: Interruption) -> TestError {
+        match why {
+            Interruption::Canceled => TestError::Canceled,
+            Interruption::RuntimeStopped => TestError::Stopped,
+        }
+    }
+
+    fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    #[test]
+    fn an_operation_returns_its_result() {
+        let rt = runtime();
+        let op = spawn_abortable(rt.handle(), async { Ok::<_, TestError>(42) }, interrupted);
+        assert_eq!(rt.block_on(op), Ok(42));
+    }
+
+    #[test]
+    fn cancelling_aborts_work_that_never_finishes() {
+        let rt = runtime();
+        let op = spawn_abortable(
+            rt.handle(),
+            std::future::pending::<Result<(), TestError>>(),
+            interrupted,
+        );
+        let handle = op.cancel_handle();
+        assert!(!handle.is_cancel_requested());
+        handle.cancel();
+        assert!(handle.is_cancel_requested());
+        assert_eq!(rt.block_on(op), Err(TestError::Canceled));
+    }
+
+    #[test]
+    fn cancelling_a_finished_operation_keeps_its_result() {
+        let rt = runtime();
+        let op = spawn_abortable(rt.handle(), async { Ok::<_, TestError>(7) }, interrupted);
+        let handle = op.cancel_handle();
+        let result = rt.block_on(op);
+        // The task has finished, but nothing marked the abortable operation finished: a late
+        // cancel only aborts a task that is already done.
+        handle.cancel();
+        assert_eq!(result, Ok(7));
+    }
+
+    #[test]
+    fn a_stopped_runtime_is_reported() {
+        let rt = runtime();
+        let op = spawn_abortable(
+            rt.handle(),
+            std::future::pending::<Result<(), TestError>>(),
+            interrupted,
+        );
+        rt.shutdown_background();
+        let other = runtime();
+        assert_eq!(other.block_on(op), Err(TestError::Stopped));
+    }
+
+    #[test]
+    fn debug_shows_the_phase() {
+        let rt = runtime();
+        let op = spawn_abortable(
+            rt.handle(),
+            std::future::pending::<Result<(), TestError>>(),
+            interrupted,
+        );
+        let text = format!("{op:?}");
+        assert!(text.contains("Queued"), "{text}");
+        op.cancel();
+        assert!(format!("{op:?}").contains("canceled: true"));
+    }
+}

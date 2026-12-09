@@ -1,0 +1,549 @@
+//! Open connections: the user's session and the metadata session, their health, and the
+//! operations that run on them.
+
+use std::future::Future;
+use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::runtime::Handle;
+use tokio::sync::{Mutex, watch};
+use tokio_postgres::{CancelToken, Client, SimpleQueryMessage, Socket};
+
+use crate::connect::{ConnectParams, TargetSession, connection_attempt};
+use crate::error::{ConnectError, LostReason, QueryError};
+use crate::operation::{self, CancelRequest, Control, Interruption, Operation};
+use crate::tls::{self, Attempt, Connector, Encryption, TlsStream};
+
+/// How long delivering a cancel request may take when the connection has no timeout.
+const CANCEL_TIMEOUT: Duration = crate::connect::DEFAULT_CONNECT_TIMEOUT;
+
+/// The two sessions of a connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SessionKind {
+    /// Where the user's SQL runs, with the user's transactions and session settings.
+    User,
+    /// Where Sextant loads metadata, so introspection never touches the user's transactions or
+    /// session state (development rules §3). Read-only: every transaction on it defaults to
+    /// `READ ONLY`.
+    Metadata,
+}
+
+/// Whether a session's connection is still there.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Health {
+    /// Connected.
+    Open,
+    /// The connection is gone. Sextant does not reconnect by itself: the user decides, with
+    /// [`Connection::reconnect`].
+    Lost(LostReason),
+}
+
+/// One row of a text result: each column's value as PostgreSQL prints it, or `None` for NULL.
+pub type TextRow = Vec<Option<String>>;
+
+/// A connection to a database: two sessions on the same server, as the same role.
+///
+/// Dropping the connection closes both sessions.
+#[derive(Debug)]
+pub struct Connection {
+    user: Session,
+    metadata: Session,
+    params: ConnectParams,
+}
+
+impl Connection {
+    /// The session where the user's SQL runs.
+    pub fn user(&self) -> &Session {
+        &self.user
+    }
+
+    /// The read-only session for introspection.
+    pub fn metadata(&self) -> &Session {
+        &self.metadata
+    }
+
+    /// The parameters the connection was opened with.
+    pub fn params(&self) -> &ConnectParams {
+        &self.params
+    }
+
+    /// The weaker encryption of the two sessions. They are set up alike, but `allow` and
+    /// `prefer` decide for each session separately.
+    pub fn encryption(&self) -> Encryption {
+        self.user.encryption().min(self.metadata.encryption())
+    }
+
+    /// [`Health::Lost`] as soon as either session is lost, else [`Health::Open`].
+    pub fn health(&self) -> Health {
+        match self.user.health() {
+            Health::Open => self.metadata.health(),
+            lost => lost,
+        }
+    }
+
+    /// Resolves when either session is lost, with the session and the reason. Any executor
+    /// can await it.
+    pub fn lost(&self) -> impl Future<Output = (SessionKind, LostReason)> + Send + 'static {
+        let user = self.user.lost();
+        let metadata = self.metadata.lost();
+        async move {
+            tokio::select! {
+                biased;
+                reason = user => (SessionKind::User, reason),
+                reason = metadata => (SessionKind::Metadata, reason),
+            }
+        }
+    }
+
+    /// Opens a new connection with the same parameters, for when the user asks to reconnect.
+    /// This connection is left as it is.
+    pub fn reconnect(&self) -> Operation<Connection, ConnectError> {
+        let runtime = self.user.inner.runtime.clone();
+        connect(&runtime, self.params.clone())
+    }
+}
+
+/// One PostgreSQL session: a server process, with its own transactions and settings. Cheap to
+/// clone; clones share the session.
+///
+/// A session runs one operation at a time, in the order they were started.
+#[derive(Clone)]
+pub struct Session {
+    inner: Arc<SessionInner>,
+}
+
+struct SessionInner {
+    kind: SessionKind,
+    client: Arc<Client>,
+    cancel_token: CancelToken,
+    connector: Connector,
+    encryption: Encryption,
+    health: watch::Receiver<Health>,
+    turn: Mutex<()>,
+    runtime: Handle,
+    cancel_timeout: Duration,
+}
+
+impl std::fmt::Debug for Session {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Session")
+            .field("kind", &self.inner.kind)
+            .field("encryption", &self.inner.encryption)
+            .field("health", &self.health())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Session {
+    /// Which of the connection's sessions this is.
+    pub fn kind(&self) -> SessionKind {
+        self.inner.kind
+    }
+
+    /// Whether the session is encrypted, and how well the server was checked.
+    pub fn encryption(&self) -> Encryption {
+        self.inner.encryption
+    }
+
+    /// Whether the session's connection is still there.
+    pub fn health(&self) -> Health {
+        let health = self.inner.health.borrow().clone();
+        if health == Health::Open && self.inner.health.has_changed().is_err() {
+            // The task watching the connection is gone without a word: the runtime stopped.
+            return Health::Lost(LostReason::RuntimeStopped);
+        }
+        health
+    }
+
+    /// Resolves when the session's connection is lost. Any executor can await it.
+    pub fn lost(&self) -> impl Future<Output = LostReason> + Send + 'static {
+        let mut health = self.inner.health.clone();
+        async move {
+            match health
+                .wait_for(|health| matches!(health, Health::Lost(_)))
+                .await
+            {
+                Ok(health) => match &*health {
+                    Health::Lost(reason) => reason.clone(),
+                    Health::Open => LostReason::RuntimeStopped,
+                },
+                Err(_) => LostReason::RuntimeStopped,
+            }
+        }
+    }
+
+    /// Runs one or more SQL statements with the simple query protocol and returns every row
+    /// they produce, as text.
+    ///
+    /// Meant for small results, such as checking a connection; the query engine streams large
+    /// results instead. The text is never logged.
+    pub fn query_text(&self, sql: impl Into<String>) -> Operation<Vec<TextRow>, QueryError> {
+        let sql = sql.into();
+        self.run(move |client| async move {
+            let messages = client.simple_query(&sql).await?;
+            Ok(messages
+                .into_iter()
+                .filter_map(|message| match message {
+                    SimpleQueryMessage::Row(row) => Some(
+                        (0..row.len())
+                            .map(|i| row.get(i).map(str::to_owned))
+                            .collect(),
+                    ),
+                    _ => None,
+                })
+                .collect())
+        })
+    }
+
+    /// Runs `work` with the session's client, as a cancellable operation that waits for its
+    /// turn. The building block for everything that runs on a session.
+    pub(crate) fn run<T, F, Fut>(&self, work: F) -> Operation<T, QueryError>
+    where
+        F: FnOnce(Arc<Client>) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<T, tokio_postgres::Error>> + Send + 'static,
+        T: Send + 'static,
+    {
+        let inner = self.inner.clone();
+        let control = Control::for_session(CancelRequest {
+            token: inner.cancel_token.clone(),
+            tls: inner.connector.clone(),
+            runtime: inner.runtime.clone(),
+            timeout: inner.cancel_timeout,
+        });
+        let task_control = control.clone();
+        let session = self.clone();
+        operation::spawn_controlled(
+            &inner.runtime,
+            control,
+            async move { session.execute(&task_control, work).await },
+            query_interrupted,
+        )
+    }
+
+    async fn execute<T, F, Fut>(&self, control: &Control, work: F) -> Result<T, QueryError>
+    where
+        F: FnOnce(Arc<Client>) -> Fut,
+        Fut: Future<Output = Result<T, tokio_postgres::Error>>,
+    {
+        let turn = tokio::select! {
+            biased;
+            () = control.canceled() => return Err(QueryError::Canceled),
+            turn = self.inner.turn.lock() => turn,
+        };
+        if !control.start() {
+            return Err(QueryError::Canceled);
+        }
+        if let Health::Lost(_) = self.health() {
+            control.finish();
+            return Err(QueryError::ConnectionLost);
+        }
+        let result = work(self.inner.client.clone()).await;
+        if let Some(request) = control.finish() {
+            // Hold the turn until the server has the cancel request, so it can't hit the
+            // next operation.
+            let _ = request.await;
+        }
+        drop(turn);
+        result.map_err(|err| QueryError::from_driver(&err, control.is_canceled()))
+    }
+}
+
+fn query_interrupted(why: Interruption) -> QueryError {
+    match why {
+        Interruption::Canceled => QueryError::Canceled,
+        Interruption::RuntimeStopped => QueryError::RuntimeStopped,
+    }
+}
+
+fn connect_interrupted(why: Interruption) -> ConnectError {
+    match why {
+        Interruption::Canceled => ConnectError::Canceled,
+        Interruption::RuntimeStopped => ConnectError::RuntimeStopped,
+    }
+}
+
+/// Opens a connection on `runtime`: both sessions, at the same time.
+pub(crate) fn connect(
+    runtime: &Handle,
+    params: ConnectParams,
+) -> Operation<Connection, ConnectError> {
+    operation::spawn_abortable(runtime, open(params), connect_interrupted)
+}
+
+async fn open(params: ConnectParams) -> Result<Connection, ConnectError> {
+    let span = connection_attempt(&params);
+    let result = async {
+        let user = params.resolved_user(|key| std::env::var(key).ok())?;
+        let attempts = tls::plan(
+            &params.tls,
+            &params.host,
+            params.default_cert_dir.as_deref(),
+        )?;
+        let (user_session, metadata) = tokio::try_join!(
+            open_session(SessionKind::User, &params, &user, &attempts),
+            open_session(SessionKind::Metadata, &params, &user, &attempts),
+        )?;
+        Ok(Connection {
+            user: user_session,
+            metadata,
+            params: params.clone(),
+        })
+    };
+    let result: Result<Connection, ConnectError> =
+        tracing::Instrument::instrument(result, span.clone()).await;
+    span.in_scope(|| match &result {
+        Ok(connection) => {
+            tracing::info!(encryption = ?connection.encryption(), "connected");
+        }
+        Err(err) => tracing::warn!(error = err.category(), "connection failed"),
+    });
+    result
+}
+
+/// Opens one session, trying the attempts in order. A later attempt is only tried when the
+/// server refused the previous one and the later one changes whether TLS is used, as libpq does
+/// for `allow` and `prefer`.
+async fn open_session(
+    kind: SessionKind,
+    params: &ConnectParams,
+    user: &str,
+    attempts: &[Attempt],
+) -> Result<Session, ConnectError> {
+    let mut last_error = None;
+    let mut used_tls = None;
+    for attempt in attempts {
+        if let (Some(previous), Some(error)) = (used_tls, &last_error) {
+            let retry = ConnectError::is_server_refusal(error)
+                && attempt.forces_tls().is_none_or(|tls| tls != previous);
+            if !retry {
+                break;
+            }
+        }
+        let connector = attempt.connector();
+        match open_once(kind, params, user, attempt, connector.clone()).await {
+            Ok(session) => return Ok(session),
+            Err(err) => {
+                used_tls = Some(connector.was_used());
+                last_error = Some(err);
+            }
+        }
+    }
+    Err(last_error.unwrap_or(ConnectError::Protocol(
+        "no connection attempt was made".into(),
+    )))
+}
+
+async fn open_once(
+    kind: SessionKind,
+    params: &ConnectParams,
+    user: &str,
+    attempt: &Attempt,
+    connector: Connector,
+) -> Result<Session, ConnectError> {
+    let config = driver_config(kind, params, user, attempt.mode);
+    let connecting = config.connect(connector.clone());
+    let (client, connection) = match params.connect_timeout {
+        Some(timeout) => tokio::time::timeout(timeout, connecting)
+            .await
+            .map_err(|_| ConnectError::Timeout(timeout))?,
+        None => connecting.await,
+    }
+    .map_err(ConnectError::from_driver)?;
+    let encryption = if connector.was_used() {
+        Encryption::Tls(attempt.verification)
+    } else {
+        Encryption::None
+    };
+    let (health_sender, health) = watch::channel(Health::Open);
+    let runtime = Handle::current();
+    runtime.spawn(drive(kind, connection, health_sender));
+    Ok(Session {
+        inner: Arc::new(SessionInner {
+            kind,
+            cancel_token: client.cancel_token(),
+            client: Arc::new(client),
+            connector,
+            encryption,
+            health,
+            turn: Mutex::new(()),
+            runtime,
+            cancel_timeout: params.connect_timeout.unwrap_or(CANCEL_TIMEOUT),
+        }),
+    })
+}
+
+/// The tokio-postgres configuration for one session.
+fn driver_config(
+    kind: SessionKind,
+    params: &ConnectParams,
+    user: &str,
+    ssl_mode: tokio_postgres::config::SslMode,
+) -> tokio_postgres::Config {
+    let mut config = tokio_postgres::Config::new();
+    config
+        .host(&params.host)
+        .port(params.port)
+        .user(user)
+        .ssl_mode(ssl_mode)
+        .keepalives(params.keepalives.enabled)
+        .keepalives_idle(params.keepalives.idle)
+        .keepalives_interval(params.keepalives.interval)
+        .keepalives_retries(params.keepalives.retries)
+        .target_session_attrs(match params.target_session {
+            TargetSession::Any => tokio_postgres::config::TargetSessionAttrs::Any,
+            TargetSession::ReadWrite => tokio_postgres::config::TargetSessionAttrs::ReadWrite,
+            TargetSession::ReadOnly => tokio_postgres::config::TargetSessionAttrs::ReadOnly,
+        });
+    if !params.database.is_empty() {
+        config.dbname(&params.database);
+    }
+    if let Some(password) = &params.password {
+        config.password(password.expose());
+    }
+    let name = params.effective_application_name();
+    let options = params.server_options.as_deref().map(str::trim);
+    match kind {
+        SessionKind::User => {
+            config.application_name(name);
+            if let Some(options) = options.filter(|o| !o.is_empty()) {
+                config.options(options);
+            }
+        }
+        SessionKind::Metadata => {
+            config.application_name(format!("{name} (metadata)"));
+            let read_only = "-c default_transaction_read_only=on";
+            match options.filter(|o| !o.is_empty()) {
+                Some(options) => config.options(format!("{options} {read_only}")),
+                None => config.options(read_only),
+            };
+        }
+    }
+    config
+}
+
+/// Drives a session's connection until it ends, then records why.
+///
+/// Notices are dropped rather than logged: they can contain data (development rules §6).
+async fn drive(
+    kind: SessionKind,
+    mut connection: tokio_postgres::Connection<Socket, TlsStream>,
+    health: watch::Sender<Health>,
+) {
+    let reason = loop {
+        match std::future::poll_fn(|cx| connection.poll_message(cx)).await {
+            // Notices and notifications: nothing listens to them yet.
+            Some(Ok(_)) => {}
+            Some(Err(err)) => break LostReason::from_driver(&err),
+            None => break LostReason::Closed,
+        }
+    };
+    if health.receiver_count() > 0 {
+        tracing::warn!(session = ?kind, reason = lost_category(&reason), "session lost");
+    }
+    health.send_replace(Health::Lost(reason));
+}
+
+fn lost_category(reason: &LostReason) -> &'static str {
+    match reason {
+        LostReason::Terminated(_) => "terminated",
+        LostReason::Network(_) => "network",
+        LostReason::Closed => "closed",
+        LostReason::Protocol(_) => "protocol",
+        LostReason::RuntimeStopped => "runtime-stopped",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sextant_core::secret::Secret;
+    use tokio_postgres::config::SslMode as PgSslMode;
+
+    fn params() -> ConnectParams {
+        let mut params = ConnectParams::new("db.test", 5433, "shop", "app");
+        params.password = Some(Secret::new("pw"));
+        params
+    }
+
+    #[test]
+    fn the_user_session_gets_the_users_settings() {
+        let mut params = params();
+        params.server_options = Some(" -c search_path=app ".into());
+        params.target_session = TargetSession::ReadWrite;
+        let config = driver_config(SessionKind::User, &params, "app", PgSslMode::Require);
+        assert_eq!(config.get_user(), Some("app"));
+        assert_eq!(config.get_dbname(), Some("shop"));
+        assert_eq!(config.get_ports(), &[5433]);
+        assert_eq!(config.get_password(), Some(&b"pw"[..]));
+        assert_eq!(config.get_ssl_mode(), PgSslMode::Require);
+        assert_eq!(config.get_application_name(), Some(sextant_core::APP_NAME));
+        assert_eq!(config.get_options(), Some("-c search_path=app"));
+        assert_eq!(
+            config.get_target_session_attrs(),
+            tokio_postgres::config::TargetSessionAttrs::ReadWrite
+        );
+        assert!(config.get_keepalives());
+        assert_eq!(config.get_keepalives_idle(), Duration::from_secs(60));
+    }
+
+    #[test]
+    fn the_metadata_session_is_read_only_and_named_apart() {
+        let mut params = params();
+        params.database = String::new();
+        params.password = None;
+        params.application_name = Some("report".into());
+        let config = driver_config(SessionKind::Metadata, &params, "app", PgSslMode::Disable);
+        assert_eq!(config.get_dbname(), None, "the server's default database");
+        assert_eq!(config.get_password(), None);
+        assert_eq!(config.get_application_name(), Some("report (metadata)"));
+        assert_eq!(
+            config.get_options(),
+            Some("-c default_transaction_read_only=on")
+        );
+
+        params.server_options = Some("-c search_path=app".into());
+        params.target_session = TargetSession::ReadOnly;
+        let config = driver_config(SessionKind::Metadata, &params, "app", PgSslMode::Disable);
+        assert_eq!(
+            config.get_options(),
+            Some("-c search_path=app -c default_transaction_read_only=on")
+        );
+        assert_eq!(
+            config.get_target_session_attrs(),
+            tokio_postgres::config::TargetSessionAttrs::ReadOnly
+        );
+    }
+
+    #[test]
+    fn lost_categories_are_stable() {
+        assert_eq!(lost_category(&LostReason::Closed), "closed");
+        assert_eq!(
+            lost_category(&LostReason::Network(String::new())),
+            "network"
+        );
+        assert_eq!(
+            lost_category(&LostReason::Protocol(String::new())),
+            "protocol"
+        );
+        assert_eq!(
+            lost_category(&LostReason::RuntimeStopped),
+            "runtime-stopped"
+        );
+    }
+
+    #[test]
+    fn unusable_tls_settings_fail_before_connecting() {
+        let runtime = crate::Runtime::new().unwrap();
+        let mut params = params();
+        params.tls.mode = sextant_core::connection::SslMode::VerifyFull;
+        params.default_cert_dir = None;
+        let outer = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let err = outer.block_on(runtime.connect(params)).unwrap_err();
+        assert!(
+            matches!(err, ConnectError::Tls(crate::TlsError::NoRootCertificate)),
+            "{err:?}"
+        );
+    }
+}
