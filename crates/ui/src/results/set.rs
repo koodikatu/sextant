@@ -137,6 +137,11 @@ impl ResultSet {
         self.rows.len()
     }
 
+    /// How many rows arrived past the fetch limit and wait to be shown.
+    pub fn held(&self) -> usize {
+        self.held.len()
+    }
+
     /// How many rows the result holds before fetching pauses.
     pub fn limit(&self) -> usize {
         self.limit
@@ -873,19 +878,24 @@ mod tests {
         assert_eq!(set.fetch_state(), FetchState::Streaming);
         set.push(rows(0..3));
         assert_eq!(set.fetched(), 3);
+        assert_eq!(set.held(), 0);
         assert!(!set.is_paused());
         set.push(rows(3..8));
         assert_eq!(set.fetched(), 5, "memory stays bounded by the limit");
+        assert_eq!(set.held(), 3);
         assert!(set.is_paused());
         set.push(rows(8..10));
         assert_eq!(set.fetched(), 5);
+        assert_eq!(set.held(), 5);
 
         // Fetching more shows what was held back, then keeps going.
         assert!(!set.fetch_more(2), "three more rows still don't fit");
         assert_eq!(set.fetched(), 7);
+        assert_eq!(set.held(), 3);
         assert_eq!(set.limit(), 7);
         assert!(set.fetch_more(10));
         assert_eq!(set.fetched(), 10);
+        assert_eq!(set.held(), 0);
         assert_eq!(ids(&set), (0..10).collect::<Vec<_>>());
         set.push(rows(10..11));
         set.finish(FetchState::Complete {
