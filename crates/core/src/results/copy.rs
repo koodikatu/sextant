@@ -30,7 +30,8 @@ pub enum CopyFormat {
 ///
 /// In TSV and CSV, `NULL` is an empty field and an empty string is `""`, as `COPY ... CSV`
 /// writes them, so the two stay apart. In JSON, numbers, booleans and `json` values keep their
-/// JSON types and everything else is a string.
+/// JSON types, arrays become JSON arrays, and everything else is a string; a column name that
+/// comes again gets a number (`id_2`), so no value is lost.
 pub fn copy_text<'a, R, V>(
     format: CopyFormat,
     names: &[&str],
@@ -95,20 +96,13 @@ where
             Ok(())
         }
         CopyFormat::Json => {
+            let keys = json::unique_keys(names);
             out.push('[');
             let mut first = true;
             for row in rows {
-                out.push_str(if first { "\n  {" } else { ",\n  {" });
+                out.push_str(if first { "\n  " } else { ",\n  " });
                 first = false;
-                for (i, value) in row.into_iter().enumerate() {
-                    if i != 0 {
-                        out.push_str(", ");
-                    }
-                    json::write_string(out, names.get(i).copied().unwrap_or_default())?;
-                    out.push_str(": ");
-                    write_json_value(out, value, time_zone)?;
-                }
-                out.push('}');
+                write_json_object(out, &keys, row, time_zone)?;
             }
             out.push_str(if first { "]" } else { "\n]" });
             Ok(())
@@ -142,12 +136,12 @@ where
 }
 
 /// One field of a delimited line.
-enum Field<'a> {
+pub(super) enum Field<'a> {
     Null,
     Text(Cow<'a, str>),
 }
 
-fn write_delimited<'a>(
+pub(super) fn write_delimited<'a>(
     out: &mut String,
     fields: impl Iterator<Item = Field<'a>>,
     separator: char,
@@ -165,7 +159,7 @@ fn write_delimited<'a>(
 }
 
 /// A delimited field, quoted when it is empty or holds the separator, a quote or a line break.
-fn write_field(out: &mut String, text: &str, separator: char) {
+pub(super) fn write_field(out: &mut String, text: &str, separator: char) {
     let quote = text.is_empty()
         || text
             .chars()
@@ -184,30 +178,48 @@ fn write_field(out: &mut String, text: &str, separator: char) {
     }
 }
 
-fn write_json_value(out: &mut String, value: &Value, time_zone: &TimeZone) -> fmt::Result {
-    match value {
-        Value::Null => out.push_str("null"),
-        Value::Bool(value) => out.push_str(if *value { "true" } else { "false" }),
-        Value::Int2(_) | Value::Int4(_) | Value::Int8(_) => value.write_text(out, time_zone)?,
-        Value::Numeric(number) if number.is_finite() => out.push_str(number.as_str()),
-        Value::Float4(number) if number.is_finite() => value.write_text(out, time_zone)?,
-        Value::Float8(number) if number.is_finite() => value.write_text(out, time_zone)?,
-        Value::Json(text) | Value::Jsonb(text) => out.push_str(text),
-        other => json::write_string(out, &other.to_text(time_zone))?,
+/// A row as a JSON object, keyed by `keys`, all on one line.
+pub(super) fn write_json_object<'a, W: fmt::Write>(
+    out: &mut W,
+    keys: &[Cow<'_, str>],
+    row: impl IntoIterator<Item = &'a Value>,
+    time_zone: &TimeZone,
+) -> fmt::Result {
+    out.write_char('{')?;
+    for (i, value) in row.into_iter().enumerate() {
+        if i != 0 {
+            out.write_str(", ")?;
+        }
+        json::write_string(out, keys.get(i).map_or("", |key| key.as_ref()))?;
+        out.write_str(": ")?;
+        json::write_value(out, value, time_zone)?;
     }
-    Ok(())
+    out.write_char('}')
 }
 
 /// A value as an SQL literal: numbers and booleans bare, everything else quoted with `'`
-/// doubled, `NULL` as `NULL`. Special floats and numerics (`NaN`, `Infinity`) are quoted.
-fn write_sql_literal(out: &mut String, value: &Value, time_zone: &TimeZone) -> fmt::Result {
+/// doubled, `NULL` as `NULL`. The floats and numerics SQL has no number for are quoted: `NaN`,
+/// the infinities, and a float's negative zero, which a bare `-0` would turn into zero.
+///
+/// The quoted text is the value's text form, which PostgreSQL reads back as the same value in
+/// a column of the value's type. Strings are standard (`standard_conforming_strings` on, the
+/// default since PostgreSQL 9.1), so backslashes stay as they are.
+pub(super) fn write_sql_literal(
+    out: &mut String,
+    value: &Value,
+    time_zone: &TimeZone,
+) -> fmt::Result {
+    let bare_float =
+        |number: f64| number.is_finite() && !(number == 0.0 && number.is_sign_negative());
     match value {
         Value::Null => out.push_str("NULL"),
         Value::Bool(value) => out.push_str(if *value { "TRUE" } else { "FALSE" }),
         Value::Int2(_) | Value::Int4(_) | Value::Int8(_) => value.write_text(out, time_zone)?,
         Value::Numeric(number) if number.is_finite() => out.push_str(number.as_str()),
-        Value::Float4(number) if number.is_finite() => value.write_text(out, time_zone)?,
-        Value::Float8(number) if number.is_finite() => value.write_text(out, time_zone)?,
+        Value::Float4(number) if bare_float(f64::from(*number)) => {
+            value.write_text(out, time_zone)?
+        }
+        Value::Float8(number) if bare_float(*number) => value.write_text(out, time_zone)?,
         other => {
             out.push('\'');
             for c in other.to_text(time_zone).chars() {
@@ -292,14 +304,21 @@ mod tests {
     }
 
     #[test]
-    fn json_keeps_json_types_and_embeds_json_values() {
+    fn json_keeps_json_types_and_embeds_json_values_and_arrays() {
         insta::assert_snapshot!(copy(CopyFormat::Json), @r#"
         [
           {"id": 1, "name": "O'Brien", "note": null, "price": 12.50, "data": {"a": [1, 2]}, "at": "2024-07-01 14:00:00+02"},
           {"id": 2, "name": "", "note": "tab\there, \"quoted\"\nnext line", "price": "NaN", "data": null, "at": true},
-          {"id": 3, "name": "\\xdead", "note": "{\"a b\",NULL}", "price": "Infinity", "data": 1.5, "at": "2024-02-29"}
+          {"id": 3, "name": "\\xdead", "note": ["a b", null], "price": "Infinity", "data": 1.5, "at": "2024-02-29"}
         ]
         "#);
+        let repeated = copy_text(
+            CopyFormat::Json,
+            &["a", "a"],
+            [[&Value::Int4(1), &Value::Int4(2)]],
+            &TimeZone::UTC,
+        );
+        assert_eq!(repeated, "[\n  {\"a\": 1, \"a_2\": 2}\n]", "no key is lost");
         let none: Vec<Vec<&Value>> = Vec::new();
         assert_eq!(
             copy_text(CopyFormat::Json, &["a"], none, &TimeZone::UTC),
@@ -369,6 +388,8 @@ mod tests {
             [values.iter()],
             &TimeZone::UTC,
         );
-        assert_eq!(sql, "('NaN', '-Infinity', -0)");
+        // A bare `-0` would be read as zero: negative zero is quoted, like the other floats
+        // SQL has no number for.
+        assert_eq!(sql, "('NaN', '-Infinity', '-0')");
     }
 }

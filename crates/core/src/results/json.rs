@@ -1,6 +1,86 @@
 //! JSON text: writing values as JSON, and re-indenting JSON for reading.
 
+use std::borrow::Cow;
+use std::collections::HashSet;
 use std::fmt::{self, Write};
+
+use crate::value::{Array, TimeZone, Value};
+
+/// Writes `value` as JSON. Numbers, booleans and `NULL` keep their JSON types, `json` and
+/// `jsonb` values are embedded as they are, and arrays become JSON arrays (nested for more
+/// dimensions, without their bounds), as PostgreSQL's `to_json` writes them. Everything else is
+/// a string of its text form, including the floats and numerics JSON has no number for (`NaN`,
+/// `Infinity`).
+pub(super) fn write_value<W: Write>(
+    out: &mut W,
+    value: &Value,
+    time_zone: &TimeZone,
+) -> fmt::Result {
+    match value {
+        Value::Null => out.write_str("null"),
+        Value::Bool(value) => out.write_str(if *value { "true" } else { "false" }),
+        Value::Int2(_) | Value::Int4(_) | Value::Int8(_) => value.write_text(out, time_zone),
+        Value::Numeric(number) if number.is_finite() => out.write_str(number.as_str()),
+        Value::Float4(number) if number.is_finite() => value.write_text(out, time_zone),
+        Value::Float8(number) if number.is_finite() => value.write_text(out, time_zone),
+        Value::Json(text) | Value::Jsonb(text) => out.write_str(text),
+        Value::Array(array) => write_array(out, array, time_zone),
+        other => write_string(out, &other.to_text(time_zone)),
+    }
+}
+
+/// An array as nested JSON arrays, one level per dimension.
+fn write_array<W: Write>(out: &mut W, array: &Array, time_zone: &TimeZone) -> fmt::Result {
+    fn level<W: Write>(
+        out: &mut W,
+        array: &Array,
+        dim: usize,
+        next: &mut usize,
+        time_zone: &TimeZone,
+    ) -> fmt::Result {
+        out.write_char('[')?;
+        let len = array.dims().get(dim).map_or(0, |dim| dim.len);
+        for i in 0..len {
+            if i != 0 {
+                out.write_str(", ")?;
+            }
+            if dim + 1 < array.dims().len() {
+                level(out, array, dim + 1, next, time_zone)?;
+            } else {
+                let element = array.elements().get(*next).unwrap_or(&Value::Null);
+                *next += 1;
+                write_value(out, element, time_zone)?;
+            }
+        }
+        out.write_char(']')
+    }
+    level(out, array, 0, &mut 0, time_zone)
+}
+
+/// The column names as JSON object keys: a name that comes again gets a number, `id_2`, `id_3`
+/// and so on, skipping names that are taken, so no member of a row's object is lost.
+pub(super) fn unique_keys<'a>(names: &[&'a str]) -> Vec<Cow<'a, str>> {
+    let names_given: HashSet<&str> = names.iter().copied().collect();
+    let mut used: HashSet<String> = HashSet::with_capacity(names.len());
+    let mut keys = Vec::with_capacity(names.len());
+    for &name in names {
+        if used.insert(name.to_owned()) {
+            keys.push(Cow::Borrowed(name));
+            continue;
+        }
+        let mut number = 2_u64;
+        let key = loop {
+            let candidate = format!("{name}_{number}");
+            if !names_given.contains(candidate.as_str()) && !used.contains(&candidate) {
+                break candidate;
+            }
+            number += 1;
+        };
+        used.insert(key.clone());
+        keys.push(Cow::Owned(key));
+    }
+    keys
+}
 
 /// Writes `text` as a JSON string, with quotes and the escapes RFC 8259 requires.
 pub(super) fn write_string<W: Write>(out: &mut W, text: &str) -> fmt::Result {

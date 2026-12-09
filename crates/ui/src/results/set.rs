@@ -274,6 +274,15 @@ impl ResultSet {
         self.rows.row(self.order.row(position, self.rows.len())?)
     }
 
+    /// The rows shown, as a snapshot to export away from the UI thread: the fetched rows, and
+    /// the buffer indexes of the rows shown, in the order shown.
+    pub fn shown_rows(&self) -> (RowBuffer, Vec<usize>) {
+        let positions = (0..self.shown())
+            .filter_map(|position| self.order.row(position, self.rows.len()))
+            .collect();
+        (self.rows.clone(), positions)
+    }
+
     /// The value in `cell`.
     pub fn value(&self, cell: Cell) -> Option<&Value> {
         self.shown_row(cell.row)?.value(cell.column)
@@ -589,5 +598,20 @@ mod tests {
 
         let empty = ResultSet::new(1, columns(&["x"]), 10);
         assert!(empty.copy_job(CopyFormat::Tsv).is_none());
+    }
+
+    #[test]
+    fn exports_take_the_rows_shown_in_shown_order() {
+        let mut set = set(100);
+        set.push(rows(0..12));
+        let (buffer, positions) = set.shown_rows();
+        assert_eq!(buffer.len(), 12);
+        assert_eq!(positions, (0..12).collect::<Vec<_>>());
+        set.cycle_sort(0);
+        set.cycle_sort(0);
+        set.set_filter("r1");
+        order_now(&mut set);
+        let (_, positions) = set.shown_rows();
+        assert_eq!(positions, [11, 10, 1]);
     }
 }

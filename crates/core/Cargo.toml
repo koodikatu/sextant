@@ -14,8 +14,12 @@ thiserror.workspace = true
 
 [dev-dependencies]
 criterion.workspace = true
+# An independent RFC 4180 parser, which CSV export is tested against.
+csv = "1"
 insta.workspace = true
 proptest.workspace = true
+# Checks that JSON export is valid JSON with the values it should have.
+serde_json.workspace = true
 
 [[bench]]
 name = "results"

@@ -21,6 +21,8 @@ use super::grid::{cell_id, row_id};
 use super::*;
 use crate::workspace::{Area, Workspace};
 
+mod export;
+
 /// What the scripted query has sent and been asked.
 #[derive(Default)]
 struct Feed {

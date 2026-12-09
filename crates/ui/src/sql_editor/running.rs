@@ -33,6 +33,7 @@ use super::SqlEditor;
 use super::run::{Observed, RunModel, ScriptEvents, StatementError, read_to_end};
 use crate::connections::{SessionState, manager};
 use crate::results::ResultsPanel;
+use crate::results::export::Rerun;
 use crate::safety::Stopped;
 use crate::t;
 use crate::theme::{ActiveTokens as _, scale};
@@ -524,6 +525,17 @@ impl SqlEditor {
                 let panel = workspace.update(cx, |workspace, cx| {
                     workspace.show_results(events, started.time_zone, window, cx)
                 });
+                // An export of all rows runs its statement again, on the same connection.
+                let executor = self.executor.clone();
+                let on = connection.clone();
+                let rerun: Rerun = Rc::new(move |script, cx| {
+                    executor
+                        .execute(&on, script, cx)
+                        .map(|started| started.events)
+                });
+                if let Some(shown) = panel.upgrade() {
+                    shown.update(cx, |panel, _| panel.set_rerun(script.clone(), rerun));
+                }
                 (Some((panel, held)), None)
             }
             // Not in a workspace: the editor reads the events itself.

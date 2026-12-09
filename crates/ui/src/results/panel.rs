@@ -1,17 +1,25 @@
 //! The results panel entity: reads a script's events, keeps a tab per result, and maps the
 //! grid commands onto the active result.
 
+use std::fs::File;
+use std::io::BufWriter;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use gpui_kit::base::input::Copy as InputCopy;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::notification::{Notification, NotificationType};
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::table::{DataTable, TableEvent, TableState};
-use gpui_kit::component::{ActiveTheme as _, FocusableExt as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{
+    ActiveTheme as _, FocusableExt as _, Sizable as _, WindowExt as _, h_flex, v_flex,
+};
 use gpui_kit::{
-    App, AppContext as _, ClipboardItem, Context, Entity, FocusHandle, Focusable,
+    App, AppContext as _, AsyncApp, ClipboardItem, Context, Entity, FocusHandle, Focusable,
     InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render, Role, ScrollStrategy,
     SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
     TestSupportExt as _, Window, div, font, prelude::FluentBuilder as _,
@@ -19,9 +27,14 @@ use gpui_kit::{
 use sextant_core::query::Column;
 use sextant_core::results::CopyFormat;
 use sextant_core::value::TimeZone;
-use sextant_pg::sql::Script;
+use sextant_pg::sql::safety::{only_reads, source_table};
+use sextant_pg::sql::{Script, StatementKind};
 use sextant_pg::{Completion, Event, Failure, Outcome, QueryError, Session};
 
+use super::export::{
+    self, ExportChoices, ExportDialog, ExportEnd, ExportFailure, ExportForm, ExportRequest,
+    ExportRows, ExportSource, Progress, Rerun, ResultInfo, file_stem_for_table,
+};
 use super::grid::ResultGrid;
 use super::selection::{Cell, Motion};
 use super::set::{FetchState, ResultSet};
@@ -71,6 +84,17 @@ struct Run {
     notices: usize,
 }
 
+/// An export that runs.
+struct ExportRun {
+    /// Tells its end apart from an earlier export's.
+    id: u64,
+    path: PathBuf,
+    /// How many rows it writes, when that is known: the rows shown.
+    total: Option<u64>,
+    progress: Rc<Progress>,
+    _task: Task<()>,
+}
+
 /// The results panel: one tab per result of the script it shows.
 pub struct ResultsPanel {
     focus_handle: FocusHandle,
@@ -81,6 +105,12 @@ pub struct ResultsPanel {
     char_width: Pixels,
     filter: Entity<InputState>,
     reader: Option<Task<()>>,
+    /// The script shown, and how to run its statements again, for exports of all rows.
+    rerun: Option<(Script, Rerun)>,
+    export: Option<ExportRun>,
+    export_choices: ExportChoices,
+    last_export: Option<(PathBuf, ExportEnd)>,
+    next_export: u64,
     _filter_events: Subscription,
 }
 
@@ -107,6 +137,11 @@ impl ResultsPanel {
             char_width,
             filter,
             reader: None,
+            rerun: None,
+            export: None,
+            export_choices: ExportChoices::default(),
+            last_export: None,
+            next_export: 0,
             _filter_events: filter_events,
         }
     }
@@ -130,8 +165,22 @@ impl ResultsPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let execution = session.execute(with_fetch_size(script, cx));
+        let execution = session.execute(with_fetch_size(script.clone(), cx));
         self.show(execution, session.time_zone(), window, cx);
+        let session = session.clone();
+        let rerun: Rerun = Rc::new(move |script, cx| {
+            let events: Box<dyn ScriptEvents> =
+                Box::new(session.execute(with_fetch_size(script, cx)));
+            Some(events)
+        });
+        self.set_rerun(script, rerun);
+    }
+
+    /// Lets an export of the results shown run their statement again, to export all its rows:
+    /// `script` is the script shown, and `rerun` runs one of its statements where it ran. A
+    /// new script shown forgets it.
+    pub fn set_rerun(&mut self, script: Script, rerun: Rerun) {
+        self.rerun = Some((script, rerun));
     }
 
     /// Shows the results of a script as they arrive, in place of what was shown. A script
@@ -147,6 +196,7 @@ impl ResultsPanel {
         self.stop(cx);
         self.tabs.clear();
         self.active = 0;
+        self.rerun = None;
         self.run = Some(Run {
             time_zone,
             cancel: events.canceler(),
@@ -565,6 +615,272 @@ impl ResultsPanel {
         viewer::open(&column, &value, &time_zone, window, cx);
     }
 
+    /// What the export dialog needs to know about the result shown.
+    pub fn export_info(&self, cx: &App) -> Option<ResultInfo> {
+        let set = self.active_tab()?.table.read(cx).delegate().set();
+        let sql = self.statement_sql(set.statement());
+        Some(ResultInfo {
+            shown: set.shown(),
+            filtered: set.filter().is_some(),
+            complete: matches!(set.fetch_state(), FetchState::Complete { .. }),
+            open: set.fetch_state().is_open(),
+            can_rerun: sql.is_some_and(only_reads),
+            table: sql.and_then(source_table),
+        })
+    }
+
+    /// The SQL of the statement at `statement` in the script shown, if it can run on its own.
+    fn statement_sql(&self, statement: usize) -> Option<&str> {
+        let (script, _) = self.rerun.as_ref()?;
+        let found = script.statements().get(statement)?;
+        (found.kind == StatementKind::Sql).then(|| script.sql(found))
+    }
+
+    /// Opens the export dialog for the result shown. When there is no result, or an export
+    /// runs, a notification says so instead.
+    pub fn open_export(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<ExportDialog>> {
+        let refusal = if self.export.is_some() {
+            Some(crate::t!(cx, "results-export-busy"))
+        } else if self.active_tab().is_none() {
+            Some(crate::t!(cx, "results-export-nothing"))
+        } else {
+            None
+        };
+        if let Some(message) = refusal {
+            window.push_notification(
+                Notification::new()
+                    .with_type(NotificationType::Info)
+                    .message(message),
+                cx,
+            );
+            return None;
+        }
+        let info = self.export_info(cx)?;
+        let stem = match info.table.as_deref() {
+            Some(table) => file_stem_for_table(table),
+            None => crate::t!(cx, "results-export-file-name").to_string(),
+        };
+        let home = std::env::home_dir();
+        let form = ExportForm::new(info, &self.export_choices, &stem, home.as_deref());
+        Some(export::open_dialog(cx.weak_entity(), form, window, cx))
+    }
+
+    /// The export choices the next export dialog starts from.
+    pub fn export_choices(&self) -> &ExportChoices {
+        &self.export_choices
+    }
+
+    /// Remembers the choices of an export, for the next export dialog.
+    pub fn remember_export_choices(&mut self, choices: ExportChoices) {
+        self.export_choices = choices;
+    }
+
+    /// Starts exporting the result shown, as `request` says, and returns whether it started:
+    /// not while another export runs or when no result is shown. To export all rows, the
+    /// statement runs again, once the script shown is canceled if it still runs, so the session
+    /// is free for it; it doesn't start when its connection is closed, or when the statement
+    /// may change data.
+    pub fn start_export(
+        &mut self,
+        request: ExportRequest,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.export.is_some() {
+            return false;
+        }
+        let Some((statement, time_zone, shown)) = self.read_active(cx, |grid| {
+            (
+                grid.set().statement(),
+                grid.display().time_zone().clone(),
+                grid.set().shown_rows(),
+            )
+        }) else {
+            return false;
+        };
+        let (source, total) = match request.rows {
+            ExportRows::Fetched => {
+                let (rows, positions) = shown;
+                let total = positions.len() as u64;
+                (ExportSource::Fetched { rows, positions }, Some(total))
+            }
+            ExportRows::All => {
+                let Some(sql) = self
+                    .statement_sql(statement)
+                    .filter(|sql| only_reads(sql))
+                    .map(str::to_owned)
+                else {
+                    return false;
+                };
+                let Some(rerun) = self.rerun.as_ref().map(|(_, rerun)| rerun.clone()) else {
+                    return false;
+                };
+                if self.is_running() {
+                    self.cancel(window, cx);
+                }
+                let Some(events) = rerun(Script::new(sql), cx) else {
+                    window.push_notification(
+                        Notification::new()
+                            .with_type(NotificationType::Error)
+                            .message(crate::t!(
+                                cx,
+                                "results-export-failed",
+                                reason = error_text(&QueryError::ConnectionLost, cx).to_string()
+                            )),
+                        cx,
+                    );
+                    return false;
+                };
+                (ExportSource::Query(events), None)
+            }
+        };
+        self.next_export += 1;
+        let id = self.next_export;
+        let progress = Rc::new(Progress::default());
+        let path = request.path.clone();
+        let format = request.format;
+        let task = cx.spawn_in(window, {
+            let progress = progress.clone();
+            let path = path.clone();
+            async move |this, cx| {
+                // Only a file the export created is removed when it fails: never one that
+                // was there and could not be opened.
+                let created = Arc::new(AtomicBool::new(false));
+                let open = {
+                    let (path, created) = (path.clone(), created.clone());
+                    move || {
+                        let file = File::create(&path)?;
+                        created.store(true, Ordering::Relaxed);
+                        Ok(BufWriter::new(file))
+                    }
+                };
+                let weak = this.clone();
+                let notify = move |cx: &mut AsyncApp| {
+                    weak.update(cx, |_, cx| cx.notify()).ok();
+                };
+                let end =
+                    export::run(source, format, time_zone, open, &progress, &notify, cx).await;
+                if !matches!(end, ExportEnd::Done { .. }) && created.load(Ordering::Relaxed) {
+                    // A partial file is of no use.
+                    let path = path.clone();
+                    cx.background_spawn(async move {
+                        if let Err(error) = std::fs::remove_file(&path) {
+                            tracing::warn!(%error, "could not remove a canceled export's file");
+                        }
+                    })
+                    .await;
+                }
+                this.update_in(cx, |this, window, cx| {
+                    this.finish_export(id, end, window, cx)
+                })
+                .ok();
+            }
+        });
+        self.export = Some(ExportRun {
+            id,
+            path,
+            total,
+            progress,
+            _task: task,
+        });
+        cx.notify();
+        true
+    }
+
+    fn finish_export(
+        &mut self,
+        id: u64,
+        end: ExportEnd,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(run) = self.export.take_if(|run| run.id == id) else {
+            return;
+        };
+        let file = run
+            .path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let note = match &end {
+            ExportEnd::Done { rows } => {
+                let folder = run.path.clone();
+                Notification::new()
+                    .with_type(NotificationType::Success)
+                    .message(crate::t!(
+                        cx,
+                        "results-export-done",
+                        rows = *rows,
+                        file = file
+                    ))
+                    .action(move |_, _, cx| {
+                        let folder = folder.clone();
+                        Button::new("results-export-show")
+                            .label(crate::t!(cx, "results-export-show-in-folder"))
+                            .on_click(move |_, _, cx| cx.reveal_path(&folder))
+                    })
+            }
+            ExportEnd::Canceled => Notification::new()
+                .with_type(NotificationType::Info)
+                .message(crate::t!(cx, "results-export-canceled")),
+            ExportEnd::Failed(failure) => Notification::new()
+                .with_type(NotificationType::Error)
+                .message(crate::t!(
+                    cx,
+                    "results-export-failed",
+                    reason = export_failure_text(failure, cx).to_string()
+                )),
+        };
+        window.push_notification(note, cx);
+        self.last_export = Some((run.path, end));
+        cx.notify();
+    }
+
+    /// Cancels the running export. The partly written file is removed. Returns whether there
+    /// was one to cancel.
+    pub fn cancel_export(&mut self, cx: &mut Context<Self>) -> bool {
+        match &self.export {
+            Some(run) if !run.progress.is_canceled() => {
+                run.progress.cancel();
+                cx.notify();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether an export runs.
+    pub fn is_exporting(&self) -> bool {
+        self.export.is_some()
+    }
+
+    /// The file of the last export that ended, and how it ended.
+    pub fn last_export(&self) -> Option<(&Path, &ExportEnd)> {
+        self.last_export
+            .as_ref()
+            .map(|(path, end)| (path.as_path(), end))
+    }
+
+    /// The running export's progress in words, for the header.
+    pub fn export_status(&self, cx: &App) -> Option<SharedString> {
+        let run = self.export.as_ref()?;
+        let rows = run.progress.written();
+        Some(if run.progress.is_canceled() {
+            crate::t!(cx, "results-export-canceling")
+        } else {
+            match run.total {
+                Some(total) => {
+                    crate::t!(cx, "results-export-progress-of", rows = rows, total = total)
+                }
+                None => crate::t!(cx, "results-export-progress", rows = rows),
+            }
+        })
+    }
+
     /// Cycles the sort of the cursor's column: ascending, descending, unsorted.
     pub fn sort_by_cursor_column(&mut self, cx: &mut Context<Self>) {
         let Some(tab) = self.active_tab() else {
@@ -752,6 +1068,15 @@ fn duration_text(duration: Duration, cx: &App) -> SharedString {
     }
 }
 
+/// Why an export failed, in words.
+fn export_failure_text(failure: &ExportFailure, cx: &App) -> SharedString {
+    match failure {
+        ExportFailure::Write(reason) => reason.clone().into(),
+        ExportFailure::Query(error) => error_text(error, cx),
+        ExportFailure::NoResult => crate::t!(cx, "results-export-no-result"),
+    }
+}
+
 /// A query error in words. The server's own message is shown as it is.
 fn error_text(error: &QueryError, cx: &App) -> SharedString {
     match error {
@@ -777,6 +1102,7 @@ impl Render for ResultsPanel {
         let running = self.is_running();
         let paused = self.is_paused();
         let has_results = !self.tabs.is_empty();
+        let export_status = self.export_status(cx);
 
         let header = h_flex()
             .flex_none()
@@ -813,6 +1139,29 @@ impl Render for ResultsPanel {
                     .text_ellipsis()
                     .child(status),
             )
+            .when_some(export_status, |header, export_status| {
+                header
+                    .child(
+                        div()
+                            .id("results-export-status")
+                            .test_support()
+                            .role(Role::Status)
+                            .aria_label(export_status.clone())
+                            .flex_none()
+                            .whitespace_nowrap()
+                            .child(export_status),
+                    )
+                    .child(
+                        Button::new("results-export-stop")
+                            .label(crate::t!(cx, "results-export-stop"))
+                            .small()
+                            .ghost()
+                            .tab_stop(false)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.cancel_export(cx);
+                            })),
+                    )
+            })
             .when(paused, |header| {
                 header.child(
                     Button::new("results-fetch-more")
@@ -999,7 +1348,7 @@ impl Render for ResultsPanel {
                         this.fetch_more(window, cx);
                     }))
                     .on_action(cx.listener(|this, _: &CancelQuery, window, cx| {
-                        if !this.cancel(window, cx) {
+                        if !this.cancel(window, cx) && !this.cancel_export(cx) {
                             cx.propagate();
                         }
                     }))
