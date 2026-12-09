@@ -33,6 +33,7 @@ use gpui_kit::{
     Stateful, Subscription, Task, TestSupportExt as _, WeakEntity, Window, actions, div,
     prelude::*,
 };
+use jiff::tz::TimeZone;
 use std::collections::HashMap;
 
 use sextant_core::APP_NAME;
@@ -49,9 +50,9 @@ use crate::connections::{
 };
 use crate::keymap::{OpenKeyboardShortcuts, ShortcutsView};
 use crate::palette::CommandPalette;
-use crate::results::ResultsPanel;
+use crate::results::{ResultsPanel, ScriptEvents};
 use crate::settings::{self, OpenSettings, SettingsView};
-use crate::sql_editor::{NewSqlEditor, OpenSqlFile};
+use crate::sql_editor::{NewSqlEditor, OpenSqlFile, SqlEditor};
 use crate::theme::{ActiveTokens as _, scale};
 
 /// The key context of the workspace. Its bindings apply wherever focus is in the main window.
@@ -446,6 +447,23 @@ impl Workspace {
     /// The results panel, which shows what a script returns.
     pub fn results(&self) -> &Entity<ResultsPanel> {
         &self.results
+    }
+
+    /// Shows the results of a script in the results panel, in place of what it showed, and
+    /// shows the panel if it is hidden. Focus stays where it is, so typing goes on in the
+    /// editor that ran the script. Returns the panel.
+    pub fn show_results(
+        &mut self,
+        events: impl ScriptEvents,
+        time_zone: TimeZone,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> WeakEntity<ResultsPanel> {
+        self.results_visible = true;
+        self.results
+            .update(cx, |panel, cx| panel.show(events, time_zone, window, cx));
+        cx.notify();
+        self.results.downgrade()
     }
 
     /// The command palette, while it is open or closing.
@@ -987,8 +1005,15 @@ impl Workspace {
         let here =
             |origin: &Option<gpui_kit::AnyWindowHandle>| *origin == Some(window.window_handle());
         match event {
+            // An editor that runs a statement opens its connection itself, and keeps focus:
+            // the connection's tab doesn't open over it.
             ManagerEvent::Opened { id, origin } if here(origin) => {
-                self.open_connection_tab(id.clone(), window, cx);
+                let waiting = self
+                    .tabs_of::<SqlEditor>()
+                    .any(|editor| editor.read(cx).is_waiting_for(id));
+                if !waiting {
+                    self.open_connection_tab(id.clone(), window, cx);
+                }
             }
             ManagerEvent::PasswordNeeded { id, origin } if here(origin) => {
                 connections::open_password_prompt(id.clone(), window, cx);
