@@ -109,6 +109,7 @@ pub fn open_main_window(
     cx: &mut App,
 ) -> Task<gpui_kit::Result<(AnyWindowHandle, Entity<RootView>)>> {
     let options = main_window_options(cx);
+    tracing::info!("opening the main window");
     gpui_kit::open_window(options, cx, |window, cx| {
         theme::follow_system(window, cx);
         cx.new(|cx| RootView::new(window, cx))

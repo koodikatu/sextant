@@ -12,6 +12,7 @@ sextant-core.workspace = true
 sextant-pg.workspace = true
 sextant-store.workspace = true
 gpui-kit.workspace = true
+tracing.workspace = true
 
 [dev-dependencies]
 gpui-kit = { workspace = true, features = ["test-support"] }

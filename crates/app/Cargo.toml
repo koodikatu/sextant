@@ -15,6 +15,13 @@ path = "src/main.rs"
 sextant-core.workspace = true
 sextant-ui.workspace = true
 gpui-kit.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+tracing-appender.workspace = true
+
+[dev-dependencies]
+sextant-pg.workspace = true
+tempfile = "3"
 
 [lints]
 workspace = true

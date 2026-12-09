@@ -2,6 +2,8 @@
 //!
 //! This crate performs no I/O and knows nothing about the UI or the database driver.
 
+pub mod secret;
+
 /// The product name, shown in window titles, menus and the About dialog.
 ///
 /// This is the only place the name is defined: use this constant everywhere else.
