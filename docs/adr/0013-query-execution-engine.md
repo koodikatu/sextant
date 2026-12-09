@@ -1,4 +1,4 @@
-# ADR 0012: Query execution engine: client-side splitting, streaming through bounded channels
+# ADR 0013: Query execution engine: client-side splitting, streaming through bounded channels
 
 - Status: accepted
 - Date: 2026-12-09

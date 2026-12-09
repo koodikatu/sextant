@@ -7,7 +7,7 @@ use std::task::Poll;
 use std::time::Duration;
 
 use jiff::tz::TimeZone;
-use tokio::sync::{Mutex, MutexGuard, mpsc, oneshot, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio_postgres::{AsyncMessage, CancelToken, Client, SimpleQueryMessage, Socket};
 
 use crate::connect::{ConnectParams, TargetSession, connection_attempt};
@@ -126,7 +126,9 @@ struct SessionInner {
     settle: mpsc::UnboundedSender<oneshot::Sender<()>>,
     /// Where the connection task sends the server's notices, while someone listens.
     notices: Arc<NoticeListener>,
-    turn: Mutex<()>,
+    /// Done when the operation started last has finished: the end of the queue of operations
+    /// waiting for their turn.
+    queue: std::sync::Mutex<Option<oneshot::Receiver<()>>>,
     runtime: RuntimeHandle,
     cancel_timeout: Duration,
 }
@@ -240,21 +242,27 @@ impl Session {
         let control = self.control();
         let task_control = control.clone();
         let session = self.clone();
+        let place = self.queue();
         operation::spawn_controlled(
             &self.inner.runtime,
             control,
-            async move { session.perform(&task_control, work).await },
+            async move { session.perform(&task_control, place, work).await },
             query_interrupted,
         )
     }
 
-    async fn perform<T, E, F, Fut>(&self, control: &Control, work: F) -> Result<T, QueryError>
+    async fn perform<T, E, F, Fut>(
+        &self,
+        control: &Control,
+        place: Place,
+        work: F,
+    ) -> Result<T, QueryError>
     where
         F: FnOnce(Arc<Client>) -> Fut,
         Fut: Future<Output = Result<T, E>>,
         E: WorkError,
     {
-        let turn = self.begin(control).await?;
+        let turn = self.begin(control, place).await?;
         let result = work(self.inner.client.clone()).await;
         self.end(control, turn).await;
         result.map_err(|err| err.into_query_error(control.is_canceled()))
@@ -280,14 +288,41 @@ impl Session {
         &self.inner.client
     }
 
+    /// A place at the end of the queue of operations, for an operation being started. Taken
+    /// when the operation starts, not when its task first runs, so operations run in the order
+    /// they were started.
+    pub(crate) fn queue(&self) -> Place {
+        let (done, next) = oneshot::channel();
+        let mut queue = self
+            .inner
+            .queue
+            .lock()
+            // An `Option` is always consistent: nothing to repair after a panic.
+            .unwrap_or_else(PoisonError::into_inner);
+        Place {
+            previous: queue.replace(next),
+            done,
+        }
+    }
+
     /// Waits for the operation's turn and marks it running. Fails if it is canceled first, or
     /// if the session's connection is gone.
-    pub(crate) async fn begin(&self, control: &Control) -> Result<MutexGuard<'_, ()>, QueryError> {
-        let turn = tokio::select! {
+    pub(crate) async fn begin(&self, control: &Control, place: Place) -> Result<Turn, QueryError> {
+        let Place { mut previous, done } = place;
+        let waited = tokio::select! {
             biased;
-            () = control.canceled() => return Err(QueryError::Canceled),
-            turn = self.inner.turn.lock() => turn,
+            () = control.canceled() => false,
+            () = after(previous.as_mut()) => true,
         };
+        if !waited {
+            // The operations after this one still wait for the ones before it.
+            self.inner.runtime.tokio().spawn(async move {
+                after(previous.as_mut()).await;
+                drop(done);
+            });
+            return Err(QueryError::Canceled);
+        }
+        let turn = Turn { _done: done };
         if !control.start() {
             return Err(QueryError::Canceled);
         }
@@ -299,7 +334,7 @@ impl Session {
     }
 
     /// Ends an operation that [`Session::begin`] started, and passes the turn on.
-    pub(crate) async fn end(&self, control: &Control, turn: MutexGuard<'_, ()>) {
+    pub(crate) async fn end(&self, control: &Control, turn: Turn) {
         self.settled().await;
         if let Some(request) = control.finish() {
             // Hold the turn until the server has the cancel request, so it can't hit the
@@ -318,6 +353,26 @@ impl Session {
             receiver,
             listener: self.inner.notices.clone(),
         }
+    }
+}
+
+/// An operation's place in the queue of a session's operations.
+pub(crate) struct Place {
+    /// Done when the operation before this one has finished; `None` for the first.
+    previous: Option<oneshot::Receiver<()>>,
+    /// Dropped when this operation has finished.
+    done: oneshot::Sender<()>,
+}
+
+/// An operation's turn on its session. Dropping it lets the next operation run.
+pub(crate) struct Turn {
+    _done: oneshot::Sender<()>,
+}
+
+/// Resolves when the operation before has finished: it dropped its end of the channel.
+async fn after(previous: Option<&mut oneshot::Receiver<()>>) {
+    if let Some(previous) = previous {
+        let _ = previous.await;
     }
 }
 
@@ -540,7 +595,7 @@ async fn open_once(
             time_zone,
             settle,
             notices,
-            turn: Mutex::new(()),
+            queue: std::sync::Mutex::new(None),
             runtime: runtime.clone(),
             cancel_timeout: params.connect_timeout.unwrap_or(CANCEL_TIMEOUT),
         }),

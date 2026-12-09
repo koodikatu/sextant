@@ -11,7 +11,7 @@
 //! channel, then the execution's event channel, which holds a few batches. When the UI stops
 //! reading, the engine stops reading the driver, the driver stops reading the socket, and the
 //! server waits until there is room. So a result of any size takes a few megabytes at most,
-//! and the first rows are passed on as soon as they arrive. See ADR 0012.
+//! and the first rows are passed on as soon as they arrive. See ADR 0013.
 //!
 //! # Cancelling
 //!
@@ -34,7 +34,7 @@ use tokio_postgres::types::{ToSql, Type};
 
 use crate::error::{Notice, QueryError};
 use crate::operation::{CancelHandle, Control};
-use crate::session::{Notices, Session};
+use crate::session::{Notices, Place, Session};
 use crate::sql::{Script, Statement, StatementKind};
 use crate::value::RowDecoder;
 
@@ -192,9 +192,12 @@ impl Session {
         let (sender, events) = mpsc::channel(EVENT_CAPACITY);
         let session = self.clone();
         let task_control = control.clone();
+        let place = self.queue();
         self.runtime().tokio().spawn(async move {
             let events = Events { sender };
-            let outcome = session.run_script(&task_control, &script, &events).await;
+            let outcome = session
+                .run_script(&task_control, place, &script, &events)
+                .await;
             events.send(Event::Ended(outcome)).await;
         });
         Execution {
@@ -204,8 +207,14 @@ impl Session {
         }
     }
 
-    async fn run_script(&self, control: &Control, script: &Script, events: &Events) -> Outcome {
-        let turn = match self.begin(control).await {
+    async fn run_script(
+        &self,
+        control: &Control,
+        place: Place,
+        script: &Script,
+        events: &Events,
+    ) -> Outcome {
+        let turn = match self.begin(control, place).await {
             Ok(turn) => turn,
             Err(QueryError::Canceled) => return Outcome::Canceled,
             Err(err) => return Outcome::Interrupted(err),

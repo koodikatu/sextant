@@ -731,3 +731,37 @@ async fn a_stopped_runtime_ends_the_script_as_interrupted() {
         .execute("SELECT pg_terminate_backend($1)", &[&pid])
         .await;
 }
+
+#[tokio::test]
+async fn operations_run_in_the_order_they_were_started() {
+    const COUNT: usize = 40;
+    let db = TestDatabase::create().await.unwrap();
+    let (_runtime, connection) = connect(&db).await.unwrap();
+    let user = connection.user();
+    run(user, "CREATE TABLE started (id serial, n int)").await;
+
+    // Scripts and plain queries alike, started without waiting for each other.
+    let mut scripts = Vec::new();
+    let mut queries = Vec::new();
+    for n in 0..COUNT {
+        let sql = format!("INSERT INTO started (n) VALUES ({n})");
+        if n % 2 == 0 {
+            scripts.push(user.execute(Script::new(sql)));
+        } else {
+            queries.push(user.query_text(sql));
+        }
+    }
+    for script in scripts {
+        events(script).await;
+    }
+    for query in queries {
+        query.await.unwrap();
+    }
+
+    let events = run(user, "SELECT n FROM started ORDER BY id").await;
+    let order: Vec<usize> = rows_of(&events, 0)
+        .iter()
+        .map(|row| row[0].parse().unwrap())
+        .collect();
+    assert_eq!(order, (0..COUNT).collect::<Vec<_>>());
+}
