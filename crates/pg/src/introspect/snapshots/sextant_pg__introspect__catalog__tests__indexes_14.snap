@@ -1,0 +1,17 @@
+---
+source: crates/pg/src/introspect/catalog.rs
+expression: "Catalog::new(version).sql(Query::Indexes)"
+---
+SELECT ic.oid, ic.relname::text, am.amname::text, i.indisunique, i.indisprimary, i.indisvalid,
+       false,
+       ARRAY(SELECT pg_get_indexdef(i.indexrelid, k, true)
+             FROM generate_series(1, i.indnkeyatts::int4) AS k ORDER BY k),
+       ARRAY(SELECT pg_get_indexdef(i.indexrelid, k, true)
+             FROM generate_series(i.indnkeyatts::int4 + 1, i.indnatts::int4) AS k ORDER BY k),
+       pg_get_expr(i.indpred, i.indrelid, true), pg_get_indexdef(i.indexrelid),
+       obj_description(ic.oid, 'pg_class')
+FROM pg_index i
+JOIN pg_class ic ON ic.oid = i.indexrelid
+JOIN pg_am am ON am.oid = ic.relam
+WHERE i.indrelid = $1
+ORDER BY ic.relname, ic.oid

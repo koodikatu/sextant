@@ -1,0 +1,12 @@
+---
+source: crates/pg/src/introspect/catalog.rs
+expression: catalog.sql(query)
+---
+SELECT c.oid, c.relname::text, pg_get_userbyid(c.relowner)::text,
+       obj_description(c.oid, 'pg_class'), c.relispopulated
+FROM pg_class c
+WHERE c.relnamespace = $1
+  AND c.relkind IN ('m')
+  AND (c.relname, c.oid) > ($2, $3)
+ORDER BY c.relname, c.oid
+LIMIT $4

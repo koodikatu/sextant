@@ -1,0 +1,110 @@
+---
+source: crates/pg/tests/pg_introspect.rs
+expression: "render_schema(&introspector, &shop).await.unwrap()"
+---
+schema shop owner=postgres system=false comment=A synthetic shop
+  table customers Ordinary Permanent partition=false owner=postgres comment=People who buy things
+    column 1 id: integer NOT NULL identity=Always comment=-
+    column 2 email: text NOT NULL collation=C comment=Where receipts go
+    column 3 name: text NOT NULL DEFAULT 'anonymous'::text comment=-
+    column 4 mood: shop.mood comment=-
+    column 5 address: shop.address comment=-
+    index customers_email_key btree unique=true primary=false valid=true nulls_not_distinct=false keys=["email"] include=[] where=- comment=-
+      CREATE UNIQUE INDEX customers_email_key ON shop.customers USING btree (email)
+    index customers_pkey btree unique=true primary=true valid=true nulls_not_distinct=false keys=["id"] include=[] where=- comment=-
+      CREATE UNIQUE INDEX customers_pkey ON shop.customers USING btree (id)
+    constraint customers_email_key Unique columns=["email"] deferrable=false deferred=false validated=true enforced=true comment=-
+      UNIQUE (email)
+    constraint customers_pkey PrimaryKey columns=["id"] deferrable=false deferred=false validated=true enforced=true comment=-
+      PRIMARY KEY (id)
+  table event_notes Ordinary Permanent partition=false owner=postgres comment=-
+    column 1 event_id: bigint comment=-
+    column 2 event_at: date comment=-
+    column 3 note: text comment=-
+    constraint event_notes_event_id_event_at_fkey ForeignKey columns=["event_id", "event_at"] deferrable=false deferred=false validated=true enforced=true comment=-
+      FOREIGN KEY (event_id, event_at) REFERENCES shop.events(id, at) MATCH FULL
+      references shop.events ["id", "at"] on update NoAction on delete NoAction match Full
+  table events Partitioned Permanent partition=false owner=postgres comment=-
+    column 1 id: bigint NOT NULL comment=-
+    column 2 at: date NOT NULL comment=-
+    index events_pkey btree unique=true primary=true valid=true nulls_not_distinct=false keys=["id", "at"] include=[] where=- comment=-
+      CREATE UNIQUE INDEX events_pkey ON ONLY shop.events USING btree (id, at)
+    constraint events_pkey PrimaryKey columns=["id", "at"] deferrable=false deferred=false validated=true enforced=true comment=-
+      PRIMARY KEY (id, at)
+  table events_2026 Ordinary Permanent partition=true owner=postgres comment=-
+    column 1 id: bigint NOT NULL comment=-
+    column 2 at: date NOT NULL comment=-
+    index events_2026_pkey btree unique=true primary=true valid=true nulls_not_distinct=false keys=["id", "at"] include=[] where=- comment=-
+      CREATE UNIQUE INDEX events_2026_pkey ON shop.events_2026 USING btree (id, at)
+    constraint events_2026_pkey PrimaryKey columns=["id", "at"] deferrable=false deferred=false validated=true enforced=true comment=-
+      PRIMARY KEY (id, at)
+  table orders Ordinary Permanent partition=false owner=postgres comment=-
+    column 1 id: bigint NOT NULL identity=ByDefault comment=-
+    column 2 customer_id: integer NOT NULL comment=-
+    column 3 product_id: bigint comment=-
+    column 4 during: tstzrange comment=-
+    column 5 quantity: integer NOT NULL comment=-
+    index orders_no_overlap gist unique=false primary=false valid=true nulls_not_distinct=false keys=["during"] include=[] where=- comment=-
+      CREATE INDEX orders_no_overlap ON shop.orders USING gist (during)
+    index orders_pkey btree unique=true primary=true valid=true nulls_not_distinct=false keys=["id"] include=[] where=- comment=-
+      CREATE UNIQUE INDEX orders_pkey ON shop.orders USING btree (id)
+    constraint orders_customer_id_fkey ForeignKey columns=["customer_id"] deferrable=true deferred=true validated=true enforced=true comment=-
+      FOREIGN KEY (customer_id) REFERENCES shop.customers(id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED
+      references shop.customers ["id"] on update NoAction on delete Cascade match Simple
+    constraint orders_no_overlap Exclusion columns=["during"] deferrable=false deferred=false validated=true enforced=true comment=-
+      EXCLUDE USING gist (during WITH &&)
+    constraint orders_pkey PrimaryKey columns=["id"] deferrable=false deferred=false validated=true enforced=true comment=-
+      PRIMARY KEY (id)
+    constraint orders_product_id_fkey ForeignKey columns=["product_id"] deferrable=false deferred=false validated=true enforced=true comment=-
+      FOREIGN KEY (product_id) REFERENCES shop.products(id) ON UPDATE RESTRICT ON DELETE SET NULL
+      references shop.products ["id"] on update Restrict on delete SetNull match Simple
+    constraint orders_quantity_check Check columns=["quantity"] deferrable=false deferred=false validated=true enforced=true comment=At least one
+      CHECK (quantity > 0)
+  table products Ordinary Permanent partition=false owner=postgres comment=-
+    column 1 id: bigint NOT NULL DEFAULT nextval('shop.products_id_seq'::regclass) comment=-
+    column 2 sku: character varying(20) NOT NULL comment=-
+    column 3 price: shop.price comment=-
+    column 4 net: numeric generated=Stored(price::numeric * 0.8) comment=-
+    column 5 tags: text[] comment=-
+    index products_lower_sku_idx btree unique=false primary=false valid=true nulls_not_distinct=false keys=["lower(sku::text)"] include=["price"] where=price::numeric > 0::numeric comment=-
+      CREATE INDEX products_lower_sku_idx ON shop.products USING btree (lower((sku)::text)) INCLUDE (price) WHERE ((price)::numeric > (0)::numeric)
+    index products_pkey btree unique=true primary=true valid=true nulls_not_distinct=false keys=["id"] include=[] where=- comment=-
+      CREATE UNIQUE INDEX products_pkey ON shop.products USING btree (id)
+    index products_sku_key btree unique=true primary=false valid=true nulls_not_distinct=true keys=["sku"] include=[] where=- comment=-
+      CREATE UNIQUE INDEX products_sku_key ON shop.products USING btree (sku) NULLS NOT DISTINCT
+    index products_tags_idx gin unique=false primary=false valid=true nulls_not_distinct=false keys=["tags"] include=[] where=- comment=For tag search
+      CREATE INDEX products_tags_idx ON shop.products USING gin (tags)
+    constraint products_pkey PrimaryKey columns=["id"] deferrable=false deferred=false validated=true enforced=true comment=-
+      PRIMARY KEY (id)
+    constraint products_sku_check Check columns=["sku"] deferrable=false deferred=false validated=false enforced=true comment=-
+      CHECK (sku::text <> ''::text) NOT VALID
+    constraint products_sku_key Unique columns=["sku"] deferrable=false deferred=false validated=true enforced=true comment=-
+      UNIQUE NULLS NOT DISTINCT (sku)
+  table scratch Ordinary Unlogged partition=false owner=postgres comment=-
+    column 1 x: integer comment=-
+  table supplier_stock Foreign Permanent partition=false owner=postgres comment=-
+    column 1 sku: text comment=-
+    column 2 quantity: integer comment=-
+  view big_orders owner=postgres comment=Orders worth a call
+    column 1 id: bigint comment=-
+    column 2 quantity: integer comment=-
+  materialized view order_counts populated=false owner=postgres comment=-
+    column 1 customer_id: integer comment=-
+    column 2 orders: bigint comment=-
+    index order_counts_customer_idx btree unique=true primary=false valid=true nulls_not_distinct=false keys=["customer_id"] include=[] where=- comment=-
+      CREATE UNIQUE INDEX order_counts_customer_idx ON shop.order_counts USING btree (customer_id)
+  sequence customers_id_seq integer start=1 increment=1 min=1 max=2147483647 cache=1 cycles=false owned_by=shop.customers.id owner=postgres comment=-
+  sequence invoice_numbers integer start=1000 increment=10 min=1000 max=9999 cache=5 cycles=true owned_by=- owner=postgres comment=Printed on invoices
+  sequence orders_id_seq bigint start=1 increment=1 min=1 max=9223372036854775807 cache=1 cycles=false owned_by=shop.orders.id owner=postgres comment=-
+  sequence products_id_seq bigint start=1 increment=1 min=1 max=9223372036854775807 cache=1 cycles=false owned_by=shop.products.id owner=postgres comment=-
+  function add(a integer, b integer) -> integer Function sql Immutable security_definer=false owner=postgres comment=Adds integers
+  function add(a numeric, b numeric) -> numeric Function sql Immutable security_definer=false owner=postgres comment=-
+  function archive(IN before date) -> - Procedure plpgsql Volatile security_definer=false owner=postgres comment=-
+  function orders_since(since integer) -> SETOF shop.orders Function sql Stable security_definer=true owner=postgres comment=-
+  function total(integer) -> integer Aggregate internal Immutable security_definer=false owner=postgres comment=-
+  type address Composite owner=postgres comment=A postal address
+    column 1 street: text comment=-
+    column 2 city: text comment=-
+  type mood Enum { labels: ["sad", "ok", "happy"] } owner=postgres comment=-
+  type price Domain(Domain { base_type: "numeric(10,2)", not_null: true, default: Some("0"), checks: ["CHECK (VALUE >= 0::numeric)"] }) owner=postgres comment=-
+  type price_range Range { subtype: "numeric" } owner=postgres comment=-
