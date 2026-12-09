@@ -163,6 +163,38 @@ async fn every_sslmode_against_a_server_with_tls() {
     }
 }
 
+/// A server that offers only the hybrid post-quantum key exchange X25519MLKEM768 refuses any
+/// client that doesn't negotiate it, so every session starting proves Sextant negotiated it.
+/// Only PostgreSQL 18 and later can offer the group (`ssl_groups`).
+#[tokio::test]
+async fn post_quantum_key_exchange_with_a_server_that_offers_only_that() {
+    let major = test_support::version().unwrap();
+    if major < test_support::POST_QUANTUM_MIN_VERSION {
+        return;
+    }
+    let server = TestServer::start_tls_post_quantum_only(major)
+        .await
+        .unwrap();
+    let db = server.server().create_database().await.unwrap();
+    let runtime = Runtime::new().unwrap();
+
+    for (mode, verification) in [
+        (SslMode::Prefer, Verification::None),
+        (SslMode::Require, Verification::None),
+        (SslMode::VerifyFull, Verification::Full),
+    ] {
+        let connection = runtime
+            .connect(params(&server, &db, None, mode))
+            .await
+            .unwrap_or_else(|err| panic!("{mode}: {err:?}"));
+        assert_eq!(
+            encryption_seen(&connection).await.unwrap(),
+            everywhere(Encryption::Tls(verification)),
+            "{mode}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn the_server_certificate_is_checked() {
     let (server, db) = start().await.unwrap();

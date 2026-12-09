@@ -205,6 +205,8 @@ async fn generated_numbers_match_the_servers_text() {
     assert_eq!(rows.len(), 20000);
     assert_eq!(texts.len(), 20000);
     let decoder = RowDecoder::new(rows[0].columns());
+    // The driver binds every column in binary, so that is how they arrive (see #55).
+    assert_eq!(decoder.formats(), [Format::Binary; 3]);
     for (row, text) in rows.iter().zip(&texts) {
         let values: Vec<_> = decoder
             .decode(row)

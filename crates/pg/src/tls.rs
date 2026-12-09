@@ -326,18 +326,14 @@ pub(crate) fn plan(
     })
 }
 
-/// The cryptography behind TLS: *ring*.
+/// The cryptography behind TLS: aws-lc-rs (ADR 0012).
 ///
-/// rustls deprecated its *ring* provider because it has no post-quantum key exchange; its
-/// alternative, aws-lc-rs, compiles a large C library and carries the OpenSSL license. Few
-/// PostgreSQL servers offer post-quantum key exchange yet (it needs OpenSSL 3.5), so *ring* is
-/// kept until that changes.
-#[expect(
-    deprecated,
-    reason = "ring is kept on purpose until post-quantum key exchange matters for PostgreSQL"
-)]
+/// Its default key exchange groups put the hybrid post-quantum X25519MLKEM768 first, so a
+/// server that offers it (PostgreSQL 18 or later with OpenSSL 3.5 or later, and the group in
+/// `ssl_groups`) gets a session that recorded traffic can't be decrypted from later, even with
+/// a quantum computer. Other servers get X25519 or an elliptic curve, as before.
 fn crypto_provider() -> CryptoProvider {
-    rustls::crypto::ring::default_provider()
+    rustls::crypto::aws_lc_rs::default_provider()
 }
 
 /// The certificate authorities to check the server with: the configured root certificate, the
@@ -796,6 +792,7 @@ impl tokio_postgres::tls::TlsStream for TlsStream {
 mod tests {
     use super::*;
     use crate::test_support::TestCertificates;
+    use rustls::NamedGroup;
 
     fn settings(mode: SslMode) -> TlsSettings {
         TlsSettings {
@@ -853,6 +850,37 @@ mod tests {
                 vec![(Require, verification, true)],
                 "{mode}"
             );
+        }
+    }
+
+    #[test]
+    fn every_tls_attempt_prefers_post_quantum_key_exchange() {
+        let certs = TestCertificates::create().unwrap();
+        for mode in [
+            SslMode::Allow,
+            SslMode::Prefer,
+            SslMode::Require,
+            SslMode::VerifyCa,
+            SslMode::VerifyFull,
+        ] {
+            let mut settings = settings(mode);
+            settings.root_cert = Some(certs.ca_cert());
+            let attempts = plan(&settings, "db.test", None).unwrap();
+            let configs: Vec<_> = attempts.iter().filter_map(|a| a.config.as_ref()).collect();
+            assert_eq!(configs.len(), 1, "{mode}");
+            for config in configs {
+                let groups: Vec<_> = config
+                    .crypto_provider()
+                    .kx_groups
+                    .iter()
+                    .map(|group| group.name())
+                    .collect();
+                // The hybrid group first, then classical ones for servers without it.
+                assert_eq!(groups.first(), Some(&NamedGroup::X25519MLKEM768), "{mode}");
+                for classical in [NamedGroup::X25519, NamedGroup::secp256r1] {
+                    assert!(groups.contains(&classical), "{mode}: {groups:?}");
+                }
+            }
         }
     }
 
