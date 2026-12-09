@@ -23,6 +23,10 @@ fn main() {
         .with_assets(gpui_kit::assets::Assets)
         .run(|cx| {
             sextant_ui::init(cx);
+            match sextant_ui::connections::default_path() {
+                Some(path) => sextant_ui::connections::load_with_os_keychain(path, cx).detach(),
+                None => tracing::warn!("no home directory: connections can't be saved"),
+            }
             // The window opens once the settings are read, with the user's theme and layout.
             let settings_loaded = match sextant_ui::settings::default_path() {
                 Some(path) => Some(sextant_ui::settings::watch(path, cx)),
@@ -34,6 +38,12 @@ fn main() {
             match sextant_ui::keymap::default_path() {
                 Some(path) => sextant_ui::keymap::watch(path, cx),
                 None => tracing::warn!("no home directory: using the default shortcuts only"),
+            }
+            // Read in the background: the window doesn't wait for it, and commands run before it
+            // is read stay first.
+            match sextant_ui::palette::default_state_path() {
+                Some(path) => sextant_ui::palette::load_recent(path, cx).detach(),
+                None => tracing::warn!("no home directory: recent commands are not remembered"),
             }
 
             cx.on_window_closed(|cx, _| {

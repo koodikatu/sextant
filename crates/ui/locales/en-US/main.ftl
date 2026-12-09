@@ -18,10 +18,29 @@ workspace-sidebar-empty = No connections yet.
 workspace-editor-title = Editor
 # The title of the results panel at the bottom. Also its accessible name.
 workspace-results-title = Results
-# Shown in the results panel before any query has run.
-workspace-results-empty = Run a query to see its results here.
 # Tooltip of the small button that closes a tab.
 workspace-tab-close = Close tab
+# Accessible name of the dot on a tab whose changes are not saved.
+workspace-tab-unsaved = Unsaved changes
+# Asked when closing a tab with unsaved changes. $title is the tab's title, such as a file name.
+workspace-close-tab-prompt = Save the changes to { $title }?
+workspace-close-tab-detail = Your changes will be lost if you don't save them.
+# The answers to that question.
+workspace-prompt-save = Save
+workspace-prompt-dont-save = Don't save
+workspace-prompt-cancel = Cancel
+# Asked when closing a window or quitting while tabs have unsaved changes.
+# Variables:
+#   $count (Number) - how many tabs have unsaved changes.
+workspace-discard-prompt = { $count ->
+    [one] A tab has unsaved changes.
+   *[other] { $count } tabs have unsaved changes.
+}
+workspace-discard-detail = Your changes will be lost. To keep them, cancel and save them first.
+# The answer that closes the window and loses the changes.
+workspace-discard-close-window = Close without saving
+# The answer that quits and loses the changes.
+workspace-discard-quit = Quit without saving
 
 # The heading of the empty editor area, shown when no tab is open.
 # Variables:
@@ -45,6 +64,124 @@ workspace-resize-mode-sidebar = Sidebar
 workspace-resize-mode-results = Results
 # In the resize hint, after the Escape key, which ends resizing.
 workspace-resize-mode-done = Done
+
+## Results panel: the grid of a query's results, at the bottom of the window
+
+# The title in the results panel's header. Also the accessible name of the grid.
+results-title = Results
+results-empty = Run a query to see its results here.
+# The tab of one result when a script returned several.
+# Variables:
+#   $number (Number) - the result's number, counted from 1.
+results-tab = Result { $number }
+# Shown in the grid of a result with no rows.
+results-no-rows = No rows
+# Shown in the grid when the filter matches none of the fetched rows.
+results-no-matching-rows = No rows match the filter
+# Placeholder of the box that filters the fetched rows.
+results-filter-placeholder = Filter rows
+# Button shown when fetching stopped at the fetch limit: fetches more rows.
+results-fetch-more = Fetch more
+# Button shown while a query runs: cancels it.
+results-cancel = Cancel
+# A binary (bytea) value in a cell: its hex digits, then its size.
+# Variables:
+#   $value (String) - the start of the value in hex, such as \x0102…
+#   $bytes (Number) - the size of the value in bytes.
+results-cell-bytes = { $value } ({ $bytes ->
+    [one] 1 byte
+   *[other] { $bytes } bytes
+})
+
+# Status line of the results panel, for the result shown.
+# Variables:
+#   $rows (Number) - how many rows were fetched.
+results-status-streaming = { $rows ->
+    [one] 1 row so far…
+   *[other] { $rows } rows so far…
+}
+results-status-paused = { $rows ->
+    [one] Paused at the fetch limit after 1 row. More rows are waiting.
+   *[other] Paused at the fetch limit after { $rows } rows. More rows are waiting.
+}
+# Variables:
+#   $rows (Number) - how many rows the result has.
+#   $duration (String) - how long the query took, such as "35 ms".
+results-status-complete = { $rows ->
+    [one] 1 row in { $duration }
+   *[other] { $rows } rows in { $duration }
+}
+results-status-canceled-after = { $rows ->
+    [one] Canceled after 1 row
+   *[other] Canceled after { $rows } rows
+}
+results-status-failed-after = { $rows ->
+    [one] Failed after 1 row
+   *[other] Failed after { $rows } rows
+}
+# The status line with a note after it, such as the filter's.
+# Variables:
+#   $status (String) - the status.
+#   $note (String) - the note.
+results-status-with-note = { $status } · { $note }
+# Note while the fetched rows are being sorted or filtered.
+results-status-sorting = Sorting…
+# Note while a filter is on.
+# Variables:
+#   $shown (Number) - how many fetched rows match the filter.
+results-status-matching = { $shown ->
+    [one] 1 matches the filter
+   *[other] { $shown } match the filter
+}
+# Status line while a script runs and has returned no rows yet.
+results-status-running = Running…
+# Status line of a script that was canceled before it returned rows.
+results-status-canceled = Canceled
+# Status line of a script that ended without returning rows.
+results-status-done = Done
+# Status line of a script whose last statement changed rows or returned none.
+# Variables:
+#   $rows (Number) - how many rows the statement changed.
+#   $duration (String) - how long it took, such as "35 ms".
+results-status-statement-done = { $rows ->
+    [one] 1 row affected in { $duration }
+   *[other] { $rows } rows affected in { $duration }
+}
+# Status line of a script that could not go on.
+# Variables:
+#   $reason (String) - why, such as "The connection to the server was lost."
+results-status-interrupted = Stopped: { $reason }
+# Shown under the header when a statement of the script failed.
+# Variables:
+#   $statement (Number) - the statement's number in the script, counted from 1.
+#   $message (String) - the error message, usually PostgreSQL's own.
+results-error-statement = Statement { $statement } failed: { $message }
+results-error-canceled = The query was canceled.
+results-error-connection-lost = The connection to the server was lost.
+results-error-protocol = The server sent an unexpected response.
+results-error-runtime-stopped = Sextant stopped the connection.
+# A duration below a second.
+# Variables:
+#   $ms (Number) - milliseconds.
+results-duration-ms = { $ms } ms
+# A duration of a second or more.
+# Variables:
+#   $seconds (String) - seconds with one decimal, such as "1.5".
+results-duration-s = { $seconds } s
+
+# The title of the cell viewer, which shows one value in full.
+# Variables:
+#   $column (String) - the column's name.
+#   $type (String) - the column's type, such as "jsonb".
+results-viewer-title = { $column } ({ $type })
+# Shown in the cell viewer for a NULL value.
+results-viewer-null = NULL: no value
+# Shown in the cell viewer under a value too long to show whole.
+# Variables:
+#   $chars (Number) - how many characters are shown.
+results-viewer-truncated = Showing the first { $chars } characters. Copy value copies all of it.
+# Button in the cell viewer that copies the whole value.
+results-viewer-copy = Copy value
 
 ## Commands: the names of actions in the command palette and in the keymap file
 
@@ -70,6 +207,19 @@ command-reset-results-height = Reset the results height
 command-resize-panels = Resize the panels
 command-close-window = Close window
 command-new-connection = New connection
+command-open-connection = Open connection
+command-edit-connection = Edit connection
+# Saves a copy of the selected connection, with its password.
+command-duplicate-connection = Duplicate connection
+command-delete-connection = Delete connection
+# In the connection form: saves the connection and closes the form.
+command-save-connection = Save connection
+# In the connection form: saves the connection, closes the form and opens the connection.
+command-save-and-connect = Save and connect
+# In the connection form: tries to connect with the settings in the form, without saving them.
+command-test-connection = Test connection
+# Closes the connection of the active tab.
+command-disconnect = Disconnect
 # Opens the user's keymap file, where shortcuts are changed, in the system's text editor.
 command-open-keymap-file = Open keymap file
 # Opens the settings view in a tab.
@@ -82,6 +232,276 @@ command-follow-system-theme = Follow the system theme
 command-use-light-theme = Use the light theme
 # Always shows the dark theme, whatever the operating system's appearance.
 command-use-dark-theme = Use the dark theme
+command-results-move-up = Results: move up
+command-results-move-down = Results: move down
+command-results-move-left = Results: move left
+command-results-move-right = Results: move right
+command-results-move-page-up = Results: move one page up
+command-results-move-page-down = Results: move one page down
+command-results-move-to-row-start = Results: move to the first column
+command-results-move-to-row-end = Results: move to the last column
+command-results-move-to-top = Results: move to the first row
+command-results-move-to-bottom = Results: move to the last row
+command-results-select-up = Results: extend the selection up
+command-results-select-down = Results: extend the selection down
+command-results-select-left = Results: extend the selection left
+command-results-select-right = Results: extend the selection right
+command-results-select-page-up = Results: extend the selection one page up
+command-results-select-page-down = Results: extend the selection one page down
+command-results-select-to-row-start = Results: extend the selection to the first column
+command-results-select-to-row-end = Results: extend the selection to the last column
+command-results-select-to-top = Results: extend the selection to the first row
+command-results-select-to-bottom = Results: extend the selection to the last row
+command-results-select-rows = Results: select whole rows
+command-results-select-all = Results: select all
+command-results-copy-with-headers = Results: copy with column names
+command-results-copy-as-csv = Results: copy as CSV
+command-results-copy-as-json = Results: copy as JSON
+command-results-copy-as-sql-values = Results: copy as SQL values
+command-results-open-cell-viewer = Results: show the whole value
+command-results-sort-by-column = Results: sort by this column
+command-results-filter-rows = Results: filter rows
+command-results-widen-column = Results: widen the column
+command-results-narrow-column = Results: narrow the column
+command-results-fit-column = Results: fit the column to its values
+command-results-next-result = Results: next result
+command-results-previous-result = Results: previous result
+# Fetches more rows of a result that stopped at the fetch limit.
+command-results-fetch-more = Results: fetch more rows
+# Cancels the running query with a cancel request to the server.
+command-results-cancel-query = Results: cancel the query
+command-new-sql-editor = New SQL editor
+command-open-sql-file = Open SQL file
+command-save = Save
+command-save-as = Save as
+# Comments out the selected lines with "--", or uncomments them.
+command-toggle-comment = Toggle line comment
+command-undo = Undo
+command-redo = Redo
+command-cut = Cut
+command-copy = Copy
+command-paste = Paste
+command-select-all = Select all
+command-find = Find
+command-replace = Find and replace
+# Adds another text cursor on the line above, for editing several lines at once.
+command-add-cursor-above = Add cursor above
+command-add-cursor-below = Add cursor below
+command-indent = Indent
+command-outdent = Outdent
+
+## SQL editor
+
+# The title of a SQL editor whose script hasn't been saved to a file yet.
+# Variables:
+#   $number (Number) - counts up for each new editor: Untitled-1, Untitled-2, ...
+sql-editor-untitled = Untitled-{ $number }
+# Accessible name of the SQL editor's text area.
+sql-editor-label = SQL editor
+# The button of the file dialog that opens SQL files.
+sql-editor-open-button = Open
+# Title of the error shown when a file can't be opened. $file is its name.
+sql-editor-open-failed = { $file } could not be opened
+# Title of the error shown when a file can't be saved. $file is its name.
+sql-editor-save-failed = { $file } could not be saved
+# Shown under the open error when the file isn't UTF-8 text.
+sql-editor-not-utf8 = The file is not UTF-8 text, the only encoding the editor reads.
+
+## Status bar: the line at the bottom of the window that shows the active tab's connection
+
+# Shown when the active tab has no connection, or no tab is open.
+workspace-status-no-connection = No connection
+# The connection is open and encrypted.
+workspace-status-connected = Connected
+# The connection is open but not encrypted: everything travels in plain text.
+workspace-status-unencrypted = Connected, not encrypted
+
+## Connections: the list in the sidebar, the connection form, and opened connections.
+## Variables named $host, $port, $database and $user hold a connection's settings as the user
+## entered them; $name holds a connection's name. Never translate those values.
+
+# The environments a connection can be tagged with, as shown in the form and read aloud.
+connection-environment-development = Development
+connection-environment-staging = Staging
+connection-environment-production = Production
+# The choice for a connection without an environment.
+connection-environment-none = None
+# The short tags shown next to a connection's name. Keep them short and in capitals if your
+# language has them.
+connection-tag-development = DEV
+connection-tag-staging = STAGING
+connection-tag-production = PROD
+# Shown next to the name of a connection marked read-only.
+connection-tag-read-only = READ-ONLY
+
+# Whether a connection is open, shown next to it in the list and in the status bar.
+connection-state-connecting = Connecting…
+connection-state-open = Connected
+connection-state-failed = Not connected: the last attempt failed
+
+# Placeholder of the search field at the top of the connection list.
+connection-list-search = Search connections
+# Shown in the connection list when no connection matches the search.
+connection-list-no-match = No matching connections
+# The name of a copy of a connection.
+connection-copy-name = { $name } (copy)
+
+# The confirmation before deleting a connection.
+connection-delete-title = Delete "{ $name }"?
+connection-delete-description = Its settings and its saved password are removed. This can't be undone.
+# The same, when the connection is open: it is closed first.
+connection-delete-open-description = The connection is open and will be closed. Its settings and its saved password are removed. This can't be undone.
+connection-delete-confirm = Delete
+connection-cancel = Cancel
+
+# The titles of the connection form.
+connection-new-title = New connection
+connection-edit-title = Edit connection
+
+# The field at the top of the form that fills in the other fields from a connection URI.
+connection-uri-label = Connection URI
+connection-uri-placeholder = Paste a URI such as postgresql://user@host:5432/database
+# Shown under that field after the fields were filled in from it.
+connection-uri-filled = Filled in from the URI.
+connection-uri-filled-password = Filled in from the URI, including the password.
+# Shown under that field when what was pasted can't be read.
+connection-uri-invalid = This is not a connection URI or keyword=value string that can be read.
+connection-uri-multiple-hosts = Connections to several hosts are not supported. Paste a URI with one host.
+# $port is the port as written in the URI.
+connection-uri-invalid-port = "{ $port }" is not a valid port.
+connection-uri-invalid-sslmode = The sslmode is not one of disable, allow, prefer, require, verify-ca or verify-full.
+
+# The labels of the form's fields.
+connection-field-name = Name
+connection-field-host = Host
+connection-field-port = Port
+connection-field-database = Database
+connection-field-user = User
+connection-field-password = Password
+connection-field-root-cert = Root certificate
+connection-field-client-cert = Client certificate
+connection-field-client-key = Client key
+connection-field-crl = Revocation list
+connection-field-options = Other parameters
+# The label of the TLS mode choice. The choices are libpq's sslmode values and stay untranslated.
+connection-field-sslmode = TLS (sslmode)
+connection-field-environment = Environment
+connection-field-read-only = Read-only
+connection-field-save-password = Save password in the system keychain
+# Placeholders of the form's fields.
+connection-field-name-placeholder = Named after the server if left empty
+connection-field-host-placeholder = Host name, IP address or socket directory
+connection-field-database-placeholder = Same as the user if left empty
+connection-field-user-placeholder = Your system user name if left empty
+connection-field-password-placeholder = Leave empty if the server needs none
+connection-field-file-placeholder = Path to a file
+connection-field-options-placeholder = keyword=value pairs, such as application_name=reports
+# The button that shows or hides the certificate files and other parameters.
+connection-advanced = Advanced
+
+# Shown in the form when the Production environment is chosen.
+connection-production-warning = Production: this connection will be marked in red everywhere it appears.
+
+# Problems with a field, shown under it.
+connection-problem-required = Required.
+connection-problem-port = Enter a port from 1 to 65535.
+connection-problem-options = Write parameters as keyword=value pairs separated by spaces. Quote values with spaces: options='-c search_path=app'.
+# $option is the name of a libpq parameter, such as "password".
+connection-problem-secret-option = "{ $option }" holds a secret: use the password field instead.
+connection-problem-field-option = "{ $option }" has its own field in the form: set it there.
+
+# The form's buttons.
+connection-test = Test connection
+# The test button while a test runs.
+connection-test-cancel = Cancel test
+connection-save = Save
+connection-save-and-connect = Save and connect
+connection-connect = Connect
+connection-reconnect = Reconnect
+
+# Shown while a test connects.
+connection-test-running = Connecting to { $host }:{ $port }…
+# Shown when a test connected. $version is the server's version, such as "17.2".
+connection-test-passed = Connected to PostgreSQL { $version }.
+
+# How a connection is encrypted.
+connection-encryption-none = Not encrypted: everything, including the password, travels in plain text.
+connection-encryption-unverified = Encrypted, but the server's certificate is not checked.
+connection-encryption-ca = Encrypted. The server's certificate is signed by a trusted authority.
+connection-encryption-full = Encrypted. The server's certificate is trusted and matches the host name.
+
+# Why a connection failed: a short title, then what to do about it.
+connection-problem-invalid-settings = The connection settings can't be used
+connection-fix-invalid-settings = Check the certificate files and other parameters under Advanced.
+connection-problem-password-required = The server asks for a password
+connection-fix-password-required = Enter the password of { $user }.
+connection-problem-wrong-password = Wrong user name or password
+connection-fix-wrong-password = Check the user name "{ $user }" and the password. The server doesn't say which of the two is wrong.
+connection-problem-login-rejected = The server doesn't accept this login
+connection-fix-login-rejected = The role "{ $user }" may not exist or may not log in, or the server's pg_hba.conf doesn't allow it to connect to "{ $database }" from this computer. Ask the server's administrator.
+connection-problem-unknown-host = The host "{ $host }" can't be found
+connection-fix-unknown-host = Check the host name for typos, and that this computer is on the network the server is on (VPN, DNS).
+connection-problem-connection-refused = Nothing accepts connections at { $host }:{ $port }
+connection-fix-connection-refused = Check the port, and that the PostgreSQL server is running and listens on this address (listen_addresses).
+connection-problem-unreachable = The host "{ $host }" can't be reached
+connection-fix-unreachable = Check your network connection, VPN and firewall.
+connection-problem-timeout = The server didn't answer in time
+connection-fix-timeout = A firewall may block { $host }:{ $port }, or the server is overloaded. Check the host and port. To wait longer, set connect_timeout under Advanced.
+connection-problem-tls-not-supported = The server doesn't support encrypted connections
+# $sslmode is the chosen sslmode, such as "require".
+connection-fix-tls-not-supported = The TLS mode "{ $sslmode }" requires encryption. Turn on TLS on the server, or choose "prefer" or "disable" if the network is trusted.
+connection-problem-tls-certificate = The server's certificate was rejected
+connection-fix-tls-certificate = Check the root certificate under Advanced. Choose "require" to encrypt without checking the certificate.
+connection-problem-tls-file = A certificate or key file can't be used
+connection-fix-tls-file = Check the certificate and key files under Advanced.
+connection-problem-tls-handshake = The encrypted connection couldn't be set up
+connection-fix-tls-handshake = The server and this app may have no TLS version or cipher in common. Check the server's TLS settings.
+# Channel binding ties the password login to the encrypted connection, so it can't be relayed.
+connection-problem-channel-binding = The login couldn't be bound to the encrypted connection
+connection-fix-channel-binding = The connection requires channel binding (channel_binding=require under Advanced). It needs an encrypted connection and a server that logs in with SCRAM-SHA-256. Check the TLS mode and the server's password settings, or remove channel_binding=require.
+connection-problem-unknown-database = The database "{ $database }" doesn't exist
+connection-fix-unknown-database = Check the database name. Leave it empty to use the database named after the user.
+connection-problem-too-many-connections = The server has no free connections
+connection-fix-too-many-connections = Close connections you don't need, or ask the administrator to raise max_connections.
+connection-problem-server-unavailable = The server isn't accepting connections right now
+connection-fix-server-unavailable = It is starting up, shutting down or recovering. Try again in a moment.
+connection-problem-server-refused = The server refused the connection
+connection-fix-server-refused = See the server's message below.
+connection-problem-protocol = The server answered in an unexpected way
+connection-fix-protocol = Check that { $host }:{ $port } is a PostgreSQL server.
+connection-problem-canceled = The connection attempt was canceled
+connection-problem-runtime-stopped = Connections can't be opened right now
+connection-fix-runtime-stopped = Restart the app and try again.
+
+# What the server said about a failed connection. $message, $detail and $hint come from the
+# server, in the server's language.
+connection-server-message = Server: { $message }
+connection-server-detail = Detail: { $detail }
+connection-server-hint = Hint: { $hint }
+# $detail describes the error technically, in English.
+connection-error-detail = Details: { $detail }
+
+# Problems with the file connections are saved in. $detail describes the error.
+connection-store-unavailable = Connections can't be saved: there is no configuration directory.
+connection-store-failed = The connections could not be saved or read: { $detail }
+
+# The password prompt, shown when the server asks for a password and none is saved.
+connection-password-title = Password
+connection-password-message = Enter the password of { $user } for "{ $name }".
+connection-password-saved = The password will be saved in the system keychain.
+connection-password-session = The password will be kept until you quit.
+
+# The band across the top of a production connection's tab.
+connection-production-banner = { $name }: production
+# The status of a connection in its tab. $version is the server's version, such as "17.2".
+connection-tab-connected = Connected to PostgreSQL { $version }.
+connection-tab-closed = Not connected.
+# $reason says why, such as "the server closed the connection".
+connection-tab-lost = The connection was lost: { $reason }.
+connection-lost-terminated = the server ended the session ({ $message })
+connection-lost-network = a network error ({ $detail })
+connection-lost-closed = the server closed the connection
+connection-lost-other = the connection ended unexpectedly
 
 ## Command palette
 
@@ -91,6 +511,13 @@ palette-placeholder = Type a command
 palette-label = Search commands
 # Shown in the command palette when no command matches what was typed.
 palette-no-match = No matching commands
+# The comment at the top of the state file, where the app keeps what it remembers between runs,
+# such as the commands recently run from the command palette. The file is rewritten by the app.
+# Variables:
+#   $app (String) - the product name, "Sextant". Never translate or hardcode it.
+state-file-header =
+    What { $app } remembers between runs, such as the commands you ran recently from the command
+    palette. { $app } rewrites this file as you use it, so changes made here may be lost.
 
 ## Keymap file: shortcuts the user changed. Variables named $file hold the file name,
 ## "keymap.toml". $action holds an action's name in the file, such as "workspace::CloseTab".

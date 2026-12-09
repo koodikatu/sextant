@@ -3,11 +3,14 @@
 //! Keep behavior in models that can be tested headlessly; `render` only maps state to elements.
 
 pub mod commands;
+pub mod connections;
 pub mod fonts;
 pub mod i18n;
 pub mod keymap;
 pub mod palette;
+pub mod results;
 pub mod settings;
+pub mod sql_editor;
 pub mod theme;
 pub mod workspace;
 
@@ -40,7 +43,9 @@ pub fn init(cx: &mut App) {
     i18n::init(cx);
     theme::init(cx);
     settings::init(cx);
-    cx.on_action(|_: &Quit, cx| cx.quit());
+    // Deferred: the window the shortcut was pressed in is busy dispatching it, and `quit` needs
+    // to read every window's tabs.
+    cx.on_action(|_: &Quit, cx| cx.defer(quit));
     commands::register(
         cx,
         [
@@ -48,8 +53,50 @@ pub fn init(cx: &mut App) {
                 .default_keys(&["secondary-q"]),
         ],
     );
+    results::init(cx);
     workspace::init(cx);
+    connections::init(cx);
+    sql_editor::init(cx);
     keymap::init(cx);
+}
+
+/// Quits, after asking if editors in any window have unsaved changes. The question shows in the
+/// first window that has some.
+fn quit(cx: &mut App) {
+    let mut unsaved = 0;
+    let mut ask_in = None;
+    for handle in cx.windows() {
+        let count = handle
+            .update(cx, |_, window, cx| {
+                workspace::of_window(window, cx)
+                    .map_or(0, |workspace| workspace.read(cx).dirty_tab_count(cx))
+            })
+            .unwrap_or(0);
+        if count > 0 {
+            unsaved += count;
+            ask_in.get_or_insert(handle);
+        }
+    }
+    let asked = ask_in.is_some_and(|handle| {
+        handle
+            .update(cx, |_, window, cx| {
+                window.activate_window();
+                workspace::of_window(window, cx).is_some_and(|workspace| {
+                    workspace.update(cx, |workspace, cx| {
+                        workspace.confirm_discard(
+                            unsaved,
+                            workspace::AfterDiscard::Quit,
+                            window,
+                            cx,
+                        )
+                    })
+                })
+            })
+            .unwrap_or(false)
+    });
+    if !asked {
+        cx.quit();
+    }
 }
 
 /// The options for the main window: titled with the app name and centered on screen.

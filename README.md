@@ -37,6 +37,11 @@ and `~/.config/sextant/` on Linux. Passwords are never in that file: they are ke
 Keychain, or on Linux in the Secret Service (GNOME Keyring, KWallet, KeePassXC). Without a
 keychain, Sextant asks for the password and keeps it in memory until it quits.
 
+Settings (`settings.toml`) and shortcuts (`keymap.toml`) sit next to `connections.toml`. What the
+app remembers between runs, such as the commands recently run from the command palette, is in
+`state.toml`: in the same directory on macOS, and in `~/.local/state/sextant/` on Linux. Deleting
+it only resets that list.
+
 ### Packages
 
 `cargo xtask package` builds the release packages for the platform it runs on into
