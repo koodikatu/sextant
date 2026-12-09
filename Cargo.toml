@@ -1,6 +1,8 @@
 [workspace]
 resolver = "3"
 members = ["crates/*", "xtask"]
+# Patched third-party crates are dependencies, not members: see third_party/README.md.
+exclude = ["third_party"]
 
 [workspace.package]
 version = "0.1.0"
@@ -84,6 +86,10 @@ unimplemented = "deny"
 dbg_macro = "deny"
 print_stdout = "deny"
 print_stderr = "deny"
+
+# Patched third-party crates (third_party/README.md).
+[patch.crates-io]
+tokio-postgres = { path = "third_party/tokio-postgres" }
 
 [profile.release]
 lto = "thin"
