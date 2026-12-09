@@ -1,6 +1,7 @@
 #!/usr/bin/env sh
 # Installs a Sextant .deb or .rpm in a clean container and checks that it works: the binary runs,
-# the app starts and keeps running on a virtual display, the desktop integration and license
+# the app starts and keeps running on a virtual display, also after every font on the system is
+# deleted (it then draws text with its bundled fonts), the desktop integration and license
 # notices are in place, and the package uninstalls cleanly.
 #
 # Usage: scripts/install-test.sh <image> <package-file>
@@ -61,6 +62,11 @@ if [ "${1:-}" = "--in-container" ]; then
     fi
     echo "ok $file"
   done
+  # The bundled fonts' license (SIL OFL 1.1) is part of the third-party notices.
+  if ! grep -q "SIL OPEN FONT LICENSE Version 1.1" "$licenses/THIRD_PARTY_LICENSES.md"; then
+    echo "THIRD_PARTY_LICENSES.md lacks the bundled fonts' license" >&2
+    exit 1
+  fi
 
   echo "--- launch on a virtual X display, with software Vulkan"
   case "$pkg" in
@@ -80,16 +86,47 @@ if [ "${1:-}" = "--in-container" ]; then
     fi
     sleep 0.1
   done
-  status=0
-  # Still running after 15 s means the app started and opened its window without crashing.
-  DISPLAY=":$(cat /tmp/display)" timeout 15 sextant >/tmp/sextant.log 2>&1 || status=$?
-  kill "$xvfb" 2>/dev/null || true
-  if [ "$status" -ne 124 ]; then
-    echo "sextant exited with status $status before the timeout:" >&2
-    cat /tmp/sextant.log >&2
+  # Starts the app with its log in $1 and checks it is still running after 15 s, which means it
+  # opened its window without crashing.
+  launch() {
+    status=0
+    DISPLAY=":$(cat /tmp/display)" XDG_STATE_HOME="$1" timeout 15 sextant >/tmp/sextant.log 2>&1 ||
+      status=$?
+    if [ "$status" -ne 124 ]; then
+      echo "sextant exited with status $status before the timeout:" >&2
+      cat /tmp/sextant.log "$1"/sextant/* >&2 2>/dev/null || true
+      kill "$xvfb" 2>/dev/null || true
+      exit 1
+    fi
+    echo "ok: still running after 15 s"
+  }
+  bundled_fonts_note="using the bundled"
+  launch /tmp/state-with-fonts
+  if grep -q "$bundled_fonts_note" /tmp/state-with-fonts/sextant/*; then
+    echo "the bundled fonts were used although the system has fonts:" >&2
+    cat /tmp/state-with-fonts/sextant/* >&2
     exit 1
   fi
-  echo "ok: still running after 15 s"
+
+  echo "--- launch again with every font on the system deleted"
+  # Xvfb has loaded the fonts it needs already. The search stays on the container's own file
+  # system, so the mounted package and script are left alone.
+  find / -xdev -type f \( -iname '*.ttf' -o -iname '*.ttc' -o -iname '*.otf' -o -iname '*.pfb' \
+    -o -iname '*.pfa' -o -iname '*.pcf' -o -iname '*.pcf.gz' -o -iname '*.woff' \
+    -o -iname '*.woff2' \) -delete
+  if command -v fc-list >/dev/null && [ -n "$(fc-cache -f >/dev/null 2>&1; fc-list)" ]; then
+    echo "fonts are still installed:" >&2
+    fc-list >&2
+    exit 1
+  fi
+  launch /tmp/state-without-fonts
+  if ! grep -q "$bundled_fonts_note" /tmp/state-without-fonts/sextant/*; then
+    echo "the log does not say that the bundled fonts were used:" >&2
+    cat /tmp/state-without-fonts/sextant/* >&2
+    exit 1
+  fi
+  echo "ok: the bundled fonts were used"
+  kill "$xvfb" 2>/dev/null || true
 
   echo "--- uninstall"
   case "$pkg" in

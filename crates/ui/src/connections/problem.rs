@@ -25,6 +25,7 @@ impl ConnectionFailure {
             | ConnectProblem::TlsCertificate
             | ConnectProblem::TlsFile
             | ConnectProblem::TlsHandshake
+            | ConnectProblem::ChannelBinding
             | ConnectProblem::Unreachable
             | ConnectProblem::Protocol => Some(err.to_string()),
             _ => None,
@@ -88,6 +89,7 @@ impl ConnectionFailure {
             ConnectProblem::TlsCertificate => t!(cx, "connection-problem-tls-certificate"),
             ConnectProblem::TlsFile => t!(cx, "connection-problem-tls-file"),
             ConnectProblem::TlsHandshake => t!(cx, "connection-problem-tls-handshake"),
+            ConnectProblem::ChannelBinding => t!(cx, "connection-problem-channel-binding"),
             ConnectProblem::UnknownDatabase => t!(
                 cx,
                 "connection-problem-unknown-database",
@@ -133,6 +135,7 @@ impl ConnectionFailure {
             ConnectProblem::TlsCertificate => t!(cx, "connection-fix-tls-certificate"),
             ConnectProblem::TlsFile => t!(cx, "connection-fix-tls-file"),
             ConnectProblem::TlsHandshake => t!(cx, "connection-fix-tls-handshake"),
+            ConnectProblem::ChannelBinding => t!(cx, "connection-fix-channel-binding"),
             ConnectProblem::UnknownDatabase => t!(cx, "connection-fix-unknown-database"),
             ConnectProblem::TooManyConnections => t!(cx, "connection-fix-too-many-connections"),
             ConnectProblem::ServerUnavailable => t!(cx, "connection-fix-server-unavailable"),
@@ -186,5 +189,58 @@ fn database_name(profile: &ConnectionProfile) -> String {
         user_name(profile)
     } else {
         profile.database.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::TestAppContext;
+
+    use super::*;
+
+    #[gpui_kit::test]
+    fn every_problem_has_its_own_title_and_says_what_to_do(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let problems = [
+            ConnectProblem::InvalidSettings,
+            ConnectProblem::PasswordRequired,
+            ConnectProblem::WrongPassword,
+            ConnectProblem::LoginRejected,
+            ConnectProblem::UnknownHost,
+            ConnectProblem::ConnectionRefused,
+            ConnectProblem::Unreachable,
+            ConnectProblem::Timeout,
+            ConnectProblem::TlsNotSupported,
+            ConnectProblem::TlsCertificate,
+            ConnectProblem::TlsFile,
+            ConnectProblem::TlsHandshake,
+            ConnectProblem::ChannelBinding,
+            ConnectProblem::UnknownDatabase,
+            ConnectProblem::TooManyConnections,
+            ConnectProblem::ServerUnavailable,
+            ConnectProblem::ServerRefused,
+            ConnectProblem::Protocol,
+            ConnectProblem::Canceled,
+            ConnectProblem::RuntimeStopped,
+        ];
+        let profile = ConnectionProfile::new("Shop", "db.example.test");
+        cx.update(|cx| {
+            let mut titles = Vec::new();
+            for problem in problems {
+                let failure = ConnectionFailure {
+                    problem,
+                    server: None,
+                    detail: None,
+                };
+                let title = failure.title(&profile, cx);
+                assert!(!title.is_empty(), "{problem:?}");
+                assert!(!titles.contains(&title), "{problem:?} repeats {title}");
+                titles.push(title);
+                match failure.fix(&profile, cx) {
+                    Some(fix) => assert!(!fix.is_empty(), "{problem:?}"),
+                    None => assert_eq!(problem, ConnectProblem::Canceled),
+                }
+            }
+        });
     }
 }

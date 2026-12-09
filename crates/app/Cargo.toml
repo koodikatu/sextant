@@ -29,8 +29,9 @@ workspace = true
 # Linux packages, built by `cargo xtask package` with cargo-deb and cargo-generate-rpm (ADR 0007).
 # Paths are relative to this file; `target/release/` means the workspace's release build.
 # Libraries the binary loads at run time (Wayland, Vulkan) are listed by hand, because the
-# automatic dependency scan only sees libraries it links against. gpui refuses to start without
-# any of its fallback fonts, so a font it knows (DejaVu) is required as well.
+# automatic dependency scan only sees libraries it links against. The DejaVu fonts are only
+# recommended: they give the interface a system font, but the app also starts without any font,
+# drawing text with the fonts it bundles (`sextant_ui::fonts`).
 [package.metadata.deb]
 name = "sextant"
 maintainer = "The Sextant contributors <https://github.com/koodikatu/sextant>"
@@ -40,8 +41,8 @@ priority = "optional"
 extended-description = """\
 A fast, modern, keyboard-first database client for PostgreSQL. Every action is reachable from \
 the keyboard, the interface never blocks while queries run, and results stream in as they arrive."""
-depends = "$auto, libwayland-client0, libvulkan1, fonts-dejavu-core"
-recommends = "mesa-vulkan-drivers"
+depends = "$auto, libwayland-client0, libvulkan1"
+recommends = "mesa-vulkan-drivers, fonts-dejavu-core"
 assets = [
     ["target/release/sextant", "usr/bin/", "755"],
     ["../../packaging/linux/io.github.koodikatu.Sextant.desktop", "usr/share/applications/", "644"],
@@ -74,8 +75,8 @@ assets = [
 [package.metadata.generate-rpm.requires]
 libwayland-client = "*"
 vulkan-loader = "*"
-dejavu-sans-fonts = "*"
-dejavu-sans-mono-fonts = "*"
 
 [package.metadata.generate-rpm.recommends]
 mesa-vulkan-drivers = "*"
+dejavu-sans-fonts = "*"
+dejavu-sans-mono-fonts = "*"

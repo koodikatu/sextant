@@ -22,6 +22,7 @@ unic-langid.workspace = true
 gpui-kit = { workspace = true, features = ["test-support"] }
 fluent-syntax.workspace = true
 proptest.workspace = true
+skrifa.workspace = true
 tempfile = "3"
 # The integration tests connect to a real PostgreSQL server through the pg crate's test support.
 sextant-pg = { workspace = true, features = ["test-support"] }

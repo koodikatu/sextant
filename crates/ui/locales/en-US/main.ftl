@@ -245,6 +245,9 @@ connection-problem-tls-file = A certificate or key file can't be used
 connection-fix-tls-file = Check the certificate and key files under Advanced.
 connection-problem-tls-handshake = The encrypted connection couldn't be set up
 connection-fix-tls-handshake = The server and this app may have no TLS version or cipher in common. Check the server's TLS settings.
+# Channel binding ties the password login to the encrypted connection, so it can't be relayed.
+connection-problem-channel-binding = The login couldn't be bound to the encrypted connection
+connection-fix-channel-binding = The connection requires channel binding (channel_binding=require under Advanced). It needs an encrypted connection and a server that logs in with SCRAM-SHA-256. Check the TLS mode and the server's password settings, or remove channel_binding=require.
 connection-problem-unknown-database = The database "{ $database }" doesn't exist
 connection-fix-unknown-database = Check the database name. Leave it empty to use the database named after the user.
 connection-problem-too-many-connections = The server has no free connections

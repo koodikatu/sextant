@@ -7,14 +7,16 @@ use std::task::Poll;
 use std::time::Duration;
 
 use jiff::tz::TimeZone;
+use sextant_core::connection::SslMode;
 use tokio::sync::{mpsc, oneshot, watch};
+use tokio_postgres::config::SslMode as PgSslMode;
 use tokio_postgres::{AsyncMessage, CancelToken, Client, SimpleQueryMessage, Socket};
 
-use crate::connect::{ConnectParams, TargetSession, connection_attempt};
+use crate::connect::{ChannelBinding, ConnectParams, TargetSession, connection_attempt};
 use crate::error::{ConnectError, LostReason, Notice, QueryError};
 use crate::operation::{self, CancelRequest, Control, Interruption, Operation};
 use crate::runtime::RuntimeHandle;
-use crate::tls::{self, Attempt, Connector, Encryption, TlsStream};
+use crate::tls::{self, Attempt, ChannelBindingProblem, Connector, Encryption, TlsStream};
 
 /// How long delivering a cancel request may take when the connection has no timeout.
 const CANCEL_TIMEOUT: Duration = crate::connect::DEFAULT_CONNECT_TIMEOUT;
@@ -504,6 +506,7 @@ async fn open(runtime: RuntimeHandle, params: ConnectParams) -> Result<Connectio
             &params.host,
             params.default_cert_dir.as_deref(),
         )?;
+        let attempts = binding_attempts(attempts, params.tls.mode, params.channel_binding)?;
         let (user_session, metadata) = tokio::try_join!(
             open_session(SessionKind::User, &runtime, &params, &user, &attempts),
             open_session(SessionKind::Metadata, &runtime, &params, &user, &attempts),
@@ -525,9 +528,34 @@ async fn open(runtime: RuntimeHandle, params: ConnectParams) -> Result<Connectio
     result
 }
 
-/// Opens one session, trying the attempts in order. A later attempt is only tried when the
-/// server refused the previous one and the later one changes whether TLS is used, as libpq does
-/// for `allow` and `prefer`.
+/// The attempts that can meet `channel_binding` under `sslmode`. With `require`, only a TLS
+/// session can be bound: attempts that can only end up without TLS are dropped, and when none
+/// is left the connection fails before it starts. When the `sslmode` itself does not insist on
+/// TLS (`allow`, `prefer`), a server without TLS is reported as a channel binding problem rather
+/// than a TLS one.
+fn binding_attempts(
+    mut attempts: Vec<Attempt>,
+    sslmode: SslMode,
+    channel_binding: ChannelBinding,
+) -> Result<Vec<Attempt>, ConnectError> {
+    if channel_binding == ChannelBinding::Require {
+        attempts.retain(|attempt| attempt.forces_tls() != Some(false));
+        if attempts.is_empty() {
+            return Err(ConnectError::ChannelBinding(
+                ChannelBindingProblem::NotEncrypted,
+            ));
+        }
+        if matches!(sslmode, SslMode::Allow | SslMode::Prefer) {
+            for attempt in &mut attempts {
+                attempt.mode = PgSslMode::Prefer;
+            }
+        }
+    }
+    Ok(attempts)
+}
+
+/// Opens one session, trying the attempts in order. A later attempt is only tried when
+/// [`worth_retrying`] says so.
 async fn open_session(
     kind: SessionKind,
     runtime: &RuntimeHandle,
@@ -538,12 +566,10 @@ async fn open_session(
     let mut last_error = None;
     let mut used_tls = None;
     for attempt in attempts {
-        if let (Some(previous), Some(error)) = (used_tls, &last_error) {
-            let retry = ConnectError::is_server_refusal(error)
-                && attempt.forces_tls().is_none_or(|tls| tls != previous);
-            if !retry {
-                break;
-            }
+        if let (Some(previous), Some(error)) = (used_tls, &last_error)
+            && !worth_retrying(error, previous, attempt)
+        {
+            break;
         }
         let connector = attempt.connector();
         match open_once(kind, runtime, params, user, attempt, connector.clone()).await {
@@ -557,6 +583,24 @@ async fn open_session(
     Err(last_error.unwrap_or(ConnectError::Protocol(
         "no connection attempt was made".into(),
     )))
+}
+
+/// Whether `next` is worth trying after an attempt failed with `error`, as libpq decides for
+/// `allow` and `prefer`. `used_tls` says whether the failed attempt had set up a TLS session.
+///
+/// - The server refused the session: try again if `next` changes whether TLS is used.
+/// - TLS failed, typically in the handshake: try again if `next` goes without TLS, which only
+///   `prefer` plans after a TLS attempt. libpq does this in every supported version, before
+///   and after PostgreSQL 17's rework of encryption negotiation. It is a downgrade, but
+///   `prefer` never protects against an active attacker, and the session then reports
+///   [`Encryption::None`].
+/// - Anything else (network, timeout, settings) would fail the same way again.
+fn worth_retrying(error: &ConnectError, used_tls: bool, next: &Attempt) -> bool {
+    match error {
+        ConnectError::Tls(_) => next.forces_tls() == Some(false),
+        error if error.is_server_refusal() => next.forces_tls().is_none_or(|tls| tls != used_tls),
+        _ => false,
+    }
 }
 
 async fn open_once(
@@ -575,7 +619,12 @@ async fn open_once(
             .map_err(|_| ConnectError::Timeout(timeout))?,
         None => connecting.await,
     }
-    .map_err(ConnectError::from_driver)?;
+    .map_err(|err| match ConnectError::from_driver(err) {
+        ConnectError::ChannelBinding(_) => {
+            ConnectError::ChannelBinding(connector.binding_problem())
+        }
+        other => other,
+    })?;
     let encryption = if connector.was_used() {
         Encryption::Tls(attempt.verification)
     } else {
@@ -634,6 +683,11 @@ fn driver_config(
         .port(params.port)
         .user(user)
         .ssl_mode(ssl_mode)
+        .channel_binding(match params.channel_binding {
+            ChannelBinding::Disable => tokio_postgres::config::ChannelBinding::Disable,
+            ChannelBinding::Prefer => tokio_postgres::config::ChannelBinding::Prefer,
+            ChannelBinding::Require => tokio_postgres::config::ChannelBinding::Require,
+        })
         .keepalives(params.keepalives.enabled)
         .keepalives_idle(params.keepalives.idle)
         .keepalives_interval(params.keepalives.interval)
@@ -749,7 +803,6 @@ fn lost_category(reason: &LostReason) -> &'static str {
 mod tests {
     use super::*;
     use sextant_core::secret::Secret;
-    use tokio_postgres::config::SslMode as PgSslMode;
 
     fn params() -> ConnectParams {
         let mut params = ConnectParams::new("db.test", 5433, "shop", "app");
@@ -762,7 +815,12 @@ mod tests {
         let mut params = params();
         params.server_options = Some(" -c search_path=app ".into());
         params.target_session = TargetSession::ReadWrite;
+        params.channel_binding = ChannelBinding::Require;
         let config = driver_config(SessionKind::User, &params, "app", PgSslMode::Require);
+        assert_eq!(
+            config.get_channel_binding(),
+            tokio_postgres::config::ChannelBinding::Require
+        );
         assert_eq!(config.get_user(), Some("app"));
         assert_eq!(config.get_dbname(), Some("shop"));
         assert_eq!(config.get_ports(), &[5433]);
@@ -786,6 +844,10 @@ mod tests {
         params.application_name = Some("report".into());
         let config = driver_config(SessionKind::Metadata, &params, "app", PgSslMode::Disable);
         assert_eq!(config.get_dbname(), None, "the server's default database");
+        assert_eq!(
+            config.get_channel_binding(),
+            tokio_postgres::config::ChannelBinding::Prefer
+        );
         assert_eq!(config.get_password(), None);
         assert_eq!(config.get_application_name(), Some("report (metadata)"));
         assert_eq!(
@@ -795,7 +857,12 @@ mod tests {
 
         params.server_options = Some("-c search_path=app".into());
         params.target_session = TargetSession::ReadOnly;
+        params.channel_binding = ChannelBinding::Disable;
         let config = driver_config(SessionKind::Metadata, &params, "app", PgSslMode::Disable);
+        assert_eq!(
+            config.get_channel_binding(),
+            tokio_postgres::config::ChannelBinding::Disable
+        );
         assert_eq!(
             config.get_options(),
             Some("-c search_path=app -c default_transaction_read_only=on")
@@ -833,6 +900,87 @@ mod tests {
         assert_eq!(instant.offset_in(&setting.zone), 19_800);
     }
 
+    fn planned(mode: sextant_core::connection::SslMode) -> Vec<Attempt> {
+        let settings = sextant_core::connection::TlsSettings {
+            mode,
+            ..Default::default()
+        };
+        tls::plan(&settings, "db.test", None).unwrap()
+    }
+
+    fn refused(code: &str) -> ConnectError {
+        let error = Box::new(crate::ServerError {
+            code: code.to_owned(),
+            severity: "FATAL".to_owned(),
+            message: "no pg_hba.conf entry".to_owned(),
+            detail: None,
+            hint: None,
+            position: None,
+            context: None,
+        });
+        if error.is_authorization() {
+            ConnectError::Auth(error)
+        } else {
+            ConnectError::Server(error)
+        }
+    }
+
+    fn handshake_failed() -> ConnectError {
+        ConnectError::Tls(crate::TlsError::Handshake(
+            "received fatal alert: HandshakeFailure".to_owned(),
+        ))
+    }
+
+    #[test]
+    fn prefer_goes_without_tls_after_a_failed_handshake_or_a_refusal_over_tls() {
+        use sextant_core::connection::SslMode;
+        let attempts = planned(SslMode::Prefer);
+        let [first, plain] = attempts.as_slice() else {
+            panic!("prefer plans two attempts");
+        };
+        assert_eq!(first.forces_tls(), None);
+        assert_eq!(plain.forces_tls(), Some(false));
+
+        // The server accepted TLS, but the handshake failed: libpq retries without TLS.
+        assert!(worth_retrying(&handshake_failed(), false, plain));
+        // The server refused the session over TLS (`hostssl ... reject`), so it may accept it
+        // without.
+        assert!(worth_retrying(&refused("28000"), true, plain));
+        assert!(worth_retrying(&refused("53300"), true, plain));
+        // The server has no TLS and refused the plain session already: the same again.
+        assert!(!worth_retrying(&refused("28000"), false, plain));
+        // Neither the network nor a timeout gets better without TLS.
+        for used_tls in [false, true] {
+            let network = ConnectError::Network(std::io::ErrorKind::ConnectionReset.into());
+            assert!(!worth_retrying(&network, used_tls, plain));
+            let timeout = ConnectError::Timeout(Duration::from_secs(10));
+            assert!(!worth_retrying(&timeout, used_tls, plain));
+            assert!(!worth_retrying(
+                &ConnectError::PasswordRequired,
+                used_tls,
+                plain
+            ));
+        }
+    }
+
+    #[test]
+    fn allow_tries_tls_only_after_a_refusal_without_it() {
+        use sextant_core::connection::SslMode;
+        let attempts = planned(SslMode::Allow);
+        let [plain, tls] = attempts.as_slice() else {
+            panic!("allow plans two attempts");
+        };
+        assert_eq!(plain.forces_tls(), Some(false));
+        assert_eq!(tls.forces_tls(), Some(true));
+
+        assert!(worth_retrying(&refused("28000"), false, tls));
+        assert!(!worth_retrying(&refused("28000"), true, tls));
+        // A failed handshake never leads to another TLS attempt.
+        assert!(!worth_retrying(&handshake_failed(), false, tls));
+        let network = ConnectError::Network(std::io::ErrorKind::ConnectionRefused.into());
+        assert!(!worth_retrying(&network, false, tls));
+    }
+
     #[test]
     fn unusable_tls_settings_fail_before_connecting() {
         let runtime = crate::Runtime::new().unwrap();
@@ -847,5 +995,48 @@ mod tests {
             matches!(err, ConnectError::Tls(crate::TlsError::NoRootCertificate)),
             "{err:?}"
         );
+    }
+
+    #[test]
+    fn required_channel_binding_only_tries_tls() {
+        use sextant_core::connection::TlsSettings;
+        let plan = |mode, host| {
+            let settings = TlsSettings {
+                mode,
+                ..TlsSettings::default()
+            };
+            tls::plan(&settings, host, None).unwrap()
+        };
+        let modes = |attempts: &[Attempt]| -> Vec<PgSslMode> {
+            attempts.iter().map(|attempt| attempt.mode).collect()
+        };
+        for (mode, expected) in [
+            (SslMode::Allow, vec![PgSslMode::Prefer]),
+            (SslMode::Prefer, vec![PgSslMode::Prefer]),
+            (SslMode::Require, vec![PgSslMode::Require]),
+        ] {
+            let attempts =
+                binding_attempts(plan(mode, "db.test"), mode, ChannelBinding::Require).unwrap();
+            assert_eq!(modes(&attempts), expected, "{mode}");
+        }
+        // Without `require`, nothing changes.
+        for binding in [ChannelBinding::Disable, ChannelBinding::Prefer] {
+            let attempts =
+                binding_attempts(plan(SslMode::Allow, "db.test"), SslMode::Allow, binding).unwrap();
+            assert_eq!(modes(&attempts), [PgSslMode::Disable, PgSslMode::Require]);
+        }
+        // Nothing can be bound without TLS: `disable` and Unix sockets fail up front.
+        for (mode, host) in [(SslMode::Disable, "db.test"), (SslMode::Require, "/run/pg")] {
+            let result = binding_attempts(plan(mode, host), mode, ChannelBinding::Require);
+            assert!(
+                matches!(
+                    result,
+                    Err(ConnectError::ChannelBinding(
+                        ChannelBindingProblem::NotEncrypted
+                    ))
+                ),
+                "{mode} {host}"
+            );
+        }
     }
 }
