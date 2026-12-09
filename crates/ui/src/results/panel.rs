@@ -195,8 +195,22 @@ impl ResultsPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.run_editable(session, script, None, window, cx);
+    }
+
+    /// Runs `script` on `session` like [`ResultsPanel::run`], and lets the user edit results
+    /// that come from one table with a key, through `edits`: the connection `session` belongs
+    /// to ([`ResultsPanel::show_editable`]).
+    pub fn run_editable(
+        &mut self,
+        session: &Session,
+        script: Script,
+        edits: Option<Rc<dyn EditBackend>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let execution = session.execute(with_fetch_size(script.clone(), cx));
-        self.show(execution, session.time_zone(), window, cx);
+        self.show_editable(execution, session.time_zone(), edits, window, cx);
         let session = session.clone();
         let rerun: Rerun = Rc::new(move |script, cx| {
             let events: Box<dyn ScriptEvents> =
