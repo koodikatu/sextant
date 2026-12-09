@@ -98,7 +98,7 @@ pub(crate) fn init(cx: &mut App) {
             workspace(CommandSpec::new(ShowQueryHistory, |cx| {
                 t!(cx, "command-show-query-history")
             }))
-            .default_keys(&["secondary-shift-e"]),
+            .default_keys(&["secondary-shift-h"]),
             workspace(CommandSpec::new(ShowSavedQueries, |cx| {
                 t!(cx, "command-show-saved-queries")
             }))

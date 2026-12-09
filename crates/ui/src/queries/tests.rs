@@ -628,7 +628,7 @@ async fn the_history_tab_filters_inserts_saves_and_deletes(cx: &mut TestAppConte
     cx.update(|cx| library(cx).update(cx, |library, cx| library.record(recent, cx)));
     let editor = app.editor(cx, &dev, "");
 
-    app.press(cx, "secondary-shift-e");
+    app.press(cx, "secondary-shift-h");
     let view = app
         .workspace
         .read_with(cx, |workspace, _| workspace.history_view())
@@ -693,7 +693,7 @@ async fn the_history_tab_filters_inserts_saves_and_deletes(cx: &mut TestAppConte
     assert_eq!(app.text(cx, &editor), "SELECT 2 AS prod_query");
 
     // Back in the history: open the selected entry in a new editor, on its connection.
-    app.press(cx, "secondary-shift-e");
+    app.press(cx, "secondary-shift-h");
     app.press(cx, "secondary-enter");
     let editors = app.editors(cx);
     assert_eq!(editors.len(), 2);
@@ -705,7 +705,7 @@ async fn the_history_tab_filters_inserts_saves_and_deletes(cx: &mut TestAppConte
     );
 
     // Save the selected entry as a named query.
-    app.press(cx, "secondary-shift-e");
+    app.press(cx, "secondary-shift-h");
     app.press(cx, "secondary-alt-s");
     app.type_text(cx, "Failing prod query");
     app.press(cx, "enter");
@@ -730,7 +730,7 @@ async fn clearing_the_history_asks_first(cx: &mut TestAppContext) {
     app.save(cx, "Kept", "SELECT 3", &[]).await;
 
     // From the history tab, filtered to one connection: only its history goes.
-    app.press(cx, "secondary-shift-e");
+    app.press(cx, "secondary-shift-h");
     let view = app
         .workspace
         .read_with(cx, |workspace, _| workspace.history_view())
@@ -893,7 +893,7 @@ async fn a_database_that_cannot_be_opened_keeps_nothing_and_says_why(cx: &mut Te
 
     let dev = app.dev.clone();
     app.record(cx, &dev, "SELECT 1", 1, Status::Succeeded);
-    app.press(cx, "secondary-shift-e");
+    app.press(cx, "secondary-shift-h");
     let message = app.label(cx, "history-empty").unwrap();
     assert!(
         message.starts_with("The query history is not available: cannot create"),
