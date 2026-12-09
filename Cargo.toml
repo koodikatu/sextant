@@ -27,6 +27,13 @@ sys-locale = "0.3"
 unic-langid = "0.9"
 
 anyhow = "1"
+# Shortest round-trip digits of floats, with the same algorithm (Ryu) and tie-breaking as
+# PostgreSQL's own float output.
+ryu = "1"
+# Time zones for showing `timestamp with time zone` values in the session's time zone. Already
+# in the tree through gpui-kit. `sextant-core` uses only its types; `sextant-pg` loads the time
+# zone database.
+jiff = { version = "1.1", default-features = false, features = ["std"] }
 serde_json = "1"
 thiserror = "2"
 tokio = { version = "1", features = ["rt"] }
@@ -49,6 +56,8 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["s
 tracing-appender = "0.2"
 
 proptest = "1"
+# Benchmarks for hot paths (docs/development-rules.md §4). No plots or parallel statistics.
+criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
 # Test certificates for the TLS-enabled PostgreSQL test server (`sextant-pg`'s `test-support`).
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem", "crypto"] }
 tempfile = "3"
