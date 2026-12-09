@@ -3,9 +3,9 @@
 //! | `sslmode` | Attempts, in order | Server certificate |
 //! |---|---|---|
 //! | `disable` | without TLS | – |
-//! | `allow` | without TLS; with TLS if the server refuses that | not checked |
-//! | `prefer` | TLS if the server offers it; without TLS if the TLS handshake fails or the server refuses the TLS session | not checked |
-//! | `require` | TLS | not checked, unless a root certificate is set (then as `verify-ca`) |
+//! | `allow` | without TLS; with TLS if the server refuses that | checked as `verify-ca` when a root certificate is available, but never refused (see below) |
+//! | `prefer` | TLS if the server offers it; without TLS if the TLS handshake fails or the server refuses the TLS session | checked as `verify-ca` when a root certificate is available, but never refused (see below) |
+//! | `require` | TLS | not checked, unless a root certificate is available (then as `verify-ca`) |
 //! | `verify-ca` | TLS | signed by a trusted authority |
 //! | `verify-full` | TLS | signed by a trusted authority and issued for the host name |
 //!
@@ -16,6 +16,14 @@
 //! is used when the file exists. A root certificate of `system` trusts the operating system's
 //! certificate authorities. A file named explicitly must exist. Unix-socket connections never
 //! use TLS, as in libpq.
+//!
+//! With `allow` and `prefer`, a root certificate (named, `system`, or the default file) makes
+//! Sextant check the server's certificate like `verify-ca`, as libpq does, and a session whose
+//! certificate passes reports [`Verification::Ca`]. Where libpq then refuses a certificate the
+//! root certificate doesn't trust (`prefer` goes on without TLS, `allow` fails), Sextant keeps
+//! the TLS session and reports [`Verification::None`], exactly as without a root certificate:
+//! a root certificate never makes these modes less encrypted or less available. ADR 0009
+//! records why.
 //!
 //! On a TLS session, SCRAM password logins are bound to the session (`SCRAM-SHA-256-PLUS` with
 //! `tls-server-end-point` channel binding, see [`ChannelBindingProblem`]), so a man in the middle
@@ -73,8 +81,9 @@ impl Encryption {
 /// How much of the server's certificate was checked on a TLS session.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Verification {
-    /// Not checked (`sslmode` `allow`, `prefer` or `require`): encrypted, but anyone in the
-    /// middle could pose as the server.
+    /// Not checked: encrypted, but anyone in the middle could pose as the server. `sslmode`
+    /// `allow`, `prefer` or `require` without a root certificate, or `allow` or `prefer` with a
+    /// root certificate that doesn't trust the server's certificate.
     None,
     /// Signed by a trusted certificate authority (`verify-ca`), whatever host it was issued
     /// for.
@@ -218,8 +227,13 @@ pub(crate) struct Attempt {
     pub(crate) mode: PgSslMode,
     /// The TLS setup. `None` only for attempts without TLS.
     config: Option<Arc<ClientConfig>>,
-    /// How much a TLS session made by this attempt checks the server.
+    /// How much a TLS session made by this attempt checks the server: the certificate is
+    /// refused unless it passes this.
     pub(crate) verification: Verification,
+    /// A check of the server's certificate that is made after the handshake but never refuses
+    /// it (`allow` and `prefer` with a root certificate): a session whose certificate passes
+    /// is verified like `verify-ca`.
+    opportunistic: Option<Arc<dyn ServerCertVerifier>>,
 }
 
 impl Attempt {
@@ -228,6 +242,7 @@ impl Attempt {
             mode: PgSslMode::Disable,
             config: None,
             verification: Verification::None,
+            opportunistic: None,
         }
     }
 
@@ -236,6 +251,7 @@ impl Attempt {
             mode,
             config: Some(config),
             verification,
+            opportunistic: None,
         }
     }
 
@@ -253,7 +269,10 @@ impl Attempt {
     pub(crate) fn connector(&self) -> Connector {
         Connector {
             config: self.config.clone(),
+            verification: self.verification,
+            opportunistic: self.opportunistic.clone(),
             used: Arc::new(AtomicBool::new(false)),
+            verified: Arc::new(AtomicBool::new(false)),
             bindable: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -287,16 +306,19 @@ pub(crate) fn plan(
         let verifier = server_verifier(&provider, roots, settings, defaults, verification)?;
         client_config(&provider, verifier, identity.as_ref())
     };
+    // `allow` and `prefer`: checked when a root certificate is available, never refused.
+    let opportunistic = |mode: PgSslMode| -> Result<Attempt, TlsError> {
+        let mut attempt = Attempt::tls(mode, unverified()?, Verification::None);
+        if let Some(roots) = root_certificates(settings, defaults, false)? {
+            let check = server_verifier(&provider, roots, settings, defaults, Verification::Ca)?;
+            attempt.opportunistic = Some(check);
+        }
+        Ok(attempt)
+    };
     Ok(match settings.mode {
         SslMode::Disable => vec![Attempt::plain()],
-        SslMode::Allow => vec![
-            Attempt::plain(),
-            Attempt::tls(PgSslMode::Require, unverified()?, Verification::None),
-        ],
-        SslMode::Prefer => vec![
-            Attempt::tls(PgSslMode::Prefer, unverified()?, Verification::None),
-            Attempt::plain(),
-        ],
+        SslMode::Allow => vec![Attempt::plain(), opportunistic(PgSslMode::Require)?],
+        SslMode::Prefer => vec![opportunistic(PgSslMode::Prefer)?, Attempt::plain()],
         SslMode::Require => match root_certificates(settings, defaults, false)? {
             Some(roots) => vec![Attempt::tls(
                 PgSslMode::Require,
@@ -625,12 +647,16 @@ impl ServerCertVerifier for IgnoreHostName {
     }
 }
 
-/// Sets up TLS for tokio-postgres, and remembers whether it did and whether the session can be
-/// bound to a SCRAM login.
+/// Sets up TLS for tokio-postgres, and remembers whether it did, how much of the server it
+/// checked, and whether the session can be bound to a SCRAM login.
 #[derive(Clone)]
 pub(crate) struct Connector {
     config: Option<Arc<ClientConfig>>,
+    verification: Verification,
+    opportunistic: Option<Arc<dyn ServerCertVerifier>>,
     used: Arc<AtomicBool>,
+    /// Whether the certificate passed the opportunistic check.
+    verified: Arc<AtomicBool>,
     bindable: Arc<AtomicBool>,
 }
 
@@ -638,6 +664,18 @@ impl Connector {
     /// Whether a TLS session was set up through this connector.
     pub(crate) fn was_used(&self) -> bool {
         self.used.load(Ordering::Acquire)
+    }
+
+    /// The encryption of the session made through this connector: none if it made no TLS
+    /// session, otherwise TLS with the verification that session actually got.
+    pub(crate) fn encryption(&self) -> Encryption {
+        if !self.was_used() {
+            Encryption::None
+        } else if self.verified.load(Ordering::Acquire) {
+            Encryption::Tls(Verification::Ca)
+        } else {
+            Encryption::Tls(self.verification)
+        }
     }
 
     /// Why a login through this connector was not bound to its TLS session, when the server
@@ -664,7 +702,9 @@ impl MakeTlsConnect<Socket> for Connector {
         Ok(Handshake {
             config: self.config.clone(),
             name: ServerName::try_from(domain.to_owned()).map_err(|_| domain.to_owned()),
+            opportunistic: self.opportunistic.clone(),
             used: self.used.clone(),
+            verified: self.verified.clone(),
             bindable: self.bindable.clone(),
         })
     }
@@ -674,7 +714,9 @@ impl MakeTlsConnect<Socket> for Connector {
 pub(crate) struct Handshake {
     config: Option<Arc<ClientConfig>>,
     name: Result<ServerName<'static>, String>,
+    opportunistic: Option<Arc<dyn ServerCertVerifier>>,
     used: Arc<AtomicBool>,
+    verified: Arc<AtomicBool>,
     bindable: Arc<AtomicBool>,
 }
 
@@ -692,14 +734,16 @@ impl TlsConnect<Socket> for Handshake {
                 .config
                 .ok_or(HandshakeError(TlsErrorSource::NotConfigured))?;
             let stream = tokio_rustls::TlsConnector::from(config)
-                .connect(name, stream)
+                .connect(name.clone(), stream)
                 .await
                 .map_err(|err| HandshakeError(TlsErrorSource::Io(err)))?;
-            let binding = stream
-                .get_ref()
-                .1
-                .peer_certificates()
-                .and_then(<[_]>::first)
+            let chain = stream.get_ref().1.peer_certificates().unwrap_or_default();
+            if let Some(check) = &self.opportunistic {
+                let passed = passes(check.as_ref(), chain, &name, UnixTime::now());
+                self.verified.store(passed, Ordering::Release);
+            }
+            let binding = chain
+                .first()
                 .and_then(|certificate| binding::tls_server_end_point(certificate));
             self.bindable.store(binding.is_some(), Ordering::Release);
             self.used.store(true, Ordering::Release);
@@ -708,6 +752,22 @@ impl TlsConnect<Socket> for Handshake {
                 binding,
             })
         })
+    }
+}
+
+/// Whether the certificate `chain` the server presented, its own certificate first, passes
+/// `check` for `name` at `now`.
+fn passes(
+    check: &dyn ServerCertVerifier,
+    chain: &[CertificateDer<'_>],
+    name: &ServerName<'_>,
+    now: UnixTime,
+) -> bool {
+    match chain.split_first() {
+        Some((end_entity, intermediates)) => check
+            .verify_server_cert(end_entity, intermediates, name, &[], now)
+            .is_ok(),
+        None => false,
     }
 }
 
@@ -791,7 +851,7 @@ impl tokio_postgres::tls::TlsStream for TlsStream {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::TestCertificates;
+    use crate::test_support::{TLS_SERVER_NAME, TestCertificates};
     use rustls::NamedGroup;
 
     fn settings(mode: SslMode) -> TlsSettings {
@@ -807,6 +867,11 @@ mod tests {
             .iter()
             .map(|a| (a.mode, a.verification, a.config.is_some()))
             .collect()
+    }
+
+    /// Whether each attempt checks the certificate without refusing it.
+    fn opportunistic(attempts: &[Attempt]) -> Vec<bool> {
+        attempts.iter().map(|a| a.opportunistic.is_some()).collect()
     }
 
     fn plan_err(settings: &TlsSettings, defaults: Option<&Path>) -> TlsError {
@@ -836,6 +901,8 @@ mod tests {
         for (mode, expected) in cases {
             let attempts = plan(&settings(mode), "db.test", None).unwrap();
             assert_eq!(shape(&attempts), expected, "{mode}");
+            // Without a root certificate, nothing is checked.
+            assert!(!opportunistic(&attempts).contains(&true), "{mode}");
         }
         for (mode, verification) in [
             (SslMode::Require, Verification::Ca),
@@ -851,6 +918,170 @@ mod tests {
                 "{mode}"
             );
         }
+    }
+
+    #[test]
+    fn allow_and_prefer_check_the_server_when_a_root_certificate_is_available() {
+        use PgSslMode::{Disable, Prefer, Require};
+        let certs = TestCertificates::create().unwrap();
+        let none = Verification::None;
+        let defaults = tempfile::tempdir().unwrap();
+        fs::copy(certs.ca_cert(), defaults.path().join("root.crt")).unwrap();
+
+        for (mode, expected, checked) in [
+            (
+                SslMode::Allow,
+                vec![(Disable, none, false), (Require, none, true)],
+                vec![false, true],
+            ),
+            (
+                SslMode::Prefer,
+                vec![(Prefer, none, true), (Disable, none, false)],
+                vec![true, false],
+            ),
+        ] {
+            // A named root certificate, and libpq's default file.
+            let mut named = settings(mode);
+            named.root_cert = Some(certs.ca_cert());
+            for (settings, dir) in [(named, None), (settings(mode), Some(defaults.path()))] {
+                let attempts = plan(&settings, "db.test", dir).unwrap();
+                // The attempts are the same as without a root certificate: the check never
+                // refuses a certificate, so it never adds or removes a fallback.
+                assert_eq!(shape(&attempts), expected, "{mode}");
+                assert_eq!(opportunistic(&attempts), checked, "{mode}");
+            }
+        }
+
+        // `require` and the verifying modes refuse what they check: no opportunistic check.
+        for mode in [SslMode::Require, SslMode::VerifyCa, SslMode::VerifyFull] {
+            let mut settings = settings(mode);
+            settings.root_cert = Some(certs.ca_cert());
+            let attempts = plan(&settings, "db.test", None).unwrap();
+            assert_eq!(opportunistic(&attempts), [false], "{mode}");
+        }
+    }
+
+    #[test]
+    fn allow_and_prefer_read_the_root_certificate_like_require() {
+        let certs = TestCertificates::create().unwrap();
+        let missing = certs.dir().join("missing.pem");
+        for mode in [SslMode::Allow, SslMode::Prefer] {
+            // A root certificate named explicitly must exist, as for every mode.
+            let mut named = settings(mode);
+            named.root_cert = Some(missing.clone());
+            let err = plan_err(&named, None);
+            assert!(
+                matches!(&err, TlsError::ReadFile { file: CertFile::RootCertificate, path, .. }
+                    if path == &missing),
+                "{mode}: {err}"
+            );
+            // A root certificate that holds nothing usable is an error too.
+            named.root_cert = Some(certs.client_key());
+            let err = plan_err(&named, None);
+            assert!(
+                matches!(
+                    err,
+                    TlsError::InvalidFile {
+                        file: CertFile::RootCertificate,
+                        ..
+                    }
+                ),
+                "{mode}: {err}"
+            );
+            // So is an unusable revocation list next to the root certificate.
+            let mut with_crl = settings(mode);
+            with_crl.root_cert = Some(certs.ca_cert());
+            with_crl.crl = Some(certs.ca_cert());
+            let err = plan_err(&with_crl, None);
+            assert!(
+                matches!(
+                    err,
+                    TlsError::InvalidFile {
+                        file: CertFile::RevocationList,
+                        ..
+                    }
+                ),
+                "{mode}: {err}"
+            );
+        }
+    }
+
+    /// The opportunistic check of `prefer` with `root` as the root certificate.
+    fn opportunistic_check(root: PathBuf, crl: Option<PathBuf>) -> Arc<dyn ServerCertVerifier> {
+        let mut settings = settings(SslMode::Prefer);
+        settings.root_cert = Some(root);
+        settings.crl = crl;
+        let attempts = plan(&settings, TLS_SERVER_NAME, None).unwrap();
+        attempts[0].opportunistic.clone().unwrap()
+    }
+
+    #[test]
+    fn the_opportunistic_check_is_verify_ca() {
+        let certs = TestCertificates::create().unwrap();
+        let chain = read_certificates(CertFile::RootCertificate, &certs.server_cert()).unwrap();
+        let now = UnixTime::now();
+        let name = |host: &str| ServerName::try_from(host.to_owned()).unwrap();
+
+        let trusted = opportunistic_check(certs.ca_cert(), None);
+        assert!(passes(
+            trusted.as_ref(),
+            &chain,
+            &name(TLS_SERVER_NAME),
+            now
+        ));
+        // The host name is not checked, as in `verify-ca`.
+        assert!(passes(trusted.as_ref(), &chain, &name("127.0.0.1"), now));
+        assert!(passes(trusted.as_ref(), &chain, &name("other.test"), now));
+        // A server that presents no certificate passes nothing.
+        assert!(!passes(trusted.as_ref(), &[], &name(TLS_SERVER_NAME), now));
+
+        // Not signed by the root certificate.
+        let untrusted = opportunistic_check(certs.other_ca_cert(), None);
+        assert!(!passes(
+            untrusted.as_ref(),
+            &chain,
+            &name(TLS_SERVER_NAME),
+            now
+        ));
+        // Revoked by the revocation list.
+        let revoked = opportunistic_check(certs.ca_cert(), Some(certs.revoking_crl()));
+        assert!(!passes(
+            revoked.as_ref(),
+            &chain,
+            &name(TLS_SERVER_NAME),
+            now
+        ));
+    }
+
+    #[test]
+    fn a_session_reports_the_verification_it_got() {
+        let certs = TestCertificates::create().unwrap();
+        let mut settings = settings(SslMode::Prefer);
+        settings.root_cert = Some(certs.ca_cert());
+        let attempts = plan(&settings, "db.test", None).unwrap();
+
+        // Without TLS: not encrypted, whatever the attempt planned.
+        for attempt in &attempts {
+            assert_eq!(attempt.connector().encryption(), Encryption::None);
+        }
+        // TLS whose certificate failed the check: encrypted, not verified.
+        let connector = attempts[0].connector();
+        connector.used.store(true, Ordering::Release);
+        assert_eq!(connector.encryption(), Encryption::Tls(Verification::None));
+        // TLS whose certificate passed it: verified like `verify-ca`.
+        connector.verified.store(true, Ordering::Release);
+        assert_eq!(connector.encryption(), Encryption::Tls(Verification::Ca));
+        // Each connection keeps its own result: the next one starts unverified.
+        let next = attempts[0].connector();
+        next.used.store(true, Ordering::Release);
+        assert_eq!(next.encryption(), Encryption::Tls(Verification::None));
+
+        // A refusing mode reports what it checked.
+        let mut settings = settings.clone();
+        settings.mode = SslMode::VerifyFull;
+        let connector = plan(&settings, "db.test", None).unwrap()[0].connector();
+        connector.used.store(true, Ordering::Release);
+        assert_eq!(connector.encryption(), Encryption::Tls(Verification::Full));
     }
 
     #[test]

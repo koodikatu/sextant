@@ -625,11 +625,7 @@ async fn open_once(
         }
         other => other,
     })?;
-    let encryption = if connector.was_used() {
-        Encryption::Tls(attempt.verification)
-    } else {
-        Encryption::None
-    };
+    let encryption = connector.encryption();
     let server_version = connection
         .parameter(SERVER_VERSION)
         .unwrap_or_default()
