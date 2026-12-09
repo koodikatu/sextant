@@ -428,3 +428,15 @@ proptest! {
         }
     }
 }
+
+#[test]
+fn a_script_returns_batches_of_the_size_it_asks_for() {
+    let script = Script::new("SELECT 1");
+    assert_eq!(script.batch_rows(), DEFAULT_BATCH_ROWS);
+    assert_eq!(script.clone().with_batch_rows(250).batch_rows(), 250);
+    assert_eq!(
+        script.with_batch_rows(0).batch_rows(),
+        1,
+        "never empty batches"
+    );
+}

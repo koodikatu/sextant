@@ -2,6 +2,8 @@ name: CI
 
 on:
   pull_request:
+  # The merge queue tests each group of queued PRs on top of `main` and merges on `CI passed`.
+  merge_group:
   push:
     branches: [main]
 
@@ -161,12 +163,20 @@ jobs:
           tool: cargo-nextest
       - run: cargo xtask test --pg-only
 
-  # One stable check name for branch protection.
+  # One stable check name for the `main` ruleset. It fails unless every job above succeeded,
+  # each matrix leg on its own; see scripts/ci-gate.sh.
   ci-passed:
     name: CI passed
     if: always()
     needs: [lint, deny, secrets, licenses, test, coverage, postgres]
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read # list this run's jobs
     steps:
-      - if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') || contains(needs.*.result, 'skipped')
-        run: exit 1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Check that every job and matrix leg succeeded
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NEEDS: ${{ toJSON(needs) }}
+        run: ./scripts/ci-gate.sh "$NEEDS"

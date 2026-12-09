@@ -1,0 +1,523 @@
+//! The connection manager: the saved profiles, and the connections that are open.
+//!
+//! One [`ConnectionManager`] serves the whole app. It owns the [`ProfileStore`], whose methods do
+//! blocking I/O (files, keychain), so every store call runs on the background executor and its
+//! result comes back as a [`Task`]. Opening a connection runs on the `sextant-pg` runtime. The
+//! manager tells the windows what happened through [`ManagerEvent`]s.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, PoisonError};
+
+use gpui_kit::{
+    AnyWindowHandle, App, AppContext as _, Context, Entity, EventEmitter, Global, SharedString,
+    Task,
+};
+use sextant_core::connection::{ConnectionProfile, ProfileId};
+use sextant_core::secret::Secret;
+use sextant_pg::{ConnectError, ConnectParams, Connection, LostReason, Runtime};
+use sextant_store::keychain::{Keychain, KeychainError};
+use sextant_store::profiles::{PasswordChange, ProfileStore, SavedProfile, StoreError};
+
+use super::problem::ConnectionFailure;
+use crate::t;
+
+/// Why the profile store couldn't do what was asked.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StoreFailure {
+    /// There is no profile file: the configuration directory is unknown, or the file hasn't
+    /// been read yet.
+    Unavailable,
+    /// The store reported an error. The text describes it and holds no secret.
+    Failed(String),
+}
+
+impl StoreFailure {
+    fn from_error(err: &StoreError) -> Self {
+        Self::Failed(err.to_string())
+    }
+
+    /// The failure described for the user.
+    pub fn message(&self, cx: &App) -> SharedString {
+        match self {
+            Self::Unavailable => t!(cx, "connection-store-unavailable"),
+            Self::Failed(detail) => t!(cx, "connection-store-failed", detail = detail.as_str()),
+        }
+    }
+}
+
+/// Where the profile file stands.
+#[derive(Clone)]
+enum StoreState {
+    /// No file was given.
+    Missing,
+    /// The file is being read.
+    Loading,
+    /// The file was read.
+    Ready(Arc<Mutex<ProfileStore<DynKeychain>>>),
+    /// The file couldn't be read. It is left untouched.
+    Failed(StoreFailure),
+}
+
+/// Whether a profile's connection is open.
+#[derive(Clone, Debug)]
+pub enum SessionState {
+    /// The connection is being opened.
+    Connecting,
+    /// The connection is open.
+    Open(Arc<Connection>),
+    /// The connection was open and was lost.
+    Lost(LostReason),
+    /// The last attempt to open it failed.
+    Failed(ConnectionFailure),
+}
+
+/// What the manager tells the windows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ManagerEvent {
+    /// The profile's connection is open. `origin` is the window that asked for it.
+    Opened {
+        /// The profile.
+        id: ProfileId,
+        /// The window that opened it.
+        origin: Option<AnyWindowHandle>,
+    },
+    /// The server asks for a password, and none is saved.
+    PasswordNeeded {
+        /// The profile.
+        id: ProfileId,
+        /// The window that opened it.
+        origin: Option<AnyWindowHandle>,
+    },
+    /// Opening the connection failed. See [`ConnectionManager::state`].
+    Failed {
+        /// The profile.
+        id: ProfileId,
+        /// The window that opened it.
+        origin: Option<AnyWindowHandle>,
+    },
+    /// The profile was deleted.
+    Deleted(ProfileId),
+}
+
+/// A keychain of any type, so the store has one type whatever keychain the app or a test uses.
+struct DynKeychain(Box<dyn Keychain>);
+
+impl Keychain for DynKeychain {
+    fn get(&self, account: &str) -> Result<Option<Secret>, KeychainError> {
+        self.0.get(account)
+    }
+
+    fn set(&self, account: &str, secret: &Secret) -> Result<(), KeychainError> {
+        self.0.set(account, secret)
+    }
+
+    fn delete(&self, account: &str) -> Result<(), KeychainError> {
+        self.0.delete(account)
+    }
+}
+
+impl std::fmt::Debug for DynKeychain {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DynKeychain")
+    }
+}
+
+type SharedStore = Arc<Mutex<ProfileStore<DynKeychain>>>;
+
+/// The saved profiles and the open connections.
+pub struct ConnectionManager {
+    store: StoreState,
+    profiles: Vec<SavedProfile>,
+    sessions: HashMap<ProfileId, SessionState>,
+    runtime: Option<Arc<Runtime>>,
+    /// Watches each open connection, and ends with it.
+    watchers: HashMap<ProfileId, Task<()>>,
+}
+
+impl EventEmitter<ManagerEvent> for ConnectionManager {}
+
+/// The app's connection manager.
+struct GlobalManager(Entity<ConnectionManager>);
+
+impl Global for GlobalManager {}
+
+/// Creates the app's connection manager, with no profile file yet. Called by
+/// [`super::init`].
+pub(crate) fn init(cx: &mut App) {
+    let manager = cx.new(|_| ConnectionManager {
+        store: StoreState::Missing,
+        profiles: Vec::new(),
+        sessions: HashMap::new(),
+        runtime: None,
+        watchers: HashMap::new(),
+    });
+    cx.set_global(GlobalManager(manager));
+}
+
+/// The app's connection manager. Call [`crate::init`] first.
+pub fn manager(cx: &App) -> Entity<ConnectionManager> {
+    cx.global::<GlobalManager>().0.clone()
+}
+
+/// Where the saved connections live on this machine: the profile file in the configuration
+/// directory. `None` when the home directory is unknown.
+pub fn default_path() -> Option<PathBuf> {
+    sextant_store::fs::default_config_dir()
+        .map(|dir| dir.join(sextant_store::profiles::PROFILES_FILE))
+}
+
+/// Reads the profiles saved in `path`, with passwords in the operating system's keychain.
+pub fn load_with_os_keychain(path: PathBuf, cx: &mut App) -> Task<()> {
+    load(path, sextant_store::keychain::OsKeychain::new, cx)
+}
+
+/// Reads the profiles saved in `path`, off the UI thread, with passwords in the keychain
+/// `keychain` makes. The keychain is made off the UI thread too: connecting to it can block.
+pub fn load<K: Keychain + 'static>(
+    path: PathBuf,
+    keychain: impl FnOnce() -> K + Send + 'static,
+    cx: &mut App,
+) -> Task<()> {
+    let manager = manager(cx);
+    manager.update(cx, |manager, _| manager.store = StoreState::Loading);
+    let opening = cx.background_spawn(async move {
+        let keychain = DynKeychain(Box::new(keychain()));
+        ProfileStore::open(path, keychain)
+    });
+    cx.spawn(async move |cx| {
+        let opened = opening.await;
+        manager.update(cx, |manager, cx| {
+            match opened {
+                Ok(store) => {
+                    manager.profiles = store.list().to_vec();
+                    manager.store = StoreState::Ready(Arc::new(Mutex::new(store)));
+                    tracing::info!(profiles = manager.profiles.len(), "connections loaded");
+                }
+                Err(err) => {
+                    tracing::warn!("cannot read the connection file");
+                    manager.store = StoreState::Failed(StoreFailure::from_error(&err));
+                }
+            }
+            cx.notify();
+        });
+    })
+}
+
+impl ConnectionManager {
+    /// Every saved profile, in the order they were created.
+    pub fn profiles(&self) -> &[SavedProfile] {
+        &self.profiles
+    }
+
+    /// The profile `id`.
+    pub fn profile(&self, id: &ProfileId) -> Option<&ConnectionProfile> {
+        self.profiles
+            .iter()
+            .find(|saved| &saved.id == id)
+            .map(|saved| &saved.profile)
+    }
+
+    /// Whether the profile file is still being read.
+    pub fn is_loading(&self) -> bool {
+        matches!(self.store, StoreState::Loading)
+    }
+
+    /// Why the profile file couldn't be read, if it couldn't.
+    pub fn load_failure(&self) -> Option<&StoreFailure> {
+        match &self.store {
+            StoreState::Failed(failure) => Some(failure),
+            _ => None,
+        }
+    }
+
+    /// Whether `id`'s connection is open, opening, lost or failed; `None` when it was never
+    /// opened.
+    pub fn state(&self, id: &ProfileId) -> Option<&SessionState> {
+        self.sessions.get(id)
+    }
+
+    /// `id`'s connection, while it is open.
+    pub fn connection(&self, id: &ProfileId) -> Option<Arc<Connection>> {
+        match self.sessions.get(id) {
+            Some(SessionState::Open(connection)) => Some(connection.clone()),
+            _ => None,
+        }
+    }
+
+    fn store(&self) -> Result<SharedStore, StoreFailure> {
+        match &self.store {
+            StoreState::Ready(store) => Ok(store.clone()),
+            StoreState::Failed(failure) => Err(failure.clone()),
+            StoreState::Missing | StoreState::Loading => Err(StoreFailure::Unavailable),
+        }
+    }
+
+    /// Runs `operation` on the store off the UI thread, then takes over the store's profiles.
+    fn with_store<R: Send + 'static>(
+        &mut self,
+        cx: &mut Context<Self>,
+        operation: impl FnOnce(&mut ProfileStore<DynKeychain>) -> Result<R, StoreError> + Send + 'static,
+    ) -> Task<Result<R, StoreFailure>> {
+        let store = match self.store() {
+            Ok(store) => store,
+            Err(failure) => return Task::ready(Err(failure)),
+        };
+        let running = cx.background_spawn(async move {
+            let mut store = store.lock().unwrap_or_else(PoisonError::into_inner);
+            let result = operation(&mut store).map_err(|err| StoreFailure::from_error(&err));
+            (result, store.list().to_vec())
+        });
+        cx.spawn(async move |this, cx| {
+            let (result, profiles) = running.await;
+            this.update(cx, |this, cx| {
+                this.profiles = profiles;
+                cx.notify();
+            })
+            .ok();
+            result
+        })
+    }
+
+    /// Saves a new profile, and its password if one is given.
+    pub fn create(
+        &mut self,
+        profile: ConnectionProfile,
+        password: Option<Secret>,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<ProfileId, StoreFailure>> {
+        self.with_store(cx, move |store| {
+            store.create(profile, password).map(|(id, _)| id)
+        })
+    }
+
+    /// Replaces the profile `id`'s settings, and changes its password as asked. An open
+    /// connection keeps its settings until it is opened again.
+    pub fn update(
+        &mut self,
+        id: ProfileId,
+        profile: ConnectionProfile,
+        password: PasswordChange,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<(), StoreFailure>> {
+        self.with_store(cx, move |store| {
+            store.update(&id, profile, password).map(|_| ())
+        })
+    }
+
+    /// Saves a copy of the profile `id`, with its password, named `name`.
+    pub fn duplicate(
+        &mut self,
+        id: ProfileId,
+        name: String,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<ProfileId, StoreFailure>> {
+        self.with_store(cx, move |store| {
+            let mut profile = store
+                .get(&id)
+                .cloned()
+                .ok_or_else(|| StoreError::NotFound(id.clone()))?;
+            profile.name = name;
+            let password = store.password(&id)?;
+            store.create(profile, password).map(|(id, _)| id)
+        })
+    }
+
+    /// Deletes the profile `id` and its password, closing its connection first.
+    pub fn delete(
+        &mut self,
+        id: ProfileId,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<(), StoreFailure>> {
+        self.disconnect(&id, cx);
+        let deleting = self.with_store(cx, {
+            let id = id.clone();
+            move |store| store.delete(&id)
+        });
+        cx.spawn(async move |this, cx| {
+            let result = deleting.await;
+            if result.is_ok() {
+                this.update(cx, |_, cx| cx.emit(ManagerEvent::Deleted(id)))
+                    .ok();
+            }
+            result
+        })
+    }
+
+    /// The password saved for `id`, from this session or the keychain.
+    pub fn password(
+        &mut self,
+        id: ProfileId,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<Option<Secret>, StoreFailure>> {
+        self.with_store(cx, move |store| store.password(&id))
+    }
+
+    /// The connection runtime, started on first use.
+    pub fn runtime(&mut self) -> Result<Arc<Runtime>, ConnectionFailure> {
+        if let Some(runtime) = &self.runtime {
+            return Ok(runtime.clone());
+        }
+        let runtime =
+            Arc::new(Runtime::new().map_err(|err| ConnectionFailure::no_runtime(err.to_string()))?);
+        self.runtime = Some(runtime.clone());
+        Ok(runtime)
+    }
+
+    /// Opens the connection of profile `id`, with its saved password, or with `password` when
+    /// one is given. A connection that is already open is reported as opened again.
+    ///
+    /// The result comes as a [`ManagerEvent`]: opened, failed, or a password is needed. A
+    /// password given here is kept once the connection opens: in the keychain when the profile
+    /// saves its password, otherwise for this session.
+    pub fn open(
+        &mut self,
+        id: ProfileId,
+        password: Option<Secret>,
+        origin: Option<AnyWindowHandle>,
+        cx: &mut Context<Self>,
+    ) -> Task<()> {
+        let Some(profile) = self.profile(&id).cloned() else {
+            return Task::ready(());
+        };
+        match self.sessions.get(&id) {
+            Some(SessionState::Open(_)) => {
+                cx.emit(ManagerEvent::Opened { id, origin });
+                return Task::ready(());
+            }
+            Some(SessionState::Connecting) => return Task::ready(()),
+            _ => {}
+        }
+        let runtime = match self.runtime() {
+            Ok(runtime) => runtime,
+            Err(failure) => {
+                self.fail(id, failure, origin, cx);
+                return Task::ready(());
+            }
+        };
+        self.sessions.insert(id.clone(), SessionState::Connecting);
+        cx.notify();
+        let given = password.clone();
+        let saved = match password {
+            Some(password) => Task::ready(Ok(Some(password))),
+            None => self.password(id.clone(), cx),
+        };
+        cx.spawn(async move |this, cx| {
+            // Without a readable keychain, connect without the password: the server asks for
+            // one if it needs it, and the user is asked in turn.
+            let password = saved.await.unwrap_or_else(|_| {
+                tracing::warn!("cannot read the saved password");
+                None
+            });
+            let had_password = password.is_some();
+            let params = match ConnectParams::from_profile(&profile, password) {
+                Ok(params) => params,
+                Err(err) => {
+                    let failure = ConnectionFailure::from_error(&ConnectError::Config(err));
+                    this.update(cx, |this, cx| this.fail(id.clone(), failure, origin, cx))
+                        .ok();
+                    return;
+                }
+            };
+            let result = runtime.connect(params).await;
+            this.update(cx, |this, cx| match result {
+                Ok(connection) => this.opened(id, connection, given, origin, cx),
+                Err(ConnectError::PasswordRequired) if !had_password => {
+                    this.sessions.remove(&id);
+                    cx.emit(ManagerEvent::PasswordNeeded { id, origin });
+                    cx.notify();
+                }
+                Err(err) => {
+                    this.fail(id, ConnectionFailure::from_error(&err), origin, cx);
+                }
+            })
+            .ok();
+        })
+    }
+
+    fn fail(
+        &mut self,
+        id: ProfileId,
+        failure: ConnectionFailure,
+        origin: Option<AnyWindowHandle>,
+        cx: &mut Context<Self>,
+    ) {
+        self.sessions
+            .insert(id.clone(), SessionState::Failed(failure));
+        cx.emit(ManagerEvent::Failed { id, origin });
+        cx.notify();
+    }
+
+    fn opened(
+        &mut self,
+        id: ProfileId,
+        connection: Connection,
+        password: Option<Secret>,
+        origin: Option<AnyWindowHandle>,
+        cx: &mut Context<Self>,
+    ) {
+        let connection = Arc::new(connection);
+        let lost = connection.lost();
+        self.sessions
+            .insert(id.clone(), SessionState::Open(connection.clone()));
+        let watched = Arc::downgrade(&connection);
+        self.watchers.insert(
+            id.clone(),
+            cx.spawn({
+                let id = id.clone();
+                async move |this, cx| {
+                    let (_, reason) = lost.await;
+                    this.update(cx, |this, cx| {
+                        // Only if the connection that was lost is still the one in use.
+                        let current = matches!(
+                            this.sessions.get(&id),
+                            Some(SessionState::Open(open)) if Arc::as_ptr(open) == watched.as_ptr()
+                        );
+                        if current {
+                            tracing::info!("connection lost");
+                            this.sessions.insert(id.clone(), SessionState::Lost(reason));
+                            this.watchers.remove(&id);
+                            cx.notify();
+                        }
+                    })
+                    .ok();
+                }
+            }),
+        );
+        if let Some(password) = password {
+            self.keep_password(id.clone(), password, cx);
+        }
+        cx.emit(ManagerEvent::Opened { id, origin });
+        cx.notify();
+    }
+
+    /// Keeps a password the user typed for a connection that then opened.
+    fn keep_password(&mut self, id: ProfileId, password: Secret, cx: &mut Context<Self>) {
+        let keeping = self.with_store(cx, move |store| {
+            let profile = store
+                .get(&id)
+                .cloned()
+                .ok_or_else(|| StoreError::NotFound(id.clone()))?;
+            if profile.save_password {
+                store.update(&id, profile, PasswordChange::Set(password))?;
+            } else {
+                store.remember_for_session(&id, password)?;
+            }
+            Ok(())
+        });
+        cx.background_spawn(async move {
+            if keeping.await.is_err() {
+                tracing::warn!("cannot keep the password");
+            }
+        })
+        .detach();
+    }
+
+    /// Closes the connection of profile `id`, if it is open, and forgets a failed attempt.
+    pub fn disconnect(&mut self, id: &ProfileId, cx: &mut Context<Self>) {
+        self.watchers.remove(id);
+        if self.sessions.remove(id).is_some() {
+            cx.notify();
+        }
+    }
+}
