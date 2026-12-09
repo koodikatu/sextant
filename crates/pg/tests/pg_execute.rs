@@ -691,3 +691,43 @@ async fn a_dropped_execution_still_runs_to_the_end() {
     let events = run(connection.user(), "SELECT count(*) FROM d").await;
     assert_eq!(rows_of(&events, 0), [["5000"]]);
 }
+
+#[tokio::test]
+async fn a_stopped_runtime_ends_the_script_as_interrupted() {
+    let db = TestDatabase::create().await.unwrap();
+    let admin = db.connect().await.unwrap();
+    let (runtime, connection) = connect(&db).await.unwrap();
+    let pid = backend_pid(connection.user()).await.unwrap();
+
+    let mut execution = connection
+        .user()
+        .execute(Script::new("SELECT pg_sleep(60); SELECT 2"));
+    until(&mut execution, |e| *e == Event::Started { statement: 0 })
+        .await
+        .unwrap();
+    wait_for(&admin, pid, "PgSleep").await.unwrap();
+    drop(runtime);
+
+    let rest = events(execution).await;
+    assert_eq!(
+        rest.last(),
+        Some(&Event::Ended(Outcome::Interrupted(
+            QueryError::RuntimeStopped
+        ))),
+        "{rest:?}"
+    );
+    // Whatever the statement saw as the runtime went down, it is reported as the runtime
+    // stopping, not as a lost connection.
+    for event in &rest {
+        if let Event::Finished {
+            result: Err(failure),
+            ..
+        } = event
+        {
+            assert_eq!(failure.error, QueryError::RuntimeStopped);
+        }
+    }
+    let _ = admin
+        .execute("SELECT pg_terminate_backend($1)", &[&pid])
+        .await;
+}
