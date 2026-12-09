@@ -3,7 +3,7 @@
 //! it writable.
 //!
 //! Running statements calls [`guard`] with the script and what runs it, which runs only once the
-//! checks pass. [`check`] is the decision on its own, without a dialog.
+//! checks pass, or [`guard_or_else`] to also learn when they stopped it. [`check`] is the decision on its own, without a dialog.
 //!
 //! - A connection is protected when it is tagged production
 //!   ([`ConnectionProfile::is_protected`]). The confirmation follows the
@@ -11,6 +11,9 @@
 //!   to the next statement.
 //! - Read-only connections are enforced by the server (`default_transaction_read_only`), whatever
 //!   the setting. Sextant also refuses the statements that would turn that off.
+
+use std::cell::RefCell;
+use std::rc::Rc;
 
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::button::ButtonVariant;
@@ -58,6 +61,15 @@ pub fn check(profile: &ConnectionProfile, script: &Script, cx: &App) -> Verdict 
     }
 }
 
+/// Why the checks stopped a script.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stopped {
+    /// The user chose not to run the destructive statements.
+    Declined,
+    /// The connection is read-only, and the script would make it writable.
+    Refused,
+}
+
 /// Checks `script` before it runs on the connection of `profile`, and calls `run` if it may:
 /// at once when [`check`] says so, after the user confirms when it asks. When it refuses, a
 /// notification in `window` says why, and `run` is never called.
@@ -67,6 +79,20 @@ pub fn guard(
     window: &mut Window,
     cx: &mut App,
     run: impl FnOnce(&mut Window, &mut App) + 'static,
+) {
+    guard_or_else(profile, script, window, cx, run, |_, _, _| {});
+}
+
+/// [`guard`], and calls `stopped` instead of `run` when the script doesn't run: when the
+/// checks refuse it, or the user declines the confirmation. Exactly one of the two is called,
+/// unless the confirmation is closed by something else than the user's answer.
+pub fn guard_or_else(
+    profile: &ConnectionProfile,
+    script: &Script,
+    window: &mut Window,
+    cx: &mut App,
+    run: impl FnOnce(&mut Window, &mut App) + 'static,
+    stopped: impl FnOnce(Stopped, &mut Window, &mut App) + 'static,
 ) {
     match check(profile, script, cx) {
         Verdict::Run => run(window, cx),
@@ -83,19 +109,26 @@ pub fn guard(
                     .message(message),
                 cx,
             );
+            stopped(Stopped::Refused, window, cx);
         }
-        Verdict::Confirm(found) => confirm(profile, &found, window, cx, run),
+        Verdict::Confirm(found) => confirm(profile, &found, window, cx, run, stopped),
     }
 }
 
+/// What a confirmation does with the answer: run the script, or say it was declined. Only the
+/// first answer counts.
+type Answer = Rc<RefCell<Option<(Box<dyn FnOnce(&mut Window, &mut App)>, Stop)>>>;
+type Stop = Box<dyn FnOnce(Stopped, &mut Window, &mut App)>;
+
 /// Asks whether to run the destructive statements `found` on the connection of `profile`, and
-/// calls `run` if the user says so.
+/// calls `run` if the user says so, `stopped` if they don't.
 fn confirm(
     profile: &ConnectionProfile,
     found: &[Found],
     window: &mut Window,
     cx: &mut App,
     run: impl FnOnce(&mut Window, &mut App) + 'static,
+    stopped: impl FnOnce(Stopped, &mut Window, &mut App) + 'static,
 ) {
     let title = t!(cx, "safety-confirm-title", name = profile.name.as_str());
     let lines: Vec<SharedString> = found.iter().map(|found| describe(found, cx)).collect();
@@ -107,9 +140,9 @@ fn confirm(
         .into();
     let ok = t!(cx, "safety-confirm-run");
     let cancel = t!(cx, "connection-cancel");
-    let run = std::rc::Rc::new(std::cell::RefCell::new(Some(run)));
+    let answer: Answer = Rc::new(RefCell::new(Some((Box::new(run), Box::new(stopped)))));
     window.open_alert_dialog(cx, move |alert, _, _| {
-        let run = run.clone();
+        let (confirmed, declined) = (answer.clone(), answer.clone());
         alert
             .ok_variant(ButtonVariant::Danger)
             .title(title.clone())
@@ -118,8 +151,17 @@ fn confirm(
             .cancel_text(cancel.clone())
             .show_cancel(true)
             .on_ok(move |_, window, cx| {
-                if let Some(run) = run.borrow_mut().take() {
+                let answer = confirmed.borrow_mut().take();
+                if let Some((run, _)) = answer {
                     run(window, cx);
+                }
+                true
+            })
+            // Escape, the cancel button and a click beside the dialog all cancel.
+            .on_cancel(move |_, window, cx| {
+                let answer = declined.borrow_mut().take();
+                if let Some((_, stopped)) = answer {
+                    stopped(Stopped::Declined, window, cx);
                 }
                 true
             })
