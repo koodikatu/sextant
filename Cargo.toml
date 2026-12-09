@@ -59,6 +59,8 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["s
 tracing-appender = "0.2"
 
 proptest = "1"
+# Snapshot tests of generated SQL and loaded models (development rules §4).
+insta = "1"
 # Benchmarks for hot paths (docs/development-rules.md §4). No plots or parallel statistics.
 criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
 # Test certificates for the TLS-enabled PostgreSQL test server (`sextant-pg`'s `test-support`).
