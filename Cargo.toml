@@ -1,6 +1,8 @@
 [workspace]
 resolver = "3"
 members = ["crates/*", "xtask"]
+# Patched third-party crates are dependencies, not members: see third_party/README.md.
+exclude = ["third_party"]
 
 [workspace.package]
 version = "0.1.0"
@@ -90,6 +92,18 @@ unimplemented = "deny"
 dbg_macro = "deny"
 print_stdout = "deny"
 print_stderr = "deny"
+
+# Patched third-party crates (third_party/README.md).
+[patch.crates-io]
+tokio-postgres = { path = "third_party/tokio-postgres" }
+
+# Debug builds (the dev and test profiles) keep full debug info only for the workspace's own
+# crates. Dependencies get line tables only: backtraces still show the file and line of every
+# frame, but a test binary that links gpui shrinks to a fraction of its size, and so does the
+# memory the linker needs for it. With full debug info, CI's 16 GB aarch64 runner ran out of
+# memory linking several such binaries at once.
+[profile.dev.package."*"]
+debug = "line-tables-only"
 
 [profile.release]
 lto = "thin"

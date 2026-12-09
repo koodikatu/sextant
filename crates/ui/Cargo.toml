@@ -14,6 +14,8 @@ sextant-store.workspace = true
 gpui-kit.workspace = true
 fluent-bundle.workspace = true
 fluent-langneg.workspace = true
+# The time of day a query finished, in the editor's status line.
+jiff.workspace = true
 # Builds gpui-kit's editor highlight style, which only its theme file format can create.
 serde_json.workspace = true
 sys-locale.workspace = true
@@ -22,27 +24,25 @@ unic-langid.workspace = true
 
 [dev-dependencies]
 gpui-kit = { workspace = true, features = ["test-support"] }
+criterion.workspace = true
 fluent-syntax.workspace = true
-insta.workspace = true
+futures-util.workspace = true
 proptest.workspace = true
 skrifa.workspace = true
-criterion.workspace = true
+insta.workspace = true
 tempfile = "3"
+tracing-subscriber.workspace = true
 # The integration tests connect to a real PostgreSQL server through the pg crate's test support.
 sextant-pg = { workspace = true, features = ["test-support"] }
-tokio = { workspace = true, features = ["rt-multi-thread", "sync"] }
-
-[features]
-# Builds the editor benchmark. It links all of gpui into one more large debug binary, so a plain
-# `cargo build --all-targets` leaves it out to keep CI's link memory down; clippy, which runs
-# with `--all-features`, still checks it. Run it with
-# `cargo bench -p sextant-ui --features bench --bench editor`.
-bench = []
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "net", "time", "sync"] }
 
 [[bench]]
 name = "editor"
 harness = false
-required-features = ["bench"]
+
+[[bench]]
+name = "grid"
+harness = false
 
 [lints]
 workspace = true

@@ -8,6 +8,7 @@ pub mod fonts;
 pub mod i18n;
 pub mod keymap;
 pub mod palette;
+pub mod results;
 pub mod safety;
 pub mod settings;
 pub mod sql_editor;
@@ -54,6 +55,7 @@ pub fn init(cx: &mut App) {
                 .default_keys(&["secondary-q"]),
         ],
     );
+    results::init(cx);
     workspace::init(cx);
     connections::init(cx);
     transactions::init(cx);

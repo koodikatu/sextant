@@ -602,15 +602,19 @@ async fn cancels_a_load_waiting_for_the_metadata_session() {
         .await
         .unwrap();
 
+    // The server ignores a cancel request that arrives before the statement has started, so
+    // the sleep must be running on the server before it can be cancelled.
     let busy = fixture
         .connection
         .metadata()
         .query_text("SELECT pg_sleep(60)");
-    // A cancel request that reaches the server before the statement starts is ignored: wait
-    // until the server runs it.
-    wait_for_activity(&fixture.admin, &metadata_pid, "wait_event = 'PgSleep'")
-        .await
-        .unwrap();
+    wait_for_activity(
+        &fixture.admin,
+        &metadata_pid,
+        "state = 'active' AND wait_event = 'PgSleep'",
+    )
+    .await
+    .unwrap();
     let loading = introspector.tables(shop.id.oid, PageRequest::default());
     let started = Instant::now();
     loading.cancel();

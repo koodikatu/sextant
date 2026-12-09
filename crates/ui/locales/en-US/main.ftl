@@ -18,8 +18,6 @@ workspace-sidebar-empty = No connections yet.
 workspace-editor-title = Editor
 # The title of the results panel at the bottom. Also its accessible name.
 workspace-results-title = Results
-# Shown in the results panel before any query has run.
-workspace-results-empty = Run a query to see its results here.
 # Tooltip of the small button that closes a tab.
 workspace-tab-close = Close tab
 # Accessible name of the dot on a tab whose changes are not saved.
@@ -67,6 +65,124 @@ workspace-resize-mode-results = Results
 # In the resize hint, after the Escape key, which ends resizing.
 workspace-resize-mode-done = Done
 
+## Results panel: the grid of a query's results, at the bottom of the window
+
+# The title in the results panel's header. Also the accessible name of the grid.
+results-title = Results
+results-empty = Run a query to see its results here.
+# The tab of one result when a script returned several.
+# Variables:
+#   $number (Number) - the result's number, counted from 1.
+results-tab = Result { $number }
+# Shown in the grid of a result with no rows.
+results-no-rows = No rows
+# Shown in the grid when the filter matches none of the fetched rows.
+results-no-matching-rows = No rows match the filter
+# Placeholder of the box that filters the fetched rows.
+results-filter-placeholder = Filter rows
+# Button shown when fetching stopped at the fetch limit: fetches more rows.
+results-fetch-more = Fetch more
+# Button shown while a query runs: cancels it.
+results-cancel = Cancel
+# A binary (bytea) value in a cell: its hex digits, then its size.
+# Variables:
+#   $value (String) - the start of the value in hex, such as \x0102…
+#   $bytes (Number) - the size of the value in bytes.
+results-cell-bytes = { $value } ({ $bytes ->
+    [one] 1 byte
+   *[other] { $bytes } bytes
+})
+
+# Status line of the results panel, for the result shown.
+# Variables:
+#   $rows (Number) - how many rows were fetched.
+results-status-streaming = { $rows ->
+    [one] 1 row so far…
+   *[other] { $rows } rows so far…
+}
+results-status-paused = { $rows ->
+    [one] Paused at the fetch limit after 1 row. More rows are waiting.
+   *[other] Paused at the fetch limit after { $rows } rows. More rows are waiting.
+}
+# Variables:
+#   $rows (Number) - how many rows the result has.
+#   $duration (String) - how long the query took, such as "35 ms".
+results-status-complete = { $rows ->
+    [one] 1 row in { $duration }
+   *[other] { $rows } rows in { $duration }
+}
+results-status-canceled-after = { $rows ->
+    [one] Canceled after 1 row
+   *[other] Canceled after { $rows } rows
+}
+results-status-failed-after = { $rows ->
+    [one] Failed after 1 row
+   *[other] Failed after { $rows } rows
+}
+# The status line with a note after it, such as the filter's.
+# Variables:
+#   $status (String) - the status.
+#   $note (String) - the note.
+results-status-with-note = { $status } · { $note }
+# Note while the fetched rows are being sorted or filtered.
+results-status-sorting = Sorting…
+# Note while a filter is on.
+# Variables:
+#   $shown (Number) - how many fetched rows match the filter.
+results-status-matching = { $shown ->
+    [one] 1 matches the filter
+   *[other] { $shown } match the filter
+}
+# Status line while a script runs and has returned no rows yet.
+results-status-running = Running…
+# Status line of a script that was canceled before it returned rows.
+results-status-canceled = Canceled
+# Status line of a script that ended without returning rows.
+results-status-done = Done
+# Status line of a script whose last statement changed rows or returned none.
+# Variables:
+#   $rows (Number) - how many rows the statement changed.
+#   $duration (String) - how long it took, such as "35 ms".
+results-status-statement-done = { $rows ->
+    [one] 1 row affected in { $duration }
+   *[other] { $rows } rows affected in { $duration }
+}
+# Status line of a script that could not go on.
+# Variables:
+#   $reason (String) - why, such as "The connection to the server was lost."
+results-status-interrupted = Stopped: { $reason }
+# Shown under the header when a statement of the script failed.
+# Variables:
+#   $statement (Number) - the statement's number in the script, counted from 1.
+#   $message (String) - the error message, usually PostgreSQL's own.
+results-error-statement = Statement { $statement } failed: { $message }
+results-error-canceled = The query was canceled.
+results-error-connection-lost = The connection to the server was lost.
+results-error-protocol = The server sent an unexpected response.
+results-error-runtime-stopped = Sextant stopped the connection.
+# A duration below a second.
+# Variables:
+#   $ms (Number) - milliseconds.
+results-duration-ms = { $ms } ms
+# A duration of a second or more.
+# Variables:
+#   $seconds (String) - seconds with one decimal, such as "1.5".
+results-duration-s = { $seconds } s
+
+# The title of the cell viewer, which shows one value in full.
+# Variables:
+#   $column (String) - the column's name.
+#   $type (String) - the column's type, such as "jsonb".
+results-viewer-title = { $column } ({ $type })
+# Shown in the cell viewer for a NULL value.
+results-viewer-null = NULL: no value
+# Shown in the cell viewer under a value too long to show whole.
+# Variables:
+#   $chars (Number) - how many characters are shown.
+results-viewer-truncated = Showing the first { $chars } characters. Copy value copies all of it.
+# Button in the cell viewer that copies the whole value.
+results-viewer-copy = Copy value
+
 ## Commands: the names of actions in the command palette and in the keymap file
 
 command-quit = Quit
@@ -106,6 +222,17 @@ command-test-connection = Test connection
 command-disconnect = Disconnect
 # Opens the user's keymap file, where shortcuts are changed, in the system's text editor.
 command-open-keymap-file = Open keymap file
+# Opens the keyboard shortcuts view in a tab, where every command's shortcuts can be changed.
+command-open-keyboard-shortcuts = Open keyboard shortcuts
+# The commands of the list in the keyboard shortcuts view. "Shortcut" there is a key combination
+# that runs a command.
+command-select-next-shortcut = Select the next command's shortcuts
+command-select-previous-shortcut = Select the previous command's shortcuts
+command-change-shortcut = Change the selected command's shortcut
+command-add-shortcut = Add a shortcut to the selected command
+command-remove-shortcuts = Remove the selected command's shortcuts
+command-reset-shortcuts = Reset the selected command's shortcuts
+command-focus-shortcut-search = Search keyboard shortcuts
 # Opens the settings view in a tab.
 command-open-settings = Open settings
 # Opens the user's settings file in the system's text editor.
@@ -123,6 +250,44 @@ command-rollback = Roll back
 # Turns auto-commit on or off for the active tab's connection. With auto-commit on, each
 # statement is saved as soon as it runs; with it off, changes wait for Commit.
 command-toggle-auto-commit = Turn auto-commit on or off
+command-results-move-up = Results: move up
+command-results-move-down = Results: move down
+command-results-move-left = Results: move left
+command-results-move-right = Results: move right
+command-results-move-page-up = Results: move one page up
+command-results-move-page-down = Results: move one page down
+command-results-move-to-row-start = Results: move to the first column
+command-results-move-to-row-end = Results: move to the last column
+command-results-move-to-top = Results: move to the first row
+command-results-move-to-bottom = Results: move to the last row
+command-results-select-up = Results: extend the selection up
+command-results-select-down = Results: extend the selection down
+command-results-select-left = Results: extend the selection left
+command-results-select-right = Results: extend the selection right
+command-results-select-page-up = Results: extend the selection one page up
+command-results-select-page-down = Results: extend the selection one page down
+command-results-select-to-row-start = Results: extend the selection to the first column
+command-results-select-to-row-end = Results: extend the selection to the last column
+command-results-select-to-top = Results: extend the selection to the first row
+command-results-select-to-bottom = Results: extend the selection to the last row
+command-results-select-rows = Results: select whole rows
+command-results-select-all = Results: select all
+command-results-copy-with-headers = Results: copy with column names
+command-results-copy-as-csv = Results: copy as CSV
+command-results-copy-as-json = Results: copy as JSON
+command-results-copy-as-sql-values = Results: copy as SQL values
+command-results-open-cell-viewer = Results: show the whole value
+command-results-sort-by-column = Results: sort by this column
+command-results-filter-rows = Results: filter rows
+command-results-widen-column = Results: widen the column
+command-results-narrow-column = Results: narrow the column
+command-results-fit-column = Results: fit the column to its values
+command-results-next-result = Results: next result
+command-results-previous-result = Results: previous result
+# Fetches more rows of a result that stopped at the fetch limit.
+command-results-fetch-more = Results: fetch more rows
+# Cancels the running query with a cancel request to the server.
+command-results-cancel-query = Results: cancel the query
 command-new-sql-editor = New SQL editor
 command-open-sql-file = Open SQL file
 command-save = Save
@@ -142,6 +307,18 @@ command-add-cursor-above = Add cursor above
 command-add-cursor-below = Add cursor below
 command-indent = Indent
 command-outdent = Outdent
+# Runs the selected SQL, or the statement the cursor is on when nothing is selected.
+command-run-statement = Run statement
+# Runs every statement of the editor's script, one after another.
+command-run-script = Run script
+# Stops the running query on the server.
+command-cancel-run = Cancel query
+# Moves the cursor to where the last run's error is in the script.
+command-go-to-error = Go to error
+# Hides the last run's error.
+command-dismiss-error = Dismiss error
+# Opens a list of saved connections to choose the one the editor runs its SQL on.
+command-choose-connection = Choose connection
 
 ## SQL editor
 
@@ -159,6 +336,146 @@ sql-editor-open-failed = { $file } could not be opened
 sql-editor-save-failed = { $file } could not be saved
 # Shown under the open error when the file isn't UTF-8 text.
 sql-editor-not-utf8 = The file is not UTF-8 text, the only encoding the editor reads.
+# In the editor's status line when no connection is chosen for it.
+sql-editor-no-connection = No connection
+
+## Connection picker: chooses the connection a SQL editor runs on
+
+# Placeholder of the picker's search field.
+connection-picker-placeholder = Choose a connection…
+# Accessible name of the picker's search field.
+connection-picker-label = Connection for this editor
+# Shown when there is no saved connection to choose.
+connection-picker-empty = No saved connections. Create one first.
+
+## Running SQL from the editor: the status line under the text and the inline error
+
+# Variables:
+#   $name (String) - the connection's name.
+run-status-connecting = Connecting to { $name }…
+# A run started but waits for the session, which is busy.
+# Variables:
+#   $elapsed (String) - how long it has waited, such as "1.2 s".
+run-status-waiting = Waiting for the session… { $elapsed }
+# Variables:
+#   $statement (Number) - the running statement, counted from 1.
+#   $total (Number) - how many statements run.
+#   $rows (Number) - rows the statement returned so far.
+#   $elapsed (String) - how long the run has taken so far, such as "1.2 s".
+run-status-running = { $total ->
+    [one] Running
+   *[other] Running statement { $statement } of { $total }
+}{ $rows ->
+    [0] {""}
+    [one] {" "}· 1 row so far
+   *[other] {" "}· { $rows } rows so far
+} · { $elapsed }
+# The cancel request was sent; the server is stopping the statement.
+# Variables:
+#   $elapsed (String) - how long the run has taken so far.
+run-status-canceling = Canceling… { $elapsed }
+# The statement returned rows.
+# Variables:
+#   $rows (Number) - how many rows it returned.
+#   $elapsed (String) - how long it took, such as "35 ms".
+#   $at (String) - the time of day it finished, such as "14:03:12".
+run-status-rows = { $rows ->
+    [one] 1 row
+   *[other] { $rows } rows
+} in { $elapsed } · at { $at }
+# The statement changed rows or did something else, such as creating a table.
+# Variables:
+#   $rows (Number) - how many rows it inserted, updated, deleted or copied; 0 for others.
+#   $elapsed (String) - how long it took.
+#   $at (String) - the time of day it finished.
+run-status-affected = { $rows ->
+    [0] Done
+    [one] 1 row affected
+   *[other] { $rows } rows affected
+} in { $elapsed } · at { $at }
+# Variables:
+#   $total (Number) - how many statements ran.
+#   $elapsed (String) - how long they took together.
+#   $at (String) - the time of day the last one finished.
+run-status-script-done = { $total } statements done in { $elapsed } · at { $at }
+# The script ended without running a statement.
+# Variables:
+#   $at (String) - the time of day it ended.
+run-status-nothing = Nothing ran · at { $at }
+# Variables:
+#   $statement (Number) - the statement that failed, counted from 1.
+#   $total (Number) - how many statements the script had.
+#   $elapsed (String) - how long the run took.
+#   $at (String) - the time of day it failed.
+run-status-failed = { $total ->
+    [one] Failed
+   *[other] Statement { $statement } of { $total } failed
+} after { $elapsed } · at { $at }
+# Variables:
+#   $elapsed (String) - how long the run took until it stopped.
+#   $at (String) - the time of day it stopped.
+run-status-canceled = Canceled after { $elapsed } · at { $at }
+# The run stopped because the connection broke.
+# Variables:
+#   $reason (String) - why, such as "The connection to the server was lost."
+#   $at (String) - the time of day it stopped.
+run-status-interrupted = Stopped: { $reason } · at { $at }
+# Variables:
+#   $ms (Number) - milliseconds.
+run-duration-ms = { $ms } ms
+# Variables:
+#   $seconds (String) - seconds with one decimal, such as "1.2".
+run-duration-s = { $seconds } s
+# Variables:
+#   $minutes (Number) - whole minutes.
+#   $seconds (Number) - the seconds after them.
+run-duration-min = { $minutes } min { $seconds } s
+run-notice-no-connection = Choose a connection for this editor first.
+run-notice-no-statement = The cursor isn't on a statement. Put it on one, or select what to run.
+run-notice-nothing-to-run = There is no statement to run, only comments or blank lines.
+run-notice-already-running = A query is still running. Cancel it first with Escape.
+run-notice-connection-missing = This editor's connection was deleted. Choose another one.
+# Variables:
+#   $name (String) - the connection's name.
+run-connection-lost = The connection to { $name } was lost.
+run-error-canceled = The query was canceled.
+run-error-connection-lost = The connection to the server was lost.
+run-error-runtime-stopped = Sextant is shutting down.
+# Variables:
+#   $detail (String) - what the server sent, untranslated.
+run-error-protocol = The server sent an unexpected response: { $detail }
+run-error-other = The query failed.
+# The first line of an error from the server.
+# Variables:
+#   $severity (String) - the server's severity, such as ERROR, untranslated.
+#   $code (String) - the SQLSTATE code, such as 42703.
+#   $message (String) - the server's message, untranslated.
+run-error-headline = { $severity } { $code }: { $message }
+# Labels of the further lines of an error from the server.
+run-error-detail = Detail
+run-error-hint = Hint
+# Where the error happened, such as a line of a function.
+run-error-context = Where
+# Variables:
+#   $statement (Number) - the statement that failed, counted from 1.
+#   $total (Number) - how many statements the run had.
+#   $line (Number) - the error's line in the script, counted from 1.
+#   $column (Number) - its column, counted from 1.
+run-error-place = { $total ->
+    [one] Line { $line }, column { $column }
+   *[other] Statement { $statement } of { $total }, line { $line }, column { $column }
+}
+# Variables:
+#   $statement (Number) - the statement that failed, counted from 1.
+#   $total (Number) - how many statements the run had.
+run-error-statement = { $total ->
+    [one] In the statement that ran
+   *[other] In statement { $statement } of { $total }
+}
+# The failed statement was edited or deleted since it ran, so its error isn't marked.
+# Variables:
+#   $place (String) - where the error was, such as "Line 3, column 8".
+run-error-changed = { $place }, before the script was edited
 
 ## Status bar: the line at the bottom of the window that shows the active tab's connection
 
@@ -364,6 +681,13 @@ palette-placeholder = Type a command
 palette-label = Search commands
 # Shown in the command palette when no command matches what was typed.
 palette-no-match = No matching commands
+# The comment at the top of the state file, where the app keeps what it remembers between runs,
+# such as the commands recently run from the command palette. The file is rewritten by the app.
+# Variables:
+#   $app (String) - the product name, "Sextant". Never translate or hardcode it.
+state-file-header =
+    What { $app } remembers between runs, such as the commands you ran recently from the command
+    palette. { $app } rewrites this file as you use it, so changes made here may be lost.
 
 ## Keymap file: shortcuts the user changed. Variables named $file hold the file name,
 ## "keymap.toml". $action holds an action's name in the file, such as "workspace::CloseTab".
@@ -387,6 +711,16 @@ keymap-problem-unknown-action = { $action } is not an action. Its shortcuts were
 keymap-problem-invalid-keys = "{ $keys }" is not a valid key combination for { $action }. It was ignored.
 # $first and $second are the names of two commands, as shown in the command palette.
 keymap-problem-conflict = { $keys } is the shortcut of both "{ $first }" and "{ $second }". Only one of them will run.
+# Title of the error shown when a shortcut changed in the keyboard shortcuts view couldn't be
+# saved in the keymap file. One of the four messages below follows it.
+keymap-change-failed-title = The shortcut could not be saved in { $file }
+# $detail is the operating system's error message.
+keymap-change-failed-io = { $detail }
+# $detail is the TOML parser's error message; $line is the line number.
+keymap-change-failed-syntax-line = { $file } has an error on line { $line }: { $detail }. Fix the file, then change the shortcut again.
+# $detail is the TOML parser's error message.
+keymap-change-failed-syntax = { $file } has an error: { $detail }. Fix the file, then change the shortcut again.
+keymap-change-failed-bindings = "bindings" in { $file } must be a table, written [bindings]. Fix the file, then change the shortcut again.
 # Title of the error shown when the keymap file doesn't exist and couldn't be created.
 keymap-create-failed-title = { $file } could not be created
 # The error under that title. $detail is the operating system's error message.
@@ -410,6 +744,39 @@ keymap-file-header =
     such as "ctrl-shift-p". Separate keystrokes that are pressed one after another with a space,
     such as "ctrl-k ctrl-s". An empty list removes every shortcut of the action.
 
+## Keyboard shortcuts view: every command with its shortcuts, to change them without editing
+## the keymap file. Variables named $file hold the file name, "keymap.toml". Never translate it.
+
+# The title of the view and of its tab. Also the accessible name of the list of commands.
+shortcuts-title = Keyboard shortcuts
+# Placeholder of the search field at the top of the view.
+shortcuts-search-placeholder = Search by command or by keys, such as Ctrl+B
+# Accessible name of the search field.
+shortcuts-search-label = Search keyboard shortcuts
+# Shown when no command matches what was typed. $query is what was typed.
+shortcuts-no-match = No command matches "{ $query }".
+# Button that opens the keymap file in the system's text editor.
+shortcuts-open-file = Open { $file }
+# Shown in place of the keys of a command that has no shortcut.
+shortcuts-none = No shortcut
+# Next to a command whose shortcuts were changed from the defaults.
+shortcuts-customized = Changed
+# Under a command that shares a shortcut with another command, which is named by $other.
+shortcuts-conflict = Shares a shortcut with "{ $other }"
+# Buttons of the selected command, and the hints at the bottom of the view.
+shortcuts-change = Change
+shortcuts-add = Add
+shortcuts-remove = Remove
+shortcuts-reset = Reset to default
+# Shown while a new shortcut is recorded, before any key is pressed.
+shortcuts-recording = Press the new shortcut
+shortcuts-recording-add = Press the shortcut to add
+# Under the keys being recorded.
+shortcuts-recording-hint = Enter saves it, Escape cancels. Keys pressed one after another form a sequence.
+# Shown when a key that can't be part of a shortcut was pressed. $keys is the key, as written in
+# the keymap file.
+shortcuts-rejected-key = { $keys } can't be used in a shortcut.
+
 ## Settings: the settings view, the settings file and its problems. Variables named $file hold
 ## the file name, "settings.toml". $key holds a setting's name in the file, such as
 ## "editor.font_size". Never translate those values.
@@ -423,6 +790,8 @@ settings-search-label = Search settings
 # Shown in the settings view when no setting matches what was typed.
 # $query is what was typed.
 settings-no-match = No setting matches "{ $query }".
+# Button in the settings view that opens the keyboard shortcuts view.
+settings-open-shortcuts = Keyboard shortcuts
 # Button in the settings view that opens the settings file in the system's text editor.
 settings-open-file = Open { $file }
 # Below each setting: its default value. $value is the value, such as "13" or "On".

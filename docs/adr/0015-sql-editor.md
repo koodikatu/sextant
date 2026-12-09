@@ -44,7 +44,8 @@ function body.
   end exactly where the server ends them.
 - **The highlighter** (`crates/ui/src/sql_editor/highlight.rs`) implements `InputHighlighter`
   on that lexer. It keeps the tokens of the whole buffer and, on each edit, lexes again only from
-  the token before the edit until the new tokens line up with the old ones again, then shifts
+  the first token whose lexing read the edited text (the lexer reports, for each token, how far
+  into the text it looked) until the new tokens line up with the old ones again, then shifts
   the rest. A property test checks that this always gives the same tokens as lexing everything.
   Dollar-quoted bodies of `CREATE FUNCTION ... AS` and `DO` in SQL or PL/pgSQL are highlighted
   as code; other dollar-quoted strings are strings.
@@ -56,7 +57,7 @@ function body.
 
 - Highlighting is right for PostgreSQL's literals and comments, verified against real servers,
   with no C toolchain or grammar files to ship.
-- Typing re-lexes a few tokens. Measured with `cargo bench -p sextant-ui --features bench --bench editor` on a
+- Typing re-lexes a few tokens. Measured with `cargo bench -p sextant-ui --bench editor` on a
   10,000-line script: a keystroke to the next frame takes about 3.4 ms, re-highlighting after a
   typed letter about 0.06 ms, the worst-case edit (a quote that changes the rest of the script)
   about 1.2 ms, and lexing the whole script when it is opened about 3 ms.

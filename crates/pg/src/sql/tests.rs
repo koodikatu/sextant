@@ -282,6 +282,126 @@ fn scripts_are_cheap_to_clone_and_compare_by_content() {
     assert_ne!(script, Script::new("SELECT 2"));
 }
 
+/// The SQL of the statement the cursor marked `|` in `text` is on.
+fn at_cursor(marked: &str) -> Option<String> {
+    let offset = marked.find('|').unwrap();
+    let text = marked.replacen('|', "", 1);
+    let script = Script::statement_at(text.as_str(), offset)?;
+    assert_eq!(script.statements().len(), 1);
+    assert_eq!(script.text(), text, "the script keeps the whole text");
+    Some(script.sql(&script.statements()[0]).to_owned())
+}
+
+#[test]
+fn the_cursor_inside_a_statement_or_on_its_semicolon_runs_it() {
+    let text = "SELECT 1;\nSELECT |2;\nSELECT 3;";
+    assert_eq!(at_cursor(text).as_deref(), Some("SELECT 2"));
+    assert_eq!(
+        at_cursor("|SELECT 1; SELECT 2").as_deref(),
+        Some("SELECT 1")
+    );
+    assert_eq!(
+        at_cursor("SELECT 1|; SELECT 2").as_deref(),
+        Some("SELECT 1")
+    );
+    assert_eq!(
+        at_cursor("SELECT 1;| SELECT 2").as_deref(),
+        Some("SELECT 1")
+    );
+    assert_eq!(
+        at_cursor("SELECT 1 ;|\nSELECT 2").as_deref(),
+        Some("SELECT 1")
+    );
+    assert_eq!(
+        at_cursor("SELECT 1; |SELECT 2").as_deref(),
+        Some("SELECT 2")
+    );
+    assert_eq!(
+        at_cursor("SELECT 1; SELECT 2|").as_deref(),
+        Some("SELECT 2")
+    );
+    let multi_line = "SELECT a,\n       b\n  FROM |t\n WHERE x;\nSELECT 2;";
+    assert_eq!(
+        at_cursor(multi_line).as_deref(),
+        Some("SELECT a,\n       b\n  FROM t\n WHERE x")
+    );
+}
+
+#[test]
+fn the_cursor_between_statements_runs_the_one_on_its_line_or_the_adjacent_line() {
+    // Same line: the statement before, then the one after.
+    assert_eq!(
+        at_cursor("SELECT 1;   |\nSELECT 2;").as_deref(),
+        Some("SELECT 1")
+    );
+    assert_eq!(
+        at_cursor("SELECT 1;\n  |  SELECT 2;").as_deref(),
+        Some("SELECT 2")
+    );
+    assert_eq!(
+        at_cursor("SELECT 1; -- done |\nSELECT 2;").as_deref(),
+        Some("SELECT 1")
+    );
+    // The line right after a statement, as after typing it and pressing Enter.
+    assert_eq!(at_cursor("SELECT 1\n|").as_deref(), Some("SELECT 1"));
+    assert_eq!(
+        at_cursor("SELECT 1;\n|\n\nSELECT 2").as_deref(),
+        Some("SELECT 1")
+    );
+    // The line right before a statement, such as its comment.
+    assert_eq!(
+        at_cursor("SELECT 1;\n\n\n-- second|\nSELECT 2;").as_deref(),
+        Some("SELECT 2")
+    );
+    // Sandwiched between two adjacent lines: the statement before wins.
+    assert_eq!(
+        at_cursor("SELECT 1;\n|\nSELECT 2;").as_deref(),
+        Some("SELECT 1")
+    );
+}
+
+#[test]
+fn far_from_any_statement_the_cursor_runs_nothing() {
+    assert_eq!(at_cursor("SELECT 1;\n\n|\n\nSELECT 2;"), None);
+    assert_eq!(at_cursor("|"), None);
+    assert_eq!(at_cursor("-- only a comment|"), None);
+    assert_eq!(at_cursor("|\n\n\nSELECT 1"), None);
+    assert_eq!(at_cursor("SELECT 1;\n\n\n|"), None);
+}
+
+#[test]
+fn copy_data_belongs_to_its_copy_statement() {
+    let text = "COPY t FROM STDIN;\n1\ta\n2\t|b\n\\.\nSELECT 1;";
+    assert_eq!(at_cursor(text).as_deref(), Some("COPY t FROM STDIN"));
+    let script = Script::statement_at(text.replacen('|', "", 1), text.find('|').unwrap()).unwrap();
+    assert_eq!(
+        script.copy_data(&script.statements()[0]),
+        Some("1\ta\n2\tb\n"),
+        "the data goes with it"
+    );
+    let end_marker = "COPY t FROM STDIN;\n1\n\\.|\nSELECT 1;";
+    assert_eq!(at_cursor(end_marker).as_deref(), Some("COPY t FROM STDIN"));
+}
+
+#[test]
+fn cursor_offsets_are_clamped_to_the_text_and_its_characters() {
+    let text = "SELECT 'é'";
+    let script = Script::statement_at(text, 9).unwrap();
+    assert_eq!(script.sql(&script.statements()[0]), text);
+    assert!(Script::statement_at(text, 1000).is_some(), "past the end");
+}
+
+#[test]
+fn errors_in_a_statement_at_the_cursor_map_to_the_whole_text() {
+    let text = "SELECT 1;\n\nSELECT nope\n  FROM t;\nSELECT 3;";
+    let cursor = text.find("FROM").unwrap();
+    let script = Script::statement_at(text, cursor).unwrap();
+    let statement = &script.statements()[0];
+    let mapped = script.server_position(statement, 8);
+    assert_eq!(mapped.offset, text.find("nope").unwrap());
+    assert_eq!((mapped.line, mapped.column), (2, 7));
+}
+
 // Property tests: statements built from tricky fragments, joined into a script, must come back
 // exactly.
 
@@ -416,6 +536,39 @@ proptest! {
     }
 
     #[test]
+    fn the_statement_at_the_cursor_is_one_of_the_scripts(
+        text in "[a-z;' \n-]{0,60}",
+        offset in 0usize..65,
+    ) {
+        let all = Script::new(text.as_str());
+        let statements = all.statements();
+        match statement_at(&text, statements, offset) {
+            Some(index) => {
+                let chosen = &statements[index];
+                let one = Script::statement_at(text.as_str(), offset).unwrap();
+                prop_assert_eq!(one.statements(), std::slice::from_ref(chosen));
+                // The chosen statement is within a line of the cursor.
+                let offset = offset.min(text.len());
+                let (from, to) = if offset < chosen.range.start {
+                    (offset, chosen.range.start)
+                } else {
+                    (chosen.range.end.min(offset), offset)
+                };
+                prop_assert!(text[from..to].matches('\n').count() <= 1);
+            }
+            None => prop_assert!(Script::statement_at(text.as_str(), offset).is_none()),
+        }
+        // A cursor inside a statement always runs that statement.
+        for (index, statement) in statements.iter().enumerate() {
+            for inside in statement.range.clone() {
+                if text.is_char_boundary(inside) {
+                    prop_assert_eq!(statement_at(&text, statements, inside), Some(index));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn a_selection_only_has_statements_inside_it(
         text in "[a-z;' \n]{0,40}",
         start in 0usize..45,
@@ -427,4 +580,16 @@ proptest! {
             prop_assert!(statement.range.end <= (start + len).min(text.len()));
         }
     }
+}
+
+#[test]
+fn a_script_returns_batches_of_the_size_it_asks_for() {
+    let script = Script::new("SELECT 1");
+    assert_eq!(script.batch_rows(), DEFAULT_BATCH_ROWS);
+    assert_eq!(script.clone().with_batch_rows(250).batch_rows(), 250);
+    assert_eq!(
+        script.with_batch_rows(0).batch_rows(),
+        1,
+        "never empty batches"
+    );
 }
