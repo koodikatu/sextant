@@ -143,21 +143,49 @@ Run them before and after a change to a hot path, and put the numbers in the PR.
 5. Open a PR and fill in the template. For user-facing changes, include the **UX note**: what
    other tools do, what's painful about it, and what Sextant does instead.
 
-A maintainer reviews and squash-merges once CI is green.
+A maintainer reviews the PR and, once CI is green, adds it to the merge queue (see
+[How a PR gets merged](#how-a-pr-gets-merged)).
 
 ### What a PR needs before it can merge
 
 `main` is protected by a repository ruleset, and the rules apply to maintainers too:
 
-- Changes reach `main` only through a pull request. Nobody pushes to `main` directly, and it
-  can't be force-pushed or deleted.
-- The **CI passed** check must be green. It is the last job of the CI workflow and only passes
-  when every other CI job passed. PRs from forks and Dependabot run the same workflow; for a
+- Changes reach `main` only through a pull request and the merge queue. Nobody pushes to `main`
+  directly, and it can't be force-pushed or deleted.
+- The **CI passed** check must be green, first on the PR and then on the PR's group in the merge
+  queue. It is the last job of the CI workflow. It passes only when every other CI job passed,
+  and it checks each matrix leg (every platform and every PostgreSQL version) on its own, so a
+  cancelled or skipped leg fails it. PRs from forks and Dependabot run the same workflow; for a
   first-time contributor, a maintainer approves the workflow run first.
-- The branch must be up to date with `main`. If `main` moved after CI ran, merge `main` into your
-  branch (or use **Update branch** on the PR) and let CI run again.
 - All review conversations must be resolved.
 - PRs are squash-merged, so `main` has a linear history.
+
+### How a PR gets merged
+
+PRs merge through a [merge queue](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/configuring-pull-request-merges/managing-a-merge-queue),
+so nobody has to merge `main` into a green PR and wait for CI again each time another PR merges.
+
+1. **Queue it.** When the PR's checks are green and it has no conflicts with `main`, a maintainer
+   adds it to the queue: **Merge when ready** on the PR page, or `gh pr merge <number>`. If
+   checks are still running, the same button or command turns on auto-merge, and the PR joins
+   the queue once they pass. The PR doesn't need to be up to date with `main` for this.
+2. **The queue tests it.** The queue puts the PR on top of the latest `main` and of the PRs
+   queued ahead of it, in a temporary `gh-readonly-queue/main/…` branch, and runs CI there (the
+   `merge_group` event). Several queued PRs are tested at once, each together with the ones ahead
+   of it.
+3. **The queue merges it.** When **CI passed** is green on that branch, the queue squash-merges
+   the PR on its own. The squash commit takes the PR title, or the commit subject if the PR has a
+   single commit, so keep both Conventional Commits written for users.
+
+**If the PR is removed from the queue**, the PR timeline says why: CI failed on its group, CI
+didn't report in time, it conflicts with a PR ahead of it, or someone removed it. The rest of the
+queue carries on without it. Fix the cause on the branch, wait for the PR's checks to go green
+again, and queue it again. When a PR ahead of yours fails, yours stays in the queue: the queue
+tests it again without the failed PR, and you don't have to do anything.
+
+**Conflicts with `main`** still have to be resolved on the branch; the queue can't resolve them.
+Merge `main` into the branch (or use **Update branch** on the PR), resolve the conflicts, push,
+and queue the PR again once its checks are green.
 
 No approving review is required, because the project has a single maintainer for now; the
 maintainer still reads every PR before merging it.
