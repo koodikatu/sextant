@@ -902,3 +902,5 @@ async fn scripts_fetch_rows_in_batches_of_the_fetch_size_setting(cx: &mut TestAp
         "a script started after the change uses the new size"
     );
 }
+
+mod editing;

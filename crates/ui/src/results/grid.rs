@@ -5,19 +5,21 @@
 //! provides scrolling, column resizing and sort clicks on the headers.
 
 use gpui_kit::component::ActiveTheme as _;
+use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::table::{Column, ColumnSort, TableDelegate, TableState};
 use gpui_kit::{
-    App, Context, ElementId, FocusHandle, InteractiveElement as _, IntoElement, MouseButton,
-    MouseDownEvent, MouseMoveEvent, ParentElement as _, Pixels, Role, SharedString,
+    App, Context, ElementId, Entity, FocusHandle, InteractiveElement as _, IntoElement,
+    MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement as _, Pixels, Role, SharedString,
     StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window, div,
     prelude::FluentBuilder as _,
 };
+use sextant_core::edit::{NewValue, RowState};
 use sextant_core::results::{SortDirection, SortKey};
 use sextant_core::value::{DisplayContext, TimeZone, Value};
 
 use super::OpenCellViewer;
 use super::selection::Cell;
-use super::set::ResultSet;
+use super::set::{ResultSet, StagedCell};
 use crate::theme::{ActiveTokens as _, scale};
 
 /// How many characters of a value a cell formats. Wider cells are rare; the cell viewer shows
@@ -46,6 +48,20 @@ pub struct ResultGrid {
     focus: FocusHandle,
     /// Set while the pointer drags a range out from a cell.
     dragging: bool,
+    /// The cell being edited in place, and its input.
+    editor: Option<(Cell, Entity<InputState>)>,
+}
+
+/// How a cell's text is shown.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CellStyle {
+    /// A value.
+    #[default]
+    Value,
+    /// `NULL`, fetched or staged.
+    Null,
+    /// A new row's cell that gets the column's default.
+    Default,
 }
 
 impl ResultGrid {
@@ -65,6 +81,7 @@ impl ResultGrid {
             display: DisplayContext::new(time_zone).with_max_chars(CELL_MAX_CHARS),
             focus,
             dragging: false,
+            editor: None,
         };
         grid.widths = (0..grid.set.columns().len())
             .map(|column| grid.content_width(column, 0))
@@ -85,6 +102,16 @@ impl ResultGrid {
     /// How values are shown.
     pub fn display(&self) -> &DisplayContext {
         &self.display
+    }
+
+    /// The cell being edited in place, and its input.
+    pub fn editor(&self) -> Option<&(Cell, Entity<InputState>)> {
+        self.editor.as_ref()
+    }
+
+    /// Shows `input` in place of `cell`, or no input.
+    pub fn set_editor(&mut self, editor: Option<(Cell, Entity<InputState>)>) {
+        self.editor = editor;
     }
 
     /// The width of each column.
@@ -159,19 +186,52 @@ impl ResultGrid {
 
     /// The text a cell shows, and whether the value is `NULL`.
     pub fn cell_text(&self, cell: Cell, cx: &App) -> Option<(SharedString, bool)> {
+        self.styled_text(cell, cx)
+            .map(|(text, style)| (text, style == CellStyle::Null))
+    }
+
+    /// The text a cell shows, staged changes included, and how it is shown.
+    pub fn styled_text(&self, cell: Cell, cx: &App) -> Option<(SharedString, CellStyle)> {
+        match self.set.staged(cell) {
+            Some(StagedCell::Value(NewValue::Null)) => {
+                return Some(("NULL".into(), CellStyle::Null));
+            }
+            Some(StagedCell::Value(NewValue::Text(text))) => {
+                let text: String = text.chars().take(CELL_MAX_CHARS).collect();
+                return Some((single_line(text).into(), CellStyle::Value));
+            }
+            Some(StagedCell::Default) => {
+                return Some((crate::t!(cx, "results-cell-default"), CellStyle::Default));
+            }
+            None => {}
+        }
         let value = self.set.value(cell)?;
         if value.is_null() {
-            return Some(("NULL".into(), true));
+            return Some(("NULL".into(), CellStyle::Null));
         }
         let rendered = value.display(&self.display);
         let text = single_line(rendered.text);
         Some(match rendered.byte_len {
             Some(bytes) => (
                 crate::t!(cx, "results-cell-bytes", value = text, bytes = bytes),
-                false,
+                CellStyle::Value,
             ),
-            None => (text.into(), false),
+            None => (text.into(), CellStyle::Value),
         })
+    }
+
+    /// What assistive technology reads for a cell: its text, and what is staged on it.
+    fn cell_description(&self, cell: Cell, cx: &App) -> Option<SharedString> {
+        let (text, _) = self.styled_text(cell, cx)?;
+        let text = text.to_string();
+        Some(
+            match (self.set.row_state(cell.row), self.set.staged(cell)) {
+                (RowState::Deleted, _) => crate::t!(cx, "results-cell-label-deleted", value = text),
+                (RowState::New, _) => crate::t!(cx, "results-cell-label-new", value = text),
+                (_, Some(_)) => crate::t!(cx, "results-cell-label-changed", value = text),
+                _ => text.into(),
+            },
+        )
     }
 
     fn render_value(
@@ -179,19 +239,50 @@ impl ResultGrid {
         cell: Cell,
         window: &mut Window,
         cx: &mut Context<TableState<Self>>,
-    ) -> impl IntoElement {
+    ) -> gpui_kit::AnyElement {
         let tokens = *cx.tokens();
         let (rows, columns) = (self.set.shown(), self.set.columns().len());
         let selection = self.set.selection().clamped(rows, columns);
         let is_cursor = selection.cursor() == cell;
         let is_selected = !selection.is_single_cell() && selection.contains(cell, rows, columns);
         let focused = self.focus.is_focused(window);
-        let (text, is_null) = self.cell_text(cell, cx).unwrap_or_default();
+        let (text, style) = self.styled_text(cell, cx).unwrap_or_default();
+        let faint = style != CellStyle::Value;
         let null_color = if is_selected || is_cursor {
             tokens.text_muted
         } else {
             tokens.grid_null
         };
+        let row_state = self.set.row_state(cell.row);
+        let background = match row_state {
+            RowState::Deleted => Some(tokens.grid_deleted),
+            RowState::New => Some(tokens.grid_added),
+            _ if self.set.staged(cell).is_some() => Some(tokens.grid_edited),
+            _ => None,
+        };
+        let editor = self
+            .editor
+            .as_ref()
+            .filter(|(editing, _)| *editing == cell)
+            .map(|(_, input)| input.clone());
+        if let Some(input) = editor {
+            return div()
+                .id(cell_id(cell))
+                .test_support()
+                .size_full()
+                .flex()
+                .items_center()
+                .border(scale::SIZE_BORDER)
+                .border_color(tokens.border_focus)
+                .font_family(cx.theme().mono_font_family.clone())
+                .text_size(scale::TEXT_MONO)
+                .child(
+                    Input::new(&input)
+                        .appearance(false)
+                        .accessibility_id("results-cell-editor"),
+                )
+                .into_any_element();
+        }
         div()
             .id(cell_id(cell))
             .test_support()
@@ -205,6 +296,8 @@ impl ResultGrid {
             .font_family(cx.theme().mono_font_family.clone())
             .text_size(scale::TEXT_MONO)
             .when(self.is_numeric(cell.column), |this| this.justify_end())
+            .when_some(background, |this, background| this.bg(background))
+            .when(row_state == RowState::Deleted, |this| this.line_through())
             .when(is_selected, |this| this.bg(tokens.state_selection))
             .when(is_cursor, |this| {
                 this.border(scale::SIZE_BORDER).border_color(if focused {
@@ -213,7 +306,7 @@ impl ResultGrid {
                     tokens.border_strong
                 })
             })
-            .when(is_null, |this| this.italic().text_color(null_color))
+            .when(faint, |this| this.italic().text_color(null_color))
             .child(text)
             .on_mouse_down(
                 MouseButton::Left,
@@ -239,6 +332,7 @@ impl ResultGrid {
                     cx.notify();
                 }
             }))
+            .into_any_element()
     }
 
     fn render_row_number(
@@ -247,6 +341,22 @@ impl ResultGrid {
         cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
         let tokens = *cx.tokens();
+        let failed = self
+            .set
+            .failure()
+            .and_then(|failure| failure.row)
+            .is_some_and(|failed| self.set.row_id(row) == Some(failed));
+        let (marker, background) = match self.set.row_state(row) {
+            RowState::New => ("+", Some(tokens.grid_added)),
+            RowState::Deleted => ("−", Some(tokens.grid_deleted)),
+            RowState::Edited => ("•", Some(tokens.grid_edited)),
+            RowState::Unchanged => ("", None),
+        };
+        let background = if failed {
+            Some(tokens.status_danger_soft)
+        } else {
+            background
+        };
         div()
             .id(row_id(row))
             .test_support()
@@ -257,8 +367,13 @@ impl ResultGrid {
             .px(scale::SPACE_SM)
             .font_family(cx.theme().mono_font_family.clone())
             .text_size(scale::TEXT_MONO)
-            .text_color(tokens.text_faint)
-            .child((row + 1).to_string())
+            .text_color(if failed {
+                tokens.status_danger
+            } else {
+                tokens.text_faint
+            })
+            .when_some(background, |this, background| this.bg(background))
+            .child(format!("{marker}{}", row + 1))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |table, event: &MouseDownEvent, window, cx| {
@@ -386,9 +501,7 @@ impl TableDelegate for ResultGrid {
     fn cell_label(&self, row_ix: usize, col_ix: usize, cx: &App) -> Option<SharedString> {
         match col_ix.checked_sub(1) {
             None => Some((row_ix + 1).to_string().into()),
-            Some(column) => self
-                .cell_text(Cell::new(row_ix, column), cx)
-                .map(|(text, _)| text),
+            Some(column) => self.cell_description(Cell::new(row_ix, column), cx),
         }
     }
 

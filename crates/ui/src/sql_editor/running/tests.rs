@@ -131,6 +131,7 @@ impl ScriptExecutor for Scripted {
         Some(Started {
             events: Box::new(ScriptedEvents { receiver, canceled }),
             time_zone: TimeZone::UTC,
+            edits: None,
         })
     }
 }
@@ -985,7 +986,16 @@ async fn destructive_statements_on_production_run_only_once_confirmed(cx: &mut T
     editor.update(cx, |editor, cx| editor.set_connection(Some(prod), cx));
     app.render(cx);
 
-    // The confirmation names what the statement affects; cancelling runs nothing.
+    let focused = |cx: &mut TestAppContext| {
+        let focus = editor.read_with(cx, |editor, cx| editor.focus_handle(cx));
+        cx.update_window(app.window, |_, window, cx| {
+            focus.contains_focused(window, cx)
+        })
+        .unwrap()
+    };
+
+    // The confirmation names what the statement affects; declining runs nothing, and the
+    // status line says so.
     app.press(cx, "secondary-enter");
     assert_eq!(app.label(cx, "ok").as_deref(), Some("Run them"));
     assert!(app.executor.scripts().is_empty());
@@ -993,6 +1003,30 @@ async fn destructive_statements_on_production_run_only_once_confirmed(cx: &mut T
     assert!(!app.shows(cx, "ok"));
     assert!(app.executor.scripts().is_empty());
     assert!(!editor.read_with(cx, |editor, _| editor.is_running()));
+    assert_eq!(
+        editor.read_with(cx, |editor, _| editor.run_notice().cloned()),
+        Some(RunNotice::Stopped(Stopped::Declined))
+    );
+    assert_eq!(
+        app.label(cx, "sql-editor-run-status").as_deref(),
+        Some("Nothing ran: you chose not to run the destructive statements.")
+    );
+    assert!(focused(cx), "the editor has the focus back");
+
+    // The cancel button declines too.
+    app.press(cx, "secondary-enter");
+    assert!(app.shows(cx, "cancel"));
+    cx.update_window(app.window, |_, window, cx| {
+        window.click(ElementId::Name("cancel".into()), cx)
+    })
+    .unwrap();
+    app.render(cx);
+    assert!(!app.shows(cx, "ok"));
+    assert!(app.executor.scripts().is_empty());
+    assert_eq!(
+        editor.read_with(cx, |editor, _| editor.run_notice().cloned()),
+        Some(RunNotice::Stopped(Stopped::Declined))
+    );
 
     // Confirming runs it.
     app.press(cx, "secondary-enter");
@@ -1002,16 +1036,14 @@ async fn destructive_statements_on_production_run_only_once_confirmed(cx: &mut T
     .unwrap();
     app.render(cx);
     assert_eq!(app.executor.scripts(), [["DELETE FROM orders"]]);
+    assert!(
+        editor.read_with(cx, |editor, _| editor.run_notice().is_none()),
+        "the notice gives way to the run"
+    );
     app.send(cx, [Event::Ended(Outcome::Completed)]);
+    assert!(focused(cx), "the editor has the focus back");
 
     // Safe statements, and destructive ones on other connections, run without asking.
-    let focus = editor.read_with(cx, |editor, cx| editor.focus_handle(cx));
-    assert!(
-        cx.update_window(app.window, |_, window, cx| focus
-            .contains_focused(window, cx))
-            .unwrap(),
-        "the editor has the focus back"
-    );
     app.set_text(cx, &editor, "SELECT * FROM orders", 0..0);
     app.press(cx, "secondary-enter");
     assert!(!app.shows(cx, "ok"));
@@ -1021,7 +1053,20 @@ async fn destructive_statements_on_production_run_only_once_confirmed(cx: &mut T
     app.press(cx, "secondary-enter");
     assert!(!app.shows(cx, "ok"));
     assert_eq!(app.executor.scripts()[2], ["DROP TABLE orders"]);
-    drop(dev);
+    app.send(cx, [Event::Ended(Outcome::Completed)]);
+
+    // With the confirmation turned off in the settings, production runs them without asking.
+    cx.update(|cx| {
+        crate::settings::update(cx, |settings| {
+            settings.confirm_destructive_statements = false
+        })
+    });
+    let prod = app.prod.clone();
+    dev.update(cx, |editor, cx| editor.set_connection(Some(prod), cx));
+    app.set_text(cx, &dev, "TRUNCATE orders", 0..0);
+    app.press(cx, "secondary-enter");
+    assert!(!app.shows(cx, "ok"));
+    assert_eq!(app.executor.scripts()[3], ["TRUNCATE orders"]);
 }
 
 #[gpui_kit::test]
@@ -1039,4 +1084,14 @@ async fn read_only_connections_refuse_to_be_made_writable(cx: &mut TestAppContex
     assert!(app.executor.scripts().is_empty(), "refused, not run");
     assert!(!app.shows(cx, "ok"), "nothing to confirm");
     assert!(!editor.read_with(cx, |editor, _| editor.is_running()));
+    assert_eq!(
+        app.label(cx, "sql-editor-run-status").as_deref(),
+        Some("Nothing ran: this connection is read-only.")
+    );
+
+    // Other statements run: the server keeps the session read-only.
+    app.set_text(cx, &editor, "SELECT 1", 0..0);
+    app.press(cx, "secondary-enter");
+    assert_eq!(app.executor.scripts(), [["SELECT 1"]]);
+    assert!(editor.read_with(cx, |editor, _| editor.run_notice().is_none()));
 }

@@ -6,9 +6,15 @@
 //! stays bounded, until the user fetches more or cancels. Everything in the grid works from
 //! the keyboard: moving, selecting cells, ranges and rows, copying in several formats, sorting
 //! and filtering the fetched rows, resizing columns and opening the cell viewer.
+//!
+//! A result that comes straight from one table with a key can be edited in place: changes are
+//! staged and highlighted, reviewed as the exact SQL, and applied in one transaction (see
+//! [`editing`]).
 
+pub mod editing;
 mod grid;
 mod panel;
+mod review;
 mod selection;
 mod set;
 mod source;
@@ -21,7 +27,9 @@ use gpui_kit::{App, actions};
 pub use grid::ResultGrid;
 pub use panel::{DEFAULT_FETCH_LIMIT, ResultsPanel, with_fetch_size};
 pub use selection::{Cell, Motion, Selection, SelectionKind};
-pub use set::{CopyJob, FetchState, MAX_ROWS, OrderDone, OrderJob, ResultSet};
+pub use set::{
+    ApplyFailure, CopyJob, FetchState, MAX_ROWS, OrderDone, OrderJob, ResultSet, StagedCell,
+};
 pub use source::ScriptEvents;
 
 use crate::commands::{self, CommandSpec};
@@ -104,6 +112,22 @@ actions!(
         FetchMore,
         /// Cancel the running query. The rows fetched so far stay.
         CancelQuery,
+        /// Edit the value under the cursor in place.
+        EditCell,
+        /// Edit the value under the cursor in a larger editor, for long or multi-line values.
+        EditCellInEditor,
+        /// Set the selected cells to NULL.
+        SetCellNull,
+        /// Add a new row after the others.
+        AddRow,
+        /// Delete the selected rows.
+        DeleteRows,
+        /// Discard the changes of the selected rows.
+        DiscardRowChanges,
+        /// Discard every change of the result.
+        DiscardAllChanges,
+        /// Review the SQL of the changes, then apply them.
+        ReviewChanges,
     ]
 );
 
@@ -115,7 +139,8 @@ actions!(
 ///
 /// The grid has no text to edit, so plain arrows, `home`, `end` and the page keys move the
 /// cursor, and `shift` extends the selection, as in a spreadsheet. `alt` with a letter or an
-/// arrow works on the column; `escape` cancels a running query.
+/// arrow works on the column; `escape` cancels a running query. Editing follows spreadsheets
+/// too: `f2` edits the cell, `delete` deletes rows, and `secondary-s` reviews the changes.
 pub(crate) fn init(cx: &mut App) {
     let command = |spec: CommandSpec| spec.context(KEY_CONTEXT);
     commands::register(
@@ -265,6 +290,38 @@ pub(crate) fn init(cx: &mut App) {
                 crate::t!(cx, "command-results-cancel-query")
             }))
             .default_keys(&["escape"]),
+            command(CommandSpec::new(EditCell, |cx| {
+                crate::t!(cx, "command-results-edit-cell")
+            }))
+            .default_keys(&["f2"]),
+            command(CommandSpec::new(EditCellInEditor, |cx| {
+                crate::t!(cx, "command-results-edit-cell-in-editor")
+            }))
+            .default_keys(&["shift-f2"]),
+            command(CommandSpec::new(SetCellNull, |cx| {
+                crate::t!(cx, "command-results-set-null")
+            }))
+            .default_keys(&["shift-delete", "secondary-shift-backspace"]),
+            command(CommandSpec::new(AddRow, |cx| {
+                crate::t!(cx, "command-results-add-row")
+            }))
+            .default_keys(&["alt-insert", "alt-n"]),
+            command(CommandSpec::new(DeleteRows, |cx| {
+                crate::t!(cx, "command-results-delete-rows")
+            }))
+            .default_keys(&["delete", "secondary-backspace"]),
+            command(CommandSpec::new(DiscardRowChanges, |cx| {
+                crate::t!(cx, "command-results-discard-row-changes")
+            }))
+            .default_keys(&["alt-z"]),
+            command(CommandSpec::new(DiscardAllChanges, |cx| {
+                crate::t!(cx, "command-results-discard-all-changes")
+            }))
+            .default_keys(&["alt-shift-z"]),
+            command(CommandSpec::new(ReviewChanges, |cx| {
+                crate::t!(cx, "command-results-review-changes")
+            }))
+            .default_keys(&["secondary-s"]),
         ],
     );
 }
