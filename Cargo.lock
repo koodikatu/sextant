@@ -7493,6 +7493,7 @@ dependencies = [
  "serde_json",
  "sextant-core",
  "sextant-pg",
+ "sha2 0.11.3",
  "tempfile",
  "testcontainers-modules",
  "thiserror 2.0.21",
