@@ -159,6 +159,9 @@ pub enum Closing {
 /// Runs `then` at once if `id`'s connection has no open transaction. Otherwise asks first: the
 /// warning says what happens to the transaction, and confirming rolls it back before `then`
 /// runs. To keep the changes, the user cancels and commits first.
+///
+/// As `then` may run before this returns, don't call this while updating an entity that
+/// `then` updates.
 pub fn confirm_closing(
     id: &ProfileId,
     closing: Closing,

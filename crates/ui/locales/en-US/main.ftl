@@ -22,6 +22,27 @@ workspace-results-title = Results
 workspace-results-empty = Run a query to see its results here.
 # Tooltip of the small button that closes a tab.
 workspace-tab-close = Close tab
+# Accessible name of the dot on a tab whose changes are not saved.
+workspace-tab-unsaved = Unsaved changes
+# Asked when closing a tab with unsaved changes. $title is the tab's title, such as a file name.
+workspace-close-tab-prompt = Save the changes to { $title }?
+workspace-close-tab-detail = Your changes will be lost if you don't save them.
+# The answers to that question.
+workspace-prompt-save = Save
+workspace-prompt-dont-save = Don't save
+workspace-prompt-cancel = Cancel
+# Asked when closing a window or quitting while tabs have unsaved changes.
+# Variables:
+#   $count (Number) - how many tabs have unsaved changes.
+workspace-discard-prompt = { $count ->
+    [one] A tab has unsaved changes.
+   *[other] { $count } tabs have unsaved changes.
+}
+workspace-discard-detail = Your changes will be lost. To keep them, cancel and save them first.
+# The answer that closes the window and loses the changes.
+workspace-discard-close-window = Close without saving
+# The answer that quits and loses the changes.
+workspace-discard-quit = Quit without saving
 
 # The heading of the empty editor area, shown when no tab is open.
 # Variables:
@@ -102,6 +123,42 @@ command-rollback = Roll back
 # Turns auto-commit on or off for the active tab's connection. With auto-commit on, each
 # statement is saved as soon as it runs; with it off, changes wait for Commit.
 command-toggle-auto-commit = Turn auto-commit on or off
+command-new-sql-editor = New SQL editor
+command-open-sql-file = Open SQL file
+command-save = Save
+command-save-as = Save as
+# Comments out the selected lines with "--", or uncomments them.
+command-toggle-comment = Toggle line comment
+command-undo = Undo
+command-redo = Redo
+command-cut = Cut
+command-copy = Copy
+command-paste = Paste
+command-select-all = Select all
+command-find = Find
+command-replace = Find and replace
+# Adds another text cursor on the line above, for editing several lines at once.
+command-add-cursor-above = Add cursor above
+command-add-cursor-below = Add cursor below
+command-indent = Indent
+command-outdent = Outdent
+
+## SQL editor
+
+# The title of a SQL editor whose script hasn't been saved to a file yet.
+# Variables:
+#   $number (Number) - counts up for each new editor: Untitled-1, Untitled-2, ...
+sql-editor-untitled = Untitled-{ $number }
+# Accessible name of the SQL editor's text area.
+sql-editor-label = SQL editor
+# The button of the file dialog that opens SQL files.
+sql-editor-open-button = Open
+# Title of the error shown when a file can't be opened. $file is its name.
+sql-editor-open-failed = { $file } could not be opened
+# Title of the error shown when a file can't be saved. $file is its name.
+sql-editor-save-failed = { $file } could not be saved
+# Shown under the open error when the file isn't UTF-8 text.
+sql-editor-not-utf8 = The file is not UTF-8 text, the only encoding the editor reads.
 
 ## Status bar: the line at the bottom of the window that shows the active tab's connection
 

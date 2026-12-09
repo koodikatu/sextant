@@ -29,8 +29,9 @@ use gpui_kit::component::{
 };
 use gpui_kit::{
     Action, AnyElement, AnyView, App, AppContext as _, Context, Div, ElementId, Entity, EntityId,
-    FocusHandle, Focusable, Keystroke, Pixels, Role, SharedString, Stateful, Subscription, Task,
-    TestSupportExt as _, WeakEntity, Window, actions, div, prelude::*,
+    FocusHandle, Focusable, Keystroke, Pixels, PromptButton, PromptLevel, Role, SharedString,
+    Stateful, Subscription, Task, TestSupportExt as _, WeakEntity, Window, actions, div,
+    prelude::*,
 };
 use std::collections::HashMap;
 
@@ -49,6 +50,7 @@ use crate::connections::{
 };
 use crate::palette::CommandPalette;
 use crate::settings::{self, OpenSettings, SettingsView};
+use crate::sql_editor::{NewSqlEditor, OpenSqlFile};
 use crate::theme::{ActiveTokens as _, scale};
 use crate::transactions::{self, Attention, Closing, Commit, Rollback, ToggleAutoCommit};
 
@@ -215,6 +217,21 @@ pub trait TabItem: Render + Focusable {
     /// The text on the tab.
     fn tab_title(&self, cx: &App) -> SharedString;
 
+    /// Whether the tab holds changes that closing it would lose. The tab shows a mark while it
+    /// does, and closing it asks first.
+    fn is_dirty(&self, _cx: &App) -> bool {
+        false
+    }
+
+    /// Saves the tab's changes. The task resolves to whether they were saved; closing the tab
+    /// after "Save" waits for it.
+    fn save(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> Task<bool>
+    where
+        Self: Sized,
+    {
+        Task::ready(true)
+    }
+
     /// The saved connection the tab works on, if any. Its environment marks the tab, and the
     /// status bar shows it while the tab is active.
     fn connection(&self, _cx: &App) -> Option<ProfileId> {
@@ -222,13 +239,29 @@ pub trait TabItem: Render + Focusable {
     }
 }
 
-/// An open tab: its view, and how to read its title and focus handle without knowing its type.
+/// Saves a tab's changes; resolves to whether they were saved.
+type SaveTab = Box<dyn Fn(&mut Window, &mut App) -> Task<bool>>;
+
+/// An open tab: its view, and how to reach what it knows without knowing its type.
 struct OpenTab {
     id: EntityId,
     view: AnyView,
     title: Box<dyn Fn(&App) -> SharedString>,
     focus_handle: Box<dyn Fn(&App) -> FocusHandle>,
+    dirty: Box<dyn Fn(&App) -> bool>,
+    save: SaveTab,
+    /// Draws the tab bar again when the tab's title or unsaved state changes.
+    _observation: Subscription,
     connection: ConnectionOf,
+}
+
+/// What to do once the user agreed to lose unsaved changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AfterDiscard {
+    /// Close the window.
+    CloseWindow,
+    /// Quit the application.
+    Quit,
 }
 
 /// Reads the saved connection a tab works on.
@@ -299,6 +332,17 @@ impl Workspace {
                 cx.stop_propagation();
             }
         });
+        // The window's close button asks before unsaved changes are lost, like `CloseWindow`.
+        let closing = cx.weak_entity();
+        window.on_window_should_close(cx, move |window, cx| {
+            closing
+                .update(cx, |this, cx| {
+                    let unsaved = this.dirty_tab_count(cx);
+                    !this.confirm_discard(unsaved, AfterDiscard::CloseWindow, window, cx)
+                        && this.request_close_window(window, cx)
+                })
+                .unwrap_or(true)
+        });
         let sidebar_split = cx.new(|_| ResizableState::default());
         let results_split = cx.new(|_| ResizableState::default());
         let manager = connections::manager(cx);
@@ -341,13 +385,6 @@ impl Workspace {
             _resize_mode_keys: resize_mode_keys,
         };
         this.editor_focus.focus(window, cx);
-        // The window's own close button warns about open transactions like Close window does.
-        let workspace = cx.weak_entity();
-        window.on_window_should_close(cx, move |window, cx| {
-            workspace
-                .update(cx, |this, cx| this.request_close_window(window, cx))
-                .unwrap_or(true)
-        });
         this
     }
 
@@ -670,12 +707,22 @@ impl Workspace {
             None => {
                 let title_item = item.clone();
                 let focus_item = item.clone();
+                let dirty_item = item.clone();
+                let save_item = item.downgrade();
+                let observation = cx.observe(&item, |_, _, cx| cx.notify());
                 let connection_item = item.clone();
                 self.tabs.open(OpenTab {
                     id,
                     view: item.into(),
                     title: Box::new(move |cx| title_item.read(cx).tab_title(cx)),
                     focus_handle: Box::new(move |cx| focus_item.read(cx).focus_handle(cx)),
+                    dirty: Box::new(move |cx| dirty_item.read(cx).is_dirty(cx)),
+                    save: Box::new(move |window, cx| {
+                        save_item
+                            .update(cx, |item, cx| item.save(window, cx))
+                            .unwrap_or_else(|_| Task::ready(false))
+                    }),
+                    _observation: observation,
                     connection: Box::new(move |cx| connection_item.read(cx).connection(cx)),
                 });
             }
@@ -702,9 +749,82 @@ impl Workspace {
         }
     }
 
-    /// Closes the tab at `index`. If focus was in the editor, it moves to the tab that becomes
-    /// active, or to the empty editor area when it was the last tab.
+    /// The open tabs that show a `T`, in order.
+    pub fn tabs_of<T: TabItem>(&self) -> impl Iterator<Item = Entity<T>> + '_ {
+        self.tabs
+            .iter()
+            .filter_map(|tab| tab.view.clone().downcast::<T>().ok())
+    }
+
+    /// Whether the tab at `index` has unsaved changes.
+    pub fn is_tab_dirty(&self, index: usize, cx: &App) -> bool {
+        self.tabs.get(index).is_some_and(|tab| (tab.dirty)(cx))
+    }
+
+    /// The number of open tabs with unsaved changes.
+    pub fn dirty_tab_count(&self, cx: &App) -> usize {
+        self.tabs.iter().filter(|tab| (tab.dirty)(cx)).count()
+    }
+
+    /// Closes the tab at `index`. A tab with unsaved changes is activated first, and the user
+    /// chooses to save them, close without saving, or keep the tab open.
     pub fn close_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get(index) else {
+            return;
+        };
+        if !(tab.dirty)(cx) {
+            let entity = tab.id;
+            self.discard_after_transaction(entity, window, cx);
+            return;
+        }
+        let id = tab.id;
+        let title = (tab.title)(cx);
+        self.activate_tab(index, window, cx);
+        let save = crate::t!(cx, "workspace-prompt-save");
+        let answers = [
+            PromptButton::ok(save),
+            PromptButton::new(crate::t!(cx, "workspace-prompt-dont-save")),
+            PromptButton::cancel(crate::t!(cx, "workspace-prompt-cancel")),
+        ];
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            &crate::t!(cx, "workspace-close-tab-prompt", title = title.to_string()),
+            Some(&crate::t!(cx, "workspace-close-tab-detail")),
+            &answers,
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(answer) = answer.await else {
+                return;
+            };
+            if answer == 0 {
+                let saving = this.update_in(cx, |this, window, cx| {
+                    this.tabs
+                        .iter()
+                        .find(|tab| tab.id == id)
+                        .map(|tab| (tab.save)(window, cx))
+                });
+                let Ok(Some(saving)) = saving else {
+                    return;
+                };
+                if !saving.await {
+                    return;
+                }
+            } else if answer != 1 {
+                return;
+            }
+            this.update_in(cx, |this, window, cx| {
+                this.discard_after_transaction(id, window, cx)
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Closes the tab at `index` without asking, even with unsaved changes. If focus was in the
+    /// editor, it moves to the tab that becomes active, or to the empty editor area when it was
+    /// the last tab.
+    pub fn discard_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         let had_focus = self.focused_area(window, cx) == Some(Area::Editor);
         if self.tabs.close(index).is_none() {
             return;
@@ -715,40 +835,48 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Closes the active tab, if there is one, as [`Self::request_close_tab`] does.
+    /// Closes the active tab, if there is one.
     pub fn close_active_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(index) = self.tabs.active_index() {
-            self.request_close_tab(index, window, cx);
+            self.close_tab(index, window, cx);
         }
     }
 
-    /// Closes the tab at `index` as the user asked: when it is the last tab of a connection
-    /// whose transaction is open, a warning asks first, and confirming rolls the transaction
-    /// back.
-    pub fn request_close_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(tab) = self.tabs.get(index) else {
+    /// Discards the tab `entity`, once its connection allows: when it is the last tab of a
+    /// connection whose transaction is open, a warning asks first, and confirming rolls the
+    /// transaction back. Asked after unsaved changes, so cancelling either loses nothing.
+    fn discard_after_transaction(
+        &mut self,
+        entity: EntityId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(index) = self.tabs.position(|tab| tab.id == entity) else {
             return;
         };
-        let entity = tab.id;
-        let Some(id) = (tab.connection)(cx) else {
-            self.close_tab(index, window, cx);
+        let connection = self.tabs.get(index).and_then(|tab| (tab.connection)(cx));
+        let Some(id) = connection else {
+            self.discard_tab(index, window, cx);
             return;
         };
-        let others = self
+        let shared = self
             .tabs
             .iter()
-            .filter(|other| other.id != entity && (other.connection)(cx).as_ref() == Some(&id))
-            .count();
-        if others > 0 {
-            self.close_tab(index, window, cx);
+            .any(|other| other.id != entity && (other.connection)(cx).as_ref() == Some(&id));
+        let open = connections::manager(cx)
+            .read(cx)
+            .transaction(&id)
+            .is_some_and(connections::TransactionStatus::is_open);
+        if shared || !open {
+            self.discard_tab(index, window, cx);
             return;
         }
-        let this = cx.entity().downgrade();
+        let this = cx.weak_entity();
         transactions::confirm_closing(&id, Closing::LastTab, window, cx, move |window, cx| {
             this.update(cx, |this, cx| {
                 // The tab may have moved while the warning was open.
                 if let Some(index) = this.tabs.position(|tab| tab.id == entity) {
-                    this.close_tab(index, window, cx);
+                    this.discard_tab(index, window, cx);
                 }
             })
             .ok();
@@ -771,7 +899,7 @@ impl Workspace {
         let Some(id) = open else {
             return true;
         };
-        let this = cx.entity().downgrade();
+        let this = cx.weak_entity();
         transactions::confirm_closing(&id, Closing::Window, window, cx, move |window, cx| {
             // Another connection may still have one open: ask again, then close.
             let close = this
@@ -802,6 +930,75 @@ impl Workspace {
             transactions::toggle_auto_commit(&id, cx);
         }
     }
+
+    /// Closes the window, after asking if `unsaved` tabs, in this window or others, have
+    /// unsaved changes; or quits. Returns whether it asked: the caller must then not go on, as
+    /// the answer does it.
+    pub fn confirm_discard(
+        &mut self,
+        unsaved: usize,
+        then: AfterDiscard,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if unsaved == 0 {
+            return false;
+        }
+        let discard = match then {
+            AfterDiscard::CloseWindow => crate::t!(cx, "workspace-discard-close-window"),
+            AfterDiscard::Quit => crate::t!(cx, "workspace-discard-quit"),
+        };
+        let answers = [
+            PromptButton::new(discard),
+            PromptButton::cancel(crate::t!(cx, "workspace-prompt-cancel")),
+        ];
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            &crate::t!(cx, "workspace-discard-prompt", count = unsaved),
+            Some(&crate::t!(cx, "workspace-discard-detail")),
+            &answers,
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            if answer.await != Ok(0) {
+                return;
+            }
+            match then {
+                AfterDiscard::CloseWindow => {
+                    this.update_in(cx, |this, window, cx| {
+                        if this.request_close_window(window, cx) {
+                            window.remove_window();
+                        }
+                    })
+                    .ok();
+                }
+                AfterDiscard::Quit => {
+                    cx.update(|_, cx| cx.quit()).ok();
+                }
+            }
+        })
+        .detach();
+        true
+    }
+
+    /// Closes the window, asking first if tabs have unsaved changes.
+    pub fn close_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let unsaved = self.dirty_tab_count(cx);
+        if !self.confirm_discard(unsaved, AfterDiscard::CloseWindow, window, cx)
+            && self.request_close_window(window, cx)
+        {
+            window.remove_window();
+        }
+    }
+}
+
+/// The workspace shown in `window`, if it is a main window.
+pub fn of_window(window: &Window, cx: &App) -> Option<Entity<Workspace>> {
+    gpui_kit::base::Root::read(window, cx)
+        .view()
+        .clone()
+        .downcast::<Workspace>()
+        .ok()
 }
 
 impl Workspace {
@@ -1002,10 +1199,14 @@ impl Render for Workspace {
                 this.resize_with_keyboard(Area::Results, PanelResize::Reset, window, cx)
             }))
             .on_action(cx.listener(|this, _: &ResizePanels, _, cx| this.start_resize_mode(cx)))
-            .on_action(cx.listener(|this, _: &CloseWindow, window, cx| {
-                if this.request_close_window(window, cx) {
-                    window.remove_window();
-                }
+            .on_action(
+                cx.listener(|this, _: &CloseWindow, window, cx| this.close_window(window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &NewSqlEditor, window, cx| {
+                crate::sql_editor::new_editor(this, window, cx);
+            }))
+            .on_action(cx.listener(|_, _: &OpenSqlFile, window, cx| {
+                crate::sql_editor::open_files(window, cx)
             }))
             .on_action(cx.listener(|this, _: &Commit, window, cx| {
                 this.end_transaction(connections::Ending::Commit, window, cx)
@@ -1146,24 +1347,43 @@ impl Workspace {
                     )
                     .children(connections::connection_tags(&scope, &profile, &tokens, cx))
             });
+            // A dot marks unsaved changes: a shape, not only a color, with a name for assistive
+            // technology.
+            let unsaved = (tab.dirty)(cx).then(|| {
+                div()
+                    .id(ElementId::NamedInteger(
+                        "workspace-tab-unsaved".into(),
+                        id.as_u64(),
+                    ))
+                    .test_support()
+                    .role(Role::Image)
+                    .aria_label(crate::t!(cx, "workspace-tab-unsaved"))
+                    .size(scale::SIZE_DOT)
+                    .rounded_full()
+                    .bg(tokens.text_muted)
+            });
             Tab::new()
                 .label((tab.title)(cx))
                 .when_some(marker, |tab, marker| tab.prefix(marker))
                 .suffix(
-                    Button::new(ElementId::NamedInteger(
-                        "workspace-tab-close".into(),
-                        id.as_u64(),
-                    ))
-                    .ghost()
-                    .xsmall()
-                    .icon(IconName::Close)
-                    .tooltip(crate::t!(cx, "workspace-tab-close"))
-                    .tab_stop(false)
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        if let Some(index) = this.tabs.position(|tab| tab.id == id) {
-                            this.request_close_tab(index, window, cx);
-                        }
-                    })),
+                    h_flex().gap(scale::SPACE_XS).children(unsaved).child(
+                        Button::new(ElementId::NamedInteger(
+                            "workspace-tab-close".into(),
+                            id.as_u64(),
+                        ))
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::Close)
+                        .tooltip(crate::t!(cx, "workspace-tab-close"))
+                        .tab_stop(false)
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                if let Some(index) = this.tabs.position(|tab| tab.id == id) {
+                                    this.close_tab(index, window, cx);
+                                }
+                            },
+                        )),
+                    ),
                 )
         });
         TabBar::new("workspace-tabs")

@@ -37,6 +37,8 @@ pub const SIZE_PANE_HEADER: Pixels = px(30.);
 pub const SIZE_STATUSBAR: Pixels = px(24.);
 /// Size of icons.
 pub const SIZE_ICON: Pixels = px(16.);
+/// A status dot, such as the mark of a tab with unsaved changes.
+pub const SIZE_DOT: Pixels = px(8.);
 /// Width of dividers and outlines. The focus ring is twice this.
 pub const SIZE_BORDER: Pixels = px(1.);
 

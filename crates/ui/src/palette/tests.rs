@@ -227,13 +227,19 @@ async fn every_command_that_applies_is_listed_with_its_shortcut(cx: &mut TestApp
             .iter()
             .map(|command| command.name())
             // The palette doesn't list itself, the keymap file can only be opened once the app
-            // watches one, and the connection commands apply in the connection list, the form
-            // and a connection's tab, not in the empty editor.
+            // watches one, the connection commands apply in the connection list, the form and a
+            // connection's tab, not in the empty editor, and editing commands (other than Copy,
+            // which applies everywhere) need an editor.
             .filter(|name| {
                 !matches!(
                     *name,
-                    "workspace::OpenCommandPalette" | "sextant::OpenKeymapFile"
+                    "workspace::OpenCommandPalette"
+                        | "sextant::OpenKeymapFile"
+                        | "sql_editor::Save"
+                        | "sql_editor::SaveAs"
+                        | "sql_editor::ToggleComment"
                 ) && !name.starts_with("connections::")
+                    && (!name.starts_with("input::") || *name == "input::Copy")
             })
             .collect()
     });

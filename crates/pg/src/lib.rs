@@ -40,6 +40,7 @@ pub mod connect;
 mod error;
 mod execute;
 pub mod introspect;
+pub mod lexer;
 mod operation;
 mod runtime;
 mod session;
