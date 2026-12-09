@@ -36,6 +36,7 @@ testcontainers-modules = { workspace = true, optional = true }
 [dev-dependencies]
 tracing-subscriber.workspace = true
 proptest.workspace = true
+insta.workspace = true
 # The crate's own integration tests use its test support.
 sextant-pg = { path = ".", features = ["test-support"] }
 tokio = { workspace = true, features = ["macros"] }

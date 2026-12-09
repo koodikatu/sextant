@@ -49,6 +49,8 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["s
 tracing-appender = "0.2"
 
 proptest = "1"
+# Snapshot tests of generated SQL and loaded models (development rules §4).
+insta = "1"
 # Test certificates for the TLS-enabled PostgreSQL test server (`sextant-pg`'s `test-support`).
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem", "crypto"] }
 tempfile = "3"
