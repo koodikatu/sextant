@@ -7,12 +7,32 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+# Helpers for PostgreSQL integration tests (`sextant_pg::test_support`). Enable it only from
+# `[dev-dependencies]`: it starts containers and is never part of a shipped binary.
+test-support = [
+    "dep:serde_json",
+    "dep:testcontainers-modules",
+    "dep:thiserror",
+    "dep:tokio",
+    "dep:tokio-postgres",
+]
+
 [dependencies]
 sextant-core.workspace = true
 tracing.workspace = true
 
+serde_json = { workspace = true, optional = true }
+testcontainers-modules = { workspace = true, optional = true }
+thiserror = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
+tokio-postgres = { workspace = true, optional = true }
+
 [dev-dependencies]
 tracing-subscriber.workspace = true
+# The crate's own integration tests use its test support.
+sextant-pg = { path = ".", features = ["test-support"] }
+tokio = { workspace = true, features = ["macros"] }
 
 [lints]
 workspace = true

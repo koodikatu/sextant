@@ -53,10 +53,12 @@ integration tests against every supported major version.
 
 ### PostgreSQL integration tests
 
-Integration tests live in test binaries named `pg_*` (for example `crates/pg/tests/pg_query.rs`)
-and start real servers in containers, so Docker or Podman must be running. The server version comes
-from `SEXTANT_TEST_PG_VERSION`. The list of supported versions lives in
-`.github/postgres-versions.json`.
+Integration tests live in test binaries named `pg_*` (for example `crates/pg/tests/pg_smoke.rs`)
+and run against a real server in a container, so Docker or Podman must be running. Run them with
+`cargo xtask test --pg-only`. The server version comes from `SEXTANT_TEST_PG_VERSION` and defaults
+to the newest entry in `.github/postgres-versions.json`, the list of supported versions.
+[`CONTRIBUTING.md`](CONTRIBUTING.md#postgresql-integration-tests) explains how to write them and how
+to set up Podman.
 
 ## Contributing
 

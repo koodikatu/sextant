@@ -31,7 +31,8 @@ By participating you agree to follow the [Code of Conduct](CODE_OF_CONDUCT.md).
    and [gitleaks](https://github.com/gitleaks/gitleaks) for the secret scan
    (Fedora: `dnf install gitleaks`, macOS: `brew install gitleaks`, or a release binary).
 
-4. For PostgreSQL integration tests, have Docker or Podman running.
+4. For PostgreSQL integration tests, have Docker or Podman running (see
+   [PostgreSQL integration tests](#postgresql-integration-tests) for Podman).
 5. Optional, for Claude Code users: install the gpui-kit skills, which document the UI framework
    for coding agents. The repository registers the plugin marketplace in `.claude/settings.json`,
    pinned to the commit of the gpui-kit version we build against (ADR 0005). Start Claude Code in
@@ -51,6 +52,68 @@ By participating you agree to follow the [Code of Conduct](CODE_OF_CONDUCT.md).
    Where the skills and `docs/development-rules.md` differ, the rules win.
 
 Run the app with `cargo run -p sextant`.
+
+## PostgreSQL integration tests
+
+Integration tests run against a real PostgreSQL server in a container, never a mock. They live in
+test files named `pg_*.rs` in a crate's `tests/` directory, which is how `cargo xtask` tells them
+apart from other tests:
+
+```sh
+cargo xtask test --pg-only   # only the PostgreSQL integration tests
+cargo xtask test --no-pg     # everything else, no container needed
+cargo xtask test             # both
+```
+
+`cargo xtask test` and `cargo xtask coverage` start one PostgreSQL container for the run and
+remove it at the end (also on Ctrl-C). Each test creates its own fresh database on that server, so
+tests never share state:
+
+```rust
+use sextant_pg::test_support::TestDatabase;
+
+#[tokio::test]
+async fn creates_a_table() {
+    let db = TestDatabase::create().await.unwrap();
+    let client = db.connect().await.unwrap();
+    client.batch_execute("CREATE TABLE t (id int)").await.unwrap();
+}
+```
+
+A crate gets these helpers with a dev-dependency:
+`sextant-pg = { workspace = true, features = ["test-support"] }`. Running a `pg_*` test directly
+(`cargo test`, `cargo nextest`, an IDE) also works: each database then starts and removes a
+container of its own, which is slower.
+
+**Server version.** Set `SEXTANT_TEST_PG_VERSION` to a major version, for example
+`SEXTANT_TEST_PG_VERSION=15 cargo xtask test --pg-only`. By default the tests use the newest
+version in [`.github/postgres-versions.json`](.github/postgres-versions.json). CI runs them once
+for every version in that file.
+
+**Docker** works as installed: start the daemon (or Docker Desktop) and make sure your user can
+reach it (`docker ps`).
+
+**Podman** works through its Docker-compatible API socket. Enable the socket once and point
+`DOCKER_HOST` at it, for example in your shell profile:
+
+- Linux (rootless):
+
+  ```sh
+  systemctl --user enable --now podman.socket
+  export DOCKER_HOST="unix://$XDG_RUNTIME_DIR/podman/podman.sock"
+  ```
+
+- macOS:
+
+  ```sh
+  podman machine init   # once
+  podman machine start
+  export DOCKER_HOST="unix://$(podman machine inspect --format '{{.ConnectionInfo.PodmanSocket.Path}}')"
+  ```
+
+Check it with `podman ps`, then run `cargo xtask test --pg-only`. If a test reports that it cannot
+start a PostgreSQL container, the container runtime is not running or `DOCKER_HOST` points to the
+wrong socket.
 
 ## Making a change
 
