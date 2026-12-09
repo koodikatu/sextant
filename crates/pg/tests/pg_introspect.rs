@@ -10,7 +10,7 @@ use sextant_core::schema::{
     Column, Constraint, FunctionKind, GeneratedKind, Index, ObjectId, Oid, Page, PageRequest,
     Persistence, Schema, TableKind, TypeKind,
 };
-use sextant_pg::test_support::{self, TestDatabase};
+use sextant_pg::test_support::{self, HoldingRelay, TestDatabase};
 use sextant_pg::{Connection, Introspector, Operation, QueryError, Runtime, Session};
 
 type TestResult<T> = Result<T, Box<dyn std::error::Error>>;
@@ -661,6 +661,79 @@ async fn cancels_a_running_load_with_a_cancel_request() {
         .await
         .unwrap();
     assert!(!tables.items.is_empty(), "the session is still usable");
+}
+
+/// How long the next load gets to reach the server while a cancel request for the statement
+/// before it is still on its way. It never does; without that guarantee it would within
+/// milliseconds, so a longer wait would only slow the test down.
+const UNDELIVERED_WINDOW: Duration = Duration::from_millis(500);
+
+#[tokio::test]
+async fn a_late_cancel_request_never_cancels_the_next_load() {
+    let db = TestDatabase::create().await.unwrap();
+    let admin = db.connect().await.unwrap();
+    admin
+        .batch_execute("CREATE SCHEMA shop; CREATE TABLE shop.items (id int)")
+        .await
+        .unwrap();
+    let relay = HoldingRelay::start(&db).await.unwrap();
+    let runtime = Runtime::new().unwrap();
+    let connection = runtime.connect(relay.connect_params(&db)).await.unwrap();
+    let metadata = connection.metadata();
+    let introspector = connection.introspector();
+    let shop = schema_named(&introspector, "shop").await.unwrap();
+    let pid = value(metadata, "SELECT pg_backend_pid()").await.unwrap();
+
+    // A statement that waits for a lock, so it is still running when it is canceled.
+    admin
+        .batch_execute("BEGIN; LOCK TABLE pg_catalog.pg_class IN ACCESS EXCLUSIVE MODE")
+        .await
+        .unwrap();
+    let busy = metadata.query_text("SELECT count(*) > 0 FROM pg_catalog.pg_class");
+    wait_for_activity(&admin, &pid, "wait_event_type = 'Lock'")
+        .await
+        .unwrap();
+
+    // Its cancel request stays in the relay, and the statement ends on its own: the request
+    // reaches the server only after the statement it was meant for.
+    relay.hold_cancel_requests();
+    busy.cancel();
+    relay.holds_cancel_requests(1).await;
+    admin.batch_execute("ROLLBACK").await.unwrap();
+    wait_for_activity(&admin, &pid, "state = 'idle'")
+        .await
+        .unwrap();
+
+    // The next load would wait for the lock, and a cancel request arriving then would stop it.
+    // It doesn't start while the request is on its way.
+    admin
+        .batch_execute("BEGIN; LOCK TABLE pg_catalog.pg_class IN ACCESS EXCLUSIVE MODE")
+        .await
+        .unwrap();
+    let next = introspector.tables(shop.id.oid, PageRequest::default());
+    let started = tokio::time::timeout(
+        UNDELIVERED_WINDOW,
+        wait_for_activity(&admin, &pid, "wait_event_type = 'Lock'"),
+    )
+    .await;
+    assert!(
+        started.is_err(),
+        "the next load started before the cancel request was delivered"
+    );
+
+    // The server gets the request while the session is idle and ignores it. The canceled
+    // statement keeps its result: it ended before the request reached it.
+    relay.release_cancel_requests();
+    relay.cancel_requests_delivered(1).await;
+    assert_eq!(busy.await, Ok(vec![vec![Some("t".to_owned())]]));
+
+    // Only then does the next load run; the late request doesn't stop it.
+    wait_for_activity(&admin, &pid, "wait_event_type = 'Lock'")
+        .await
+        .unwrap();
+    admin.batch_execute("ROLLBACK").await.unwrap();
+    let tables = next.await.unwrap();
+    assert_eq!(tables.items.len(), 1);
 }
 
 #[tokio::test]

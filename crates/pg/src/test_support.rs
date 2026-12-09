@@ -553,17 +553,24 @@ async fn relay(
 }
 
 /// A plain TCP relay in front of a [`TestDatabase`] that can hold back what the client sends on
-/// its sessions, while cancel requests still go through. For testing a cancel request that
-/// reaches the server before the statement it is meant for. Stops when dropped.
+/// its sessions, or the cancel requests it sends. For testing a cancel request that reaches the
+/// server before the statement it is meant for, or after that statement has ended. Stops when
+/// dropped.
 ///
 /// Connect with [`HoldingRelay::connect_params`] (without TLS, so the relay can tell cancel
-/// requests from sessions), then [`hold`](HoldingRelay::hold) the sessions, start a statement,
-/// and [`release`](HoldingRelay::release) them once the cancel request was delivered.
+/// requests from sessions). For an early cancel request, [`hold`](HoldingRelay::hold) the
+/// sessions, start a statement, and [`release`](HoldingRelay::release) them once the cancel
+/// request was delivered. For a late one, [`hold_cancel_requests`](HoldingRelay::hold_cancel_requests),
+/// cancel a statement, let it end, and
+/// [`release_cancel_requests`](HoldingRelay::release_cancel_requests).
 pub struct HoldingRelay {
     port: u16,
     holding: Arc<watch::Sender<bool>>,
     /// How many bytes from clients are being held back.
     held: watch::Receiver<usize>,
+    holding_cancels: Arc<watch::Sender<bool>>,
+    /// How many cancel requests are being held back.
+    cancels_held: watch::Receiver<usize>,
     /// How many cancel requests the server has answered (by closing their connection).
     cancels: watch::Receiver<usize>,
     task: JoinHandle<()>,
@@ -595,11 +602,15 @@ impl HoldingRelay {
             .port();
         let holding = Arc::new(watch::Sender::new(false));
         let held = Arc::new(watch::Sender::new(0));
+        let holding_cancels = Arc::new(watch::Sender::new(false));
+        let cancels_held = Arc::new(watch::Sender::new(0));
         let cancels = Arc::new(watch::Sender::new(0));
         let relay = Relaying {
             upstream,
             holding: holding.clone(),
             held: held.clone(),
+            holding_cancels: holding_cancels.clone(),
+            cancels_held: cancels_held.clone(),
             cancels: cancels.clone(),
         };
         let task = tokio::spawn(async move {
@@ -613,6 +624,8 @@ impl HoldingRelay {
             port,
             holding,
             held: held.subscribe(),
+            holding_cancels,
+            cancels_held: cancels_held.subscribe(),
             cancels: cancels.subscribe(),
             task,
         })
@@ -643,6 +656,25 @@ impl HoldingRelay {
         let _ = held.wait_for(|bytes| *bytes > 0).await;
     }
 
+    /// Holds back the cancel requests clients send from now on: the server gets none of them,
+    /// and their connections stay open, until [`release_cancel_requests`].
+    ///
+    /// [`release_cancel_requests`]: HoldingRelay::release_cancel_requests
+    pub fn hold_cancel_requests(&self) {
+        self.holding_cancels.send_replace(true);
+    }
+
+    /// Passes on the cancel requests that were held back, and every one after them.
+    pub fn release_cancel_requests(&self) {
+        self.holding_cancels.send_replace(false);
+    }
+
+    /// Resolves once the relay holds back `count` cancel requests.
+    pub async fn holds_cancel_requests(&self, count: usize) {
+        let mut held = self.cancels_held.clone();
+        let _ = held.wait_for(|held| *held >= count).await;
+    }
+
     /// Resolves once the server has answered `count` cancel requests through the relay. The
     /// server closes a cancel request's connection once it has signalled the server process.
     pub async fn cancel_requests_delivered(&self, count: usize) {
@@ -663,23 +695,23 @@ struct Relaying {
     upstream: (String, u16),
     holding: Arc<watch::Sender<bool>>,
     held: Arc<watch::Sender<usize>>,
+    holding_cancels: Arc<watch::Sender<bool>>,
+    cancels_held: Arc<watch::Sender<usize>>,
     cancels: Arc<watch::Sender<usize>>,
 }
 
 impl Relaying {
-    /// Relays one connection: a cancel request straight through, a session with what the
-    /// client sends held back while the relay holds.
+    /// Relays one connection: a cancel request once the relay no longer holds cancel requests,
+    /// a session with what the client sends held back while the relay holds.
     async fn connection(self, mut client: TcpStream) -> io::Result<()> {
         // Every message a client starts with is a length and a code.
         let mut start = [0; 8];
         client.read_exact(&mut start).await?;
+        if start[4..] == CANCEL_REQUEST_CODE {
+            return self.cancel_request(client, start).await;
+        }
         let mut server = TcpStream::connect(self.upstream.clone()).await?;
         server.write_all(&start).await?;
-        if start[4..] == CANCEL_REQUEST_CODE {
-            tokio::io::copy_bidirectional(&mut client, &mut server).await?;
-            self.cancels.send_modify(|delivered| *delivered += 1);
-            return Ok(());
-        }
         let (mut client_read, mut client_write) = client.into_split();
         let (mut server_read, mut server_write) = server.into_split();
         let upstream = async {
@@ -706,6 +738,25 @@ impl Relaying {
             client_write.shutdown().await
         };
         tokio::try_join!(upstream, downstream).map(|_| ())
+    }
+
+    /// Relays a cancel request that starts with `start`, once the relay no longer holds cancel
+    /// requests back. The server only learns of the request then.
+    async fn cancel_request(self, mut client: TcpStream, start: [u8; 8]) -> io::Result<()> {
+        let mut holding = self.holding_cancels.subscribe();
+        if *holding.borrow_and_update() {
+            self.cancels_held.send_modify(|held| *held += 1);
+            let released = holding.wait_for(|holding| !holding).await.is_ok();
+            self.cancels_held.send_modify(|held| *held -= 1);
+            if !released {
+                return Ok(());
+            }
+        }
+        let mut server = TcpStream::connect(self.upstream.clone()).await?;
+        server.write_all(&start).await?;
+        tokio::io::copy_bidirectional(&mut client, &mut server).await?;
+        self.cancels.send_modify(|delivered| *delivered += 1);
+        Ok(())
     }
 }
 
