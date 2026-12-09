@@ -147,6 +147,32 @@ fn dollar_quote_bodies() {
     assert_eq!(dollar_quote_body(""), None);
 }
 
+/// Each token of `text` with its reach.
+fn reaches(text: &str) -> Vec<(&str, usize)> {
+    tokenize(text)
+        .map(|token| (&text[token.range()], token.reach()))
+        .collect()
+}
+
+#[test]
+fn reach_covers_the_text_that_decided_a_token() {
+    // A lone `$` is only known once the tag after it ends without a `$`: at the space.
+    assert_eq!(reaches("$abc def$")[0], ("$", 5));
+    // `1e` could still become `1e5`: the number looked past the end of the text.
+    assert_eq!(reaches("1e"), [("1", 3), ("e", 4)]);
+    // A closed string could still continue with a doubled quote; a closed dollar-quoted string
+    // can't.
+    assert_eq!(reaches("'a' ")[0], ("'a'", 4));
+    assert_eq!(reaches("$$x$$ ")[0], ("$$x$$", 5));
+    // An unterminated one could still be closed by text added at the end.
+    assert_eq!(reaches("$$x"), [("$$x", 4)]);
+    // A word looks two bytes on, for a prefix such as `U&'`; white space doesn't add to that.
+    assert_eq!(
+        reaches("$ab cd"),
+        [("$", 4), ("ab", 5), (" ", 5), ("cd", 8)]
+    );
+}
+
 #[test]
 fn comments() {
     assert_eq!(
@@ -351,6 +377,27 @@ proptest! {
                 .collect();
             let expected: Vec<Range<usize>> = tokens[index..].iter().map(Token::range).collect();
             prop_assert_eq!(rest, expected);
+        }
+    }
+
+    #[test]
+    fn text_from_a_token_s_reach_on_changes_neither_it_nor_those_before(
+        text in sql_text(),
+        other in sql_text(),
+    ) {
+        let tokens: Vec<Token> = tokenize(&text).collect();
+        let mut previous = 0;
+        for (index, token) in tokens.iter().enumerate() {
+            prop_assert!(token.reach() >= token.end() && token.reach() >= previous);
+            previous = token.reach();
+            // Replace the text from the first character boundary at or after the reach.
+            let Some(cut) = (token.reach()..=text.len()).find(|&at| text.is_char_boundary(at))
+            else {
+                continue;
+            };
+            let changed = format!("{}{other}", &text[..cut]);
+            let relexed: Vec<Token> = tokenize(&changed).take(index + 1).collect();
+            prop_assert_eq!(&relexed[..], &tokens[..=index], "in {:?}", changed);
         }
     }
 

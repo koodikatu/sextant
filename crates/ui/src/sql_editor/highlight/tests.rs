@@ -254,6 +254,19 @@ fn edits_lex_again_only_as_far_as_needed() {
     assert!(incremental.tokens.is_empty());
 }
 
+#[test]
+fn an_edit_far_past_a_lone_dollar_can_make_it_open_a_string() {
+    // `$abcdef xyz$` starts with a lone `$`: its tag ends at the space. Deleting ` xyz`, well
+    // past the `$`, makes `$abcdef$` open a dollar-quoted string.
+    let text = "$abcdef xyz$ x";
+    let mut incremental = highlighter(text);
+    assert!(pieces(text).is_empty());
+    let (change, text) = edit(text, 7..11, "");
+    incremental.apply(Some(&change), &Rope::from_str(&text));
+    assert_eq!(incremental.tokens, highlighter(&text).tokens);
+    assert_eq!(pieces(&text), [(Highlight::String, "$abcdef$ x")]);
+}
+
 /// SQL-like text: the pieces that change how text is lexed.
 fn sql_text() -> impl Strategy<Value = String> {
     prop::collection::vec(
@@ -286,29 +299,73 @@ fn sql_text() -> impl Strategy<Value = String> {
     .prop_map(|parts| parts.concat())
 }
 
+/// Text with lone `$`s and the words after them, which may or may not end in a `$` that makes
+/// a dollar-quote delimiter, mixed with [`sql_text`].
+fn dollar_text() -> impl Strategy<Value = String> {
+    prop::collection::vec(
+        prop_oneof![
+            Just("$".to_owned()),
+            Just("a".to_owned()),
+            Just("AS ".to_owned()),
+            Just(" ".to_owned()),
+            sql_text(),
+        ],
+        0..8,
+    )
+    .prop_map(|parts| parts.concat())
+}
+
+/// Edits: what replaces which piece of the text, the ends given as indexes into its character
+/// boundaries.
+type Edits = Vec<(prop::sample::Index, prop::sample::Index, String)>;
+
+/// Checks that applying `edits` to `text` one by one, lexing again incrementally, gives the
+/// same tokens as lexing everything after each edit.
+fn check_incremental_lexing(text: String, edits: Edits) -> Result<(), TestCaseError> {
+    let mut incremental = highlighter(&text);
+    let mut current = text;
+    for (a, b, with) in edits {
+        let boundaries: Vec<usize> = current
+            .char_indices()
+            .map(|(at, _)| at)
+            .chain(std::iter::once(current.len()))
+            .collect();
+        let a = boundaries[a.index(boundaries.len())];
+        let b = boundaries[b.index(boundaries.len())];
+        let (change, next) = edit(&current, a.min(b)..a.max(b), &with);
+        incremental.apply(Some(&change), &Rope::from_str(&next));
+        prop_assert_eq!(
+            &incremental.tokens,
+            &highlighter(&next).tokens,
+            "after editing into {:?}",
+            next
+        );
+        current = next;
+    }
+    Ok(())
+}
+
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(512))]
+    // At least 512 cases, or more when `PROPTEST_CASES` asks for them.
+    #![proptest_config(ProptestConfig {
+        cases: ProptestConfig::default().cases.max(512),
+        ..ProptestConfig::default()
+    })]
 
     #[test]
     fn incremental_lexing_matches_lexing_everything(
         text in sql_text(),
         edits in prop::collection::vec((any::<prop::sample::Index>(), any::<prop::sample::Index>(), sql_text()), 1..4),
     ) {
-        let mut incremental = highlighter(&text);
-        let mut current = text;
-        for (a, b, with) in edits {
-            let boundaries: Vec<usize> = current
-                .char_indices()
-                .map(|(at, _)| at)
-                .chain(std::iter::once(current.len()))
-                .collect();
-            let a = boundaries[a.index(boundaries.len())];
-            let b = boundaries[b.index(boundaries.len())];
-            let (change, next) = edit(&current, a.min(b)..a.max(b), &with);
-            incremental.apply(Some(&change), &Rope::from_str(&next));
-            prop_assert_eq!(&incremental.tokens, &highlighter(&next).tokens, "after editing into {:?}", next);
-            current = next;
-        }
+        check_incremental_lexing(text, edits)?;
+    }
+
+    #[test]
+    fn incremental_lexing_matches_lexing_everything_around_lone_dollars(
+        text in dollar_text(),
+        edits in prop::collection::vec((any::<prop::sample::Index>(), any::<prop::sample::Index>(), dollar_text()), 1..4),
+    ) {
+        check_incremental_lexing(text, edits)?;
     }
 
     #[test]

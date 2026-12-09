@@ -44,7 +44,8 @@ function body.
   end exactly where the server ends them.
 - **The highlighter** (`crates/ui/src/sql_editor/highlight.rs`) implements `InputHighlighter`
   on that lexer. It keeps the tokens of the whole buffer and, on each edit, lexes again only from
-  the token before the edit until the new tokens line up with the old ones again, then shifts
+  the first token whose lexing read the edited text (the lexer reports, for each token, how far
+  into the text it looked) until the new tokens line up with the old ones again, then shifts
   the rest. A property test checks that this always gives the same tokens as lexing everything.
   Dollar-quoted bodies of `CREATE FUNCTION ... AS` and `DO` in SQL or PL/pgSQL are highlighted
   as code; other dollar-quoted strings are strings.
