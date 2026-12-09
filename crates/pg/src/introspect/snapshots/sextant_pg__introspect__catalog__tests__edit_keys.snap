@@ -1,0 +1,14 @@
+---
+source: crates/pg/src/introspect/catalog.rs
+expression: "catalog.sql(Query::EditKeys)"
+---
+SELECT ic.relname::text, i.indisprimary,
+       ARRAY(SELECT i.indkey[k] FROM generate_series(0, i.indnkeyatts - 1) AS k ORDER BY k)
+FROM pg_index i
+JOIN pg_class ic ON ic.oid = i.indexrelid
+WHERE i.indrelid = $1
+  AND i.indisunique
+  AND i.indisvalid
+  AND i.indpred IS NULL
+  AND i.indexprs IS NULL
+ORDER BY i.indisprimary DESC, i.indnkeyatts, ic.relname, ic.oid

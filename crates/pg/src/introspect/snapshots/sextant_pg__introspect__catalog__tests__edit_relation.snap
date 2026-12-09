@@ -1,0 +1,8 @@
+---
+source: crates/pg/src/introspect/catalog.rs
+expression: "catalog.sql(Query::EditRelation)"
+---
+SELECT c.relkind::text, n.nspname::text, c.relname::text
+FROM pg_class c
+JOIN pg_namespace n ON n.oid = c.relnamespace
+WHERE c.oid = $1

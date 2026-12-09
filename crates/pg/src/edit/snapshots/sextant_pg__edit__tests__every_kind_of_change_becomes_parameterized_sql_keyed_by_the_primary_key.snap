@@ -1,0 +1,28 @@
+---
+source: crates/pg/src/edit/tests.rs
+expression: script(&plan)
+---
+-- Delete Fetched(1)
+DELETE FROM "Shop"."order" WHERE region = $1 AND id = $2;
+-- $1 = 'south''s'
+-- $2 = '2'
+
+-- Update Fetched(0)
+UPDATE "Shop"."order" SET region = $1, "user" = $2, tags = $3, doc = $4, total = $5 WHERE region = $6 AND id = $7 RETURNING id, region, "user", tags, doc, paid, blob, total, twice;
+-- $1 = 'west'
+-- $2 = 'd''arcy'
+-- $3 = '{"a b",NULL,c}'
+-- $4 = '{"b": [true, null]}'
+-- $5 = NULL
+-- $6 = 'north'
+-- $7 = '1'
+
+-- Insert New(0)
+INSERT INTO "Shop"."order" (id, region, paid, blob) VALUES ($1, $2, $3, $4) RETURNING id, region, "user", tags, doc, paid, blob, total, twice;
+-- $1 = '4'
+-- $2 = 'north'
+-- $3 = NULL
+-- $4 = '\xbeef'
+
+-- Insert New(1)
+INSERT INTO "Shop"."order" DEFAULT VALUES RETURNING id, region, "user", tags, doc, paid, blob, total, twice;

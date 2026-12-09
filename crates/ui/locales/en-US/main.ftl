@@ -160,6 +160,124 @@ results-error-canceled = The query was canceled.
 results-error-connection-lost = The connection to the server was lost.
 results-error-protocol = The server sent an unexpected response.
 results-error-runtime-stopped = Sextant stopped the connection.
+
+## Editing rows in the results grid
+
+# Shown in a new row's cell that has no value: the database fills in the column's default.
+results-cell-default = DEFAULT
+# What assistive technology reads for cells with staged changes.
+# Variables:
+#   $value (String) - the text the cell shows.
+results-cell-label-changed = { $value }, changed
+results-cell-label-new = { $value }, new row
+results-cell-label-deleted = { $value }, row to be deleted
+# A badge in the results header when the result can't be edited; its accessible label is the reason.
+results-read-only = Read-only
+# How many changes are staged, in the results header.
+# Variables:
+#   $changes (Number) - how many rows have changes.
+results-changes = { $changes ->
+    [one] 1 change
+   *[other] { $changes } changes
+}
+results-review = Review changes
+results-discard = Discard
+# Why a result can't be edited.
+results-edit-no-connection = These results were not run on a connection that can save changes.
+results-edit-checking = Checking whether these results can be edited…
+results-edit-read-only-connection = The connection is read-only.
+# Variables:
+#   $reason (String) - why the table's description could not be loaded.
+results-edit-load-failed = The table could not be looked up: { $reason }
+results-edit-no-table = No column of these results comes straight from a table.
+results-edit-several-tables = These results come from more than one table.
+results-edit-table-gone = The table these results come from no longer exists.
+# Variables:
+#   $table (String) - the relation, as schema.name.
+#   $kind (String) - what it is: view, materialized-view, foreign-table or other.
+results-edit-not-a-table = { $table } is { $kind ->
+    [view] a view
+    [materialized-view] a materialized view
+    [foreign-table] a foreign table
+   *[other] not a table
+}; only tables can be edited.
+# Variables:
+#   $table (String) - the table, as schema.name.
+results-edit-no-key = { $table } has no primary key or unique key on NOT NULL columns, so its rows can't be told apart.
+# Variables:
+#   $table (String) - the table, as schema.name.
+#   $columns (String) - the key's columns, separated by commas.
+results-edit-key-not-shown = To edit { $table }, select its key columns too: { $columns }.
+# A notification when an edit command is used on results that can't be edited.
+# Variables:
+#   $reason (String) - why, one of the messages above.
+results-edit-unavailable = Can't edit: { $reason }
+results-edit-cell-read-only = This column can't be edited: it is computed, generated or shown twice.
+# The editor for long values.
+# Variables:
+#   $column (String) - the column's name.
+#   $type (String) - the column's type.
+results-value-editor-title = Edit { $column } ({ $type })
+results-value-editor-hint = The text is saved exactly as written. To store NULL, use “Set the value to NULL” instead.
+results-value-editor-save = Save
+# The review of staged changes.
+# Variables:
+#   $table (String) - the table, as schema.name.
+results-review-title = Review changes to { $table }
+# Variables:
+#   $updated (Number), $inserted (Number), $deleted (Number) - how many rows of each.
+results-review-summary = { $updated ->
+    [one] 1 row updated
+   *[other] { $updated } rows updated
+}, { $inserted ->
+    [one] 1 row inserted
+   *[other] { $inserted } rows inserted
+}, { $deleted ->
+    [one] 1 row deleted
+   *[other] { $deleted } rows deleted
+}
+results-review-commits = The changes run in one transaction, which commits if every statement succeeds and rolls back entirely if one fails.
+results-review-manual-commit = Auto-commit is off: the changes run in a transaction that stays open until you commit or roll back. If one fails, none is kept.
+results-review-in-transaction = A transaction is open: the changes join it under a savepoint, and stay uncommitted until you commit. If one fails, the savepoint is rolled back.
+# Variables:
+#   $name (String) - the connection's name.
+results-review-production = { $name } is a production connection.
+# Variables:
+#   $name (String) - the connection's name.
+#   $deleted (Number) - how many rows will be deleted.
+results-review-production-deletes = { $name } is a production connection, and { $deleted ->
+    [one] 1 row
+   *[other] { $deleted } rows
+} will be deleted.
+results-review-apply = Apply
+# A comment above each statement of the review, naming the row as the grid numbers it.
+# Variables:
+#   $row (Number) - the row's number.
+results-review-row = Row { $row }
+results-review-new-row = New row { $row }
+results-review-nothing = There are no changes to apply.
+results-status-applying = Applying changes…
+# Variables:
+#   $changes (Number) - how many statements ran.
+results-applied = { $changes ->
+    [one] 1 change saved.
+   *[other] { $changes } changes saved.
+}
+results-applied-uncommitted = { $changes ->
+    [one] 1 change applied; commit the transaction to keep it.
+   *[other] { $changes } changes applied; commit the transaction to keep them.
+}
+results-apply-busy = Wait for the query to finish, or cancel it, before applying changes.
+results-apply-closed = The connection is not open.
+results-apply-failed-transaction = The transaction has failed; roll it back before applying changes.
+results-apply-row-not-found = The row no longer exists, or its key changed.
+# Variables:
+#   $row (Number) - the number of the row whose change failed.
+#   $message (String) - why, usually PostgreSQL's own message.
+results-apply-failed-row = Row { $row } failed, nothing was saved: { $message }
+# Variables:
+#   $message (String) - why, usually PostgreSQL's own message.
+results-apply-failed = The changes were not saved: { $message }
 # A duration below a second.
 # Variables:
 #   $ms (Number) - milliseconds.
@@ -324,6 +442,16 @@ command-results-previous-result = Results: previous result
 command-results-fetch-more = Results: fetch more rows
 # Cancels the running query with a cancel request to the server.
 command-results-cancel-query = Results: cancel the query
+command-results-edit-cell = Results: edit the value
+# Edits the value in a larger editor, for long values or values on several lines.
+command-results-edit-cell-in-editor = Results: edit the value in an editor
+command-results-set-null = Results: set the value to NULL
+command-results-add-row = Results: add a row
+command-results-delete-rows = Results: delete the selected rows
+command-results-discard-row-changes = Results: discard the changes of the selected rows
+command-results-discard-all-changes = Results: discard all changes
+# Shows the SQL of the staged changes, to apply them.
+command-results-review-changes = Results: review and apply changes
 command-new-sql-editor = New SQL editor
 command-open-sql-file = Open SQL file
 command-save = Save

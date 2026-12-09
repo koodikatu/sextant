@@ -115,6 +115,25 @@ impl RowOrder {
             RowOrder::Picked(rows) => rows.get(position).map(|&row| row as usize),
         }
     }
+
+    /// The same order after the buffer rows `removed` (sorted, without repeats) were taken out
+    /// and the rows after them moved up: removed rows leave it, the others keep their place.
+    pub fn without_rows(&self, removed: &[usize]) -> RowOrder {
+        match self {
+            RowOrder::Natural => RowOrder::Natural,
+            RowOrder::Picked(rows) => RowOrder::Picked(
+                rows.iter()
+                    .filter_map(|&row| {
+                        let index = row as usize;
+                        let before = removed.partition_point(|&r| r < index);
+                        let gone = removed.get(before) == Some(&index);
+                        // Fewer rows than before: the new index fits in 32 bits too.
+                        (!gone).then(|| row - before as u32)
+                    })
+                    .collect(),
+            ),
+        }
+    }
 }
 
 /// The rows of `rows` that pass `filter`, sorted by `sort`. Rows that compare equal keep the
@@ -399,6 +418,17 @@ mod tests {
 
     fn text(s: &str) -> Value {
         Value::Text(s.into())
+    }
+
+    #[test]
+    fn an_order_follows_removed_rows() {
+        let picked = RowOrder::Picked(vec![4, 0, 2, 5, 1].into());
+        assert_eq!(
+            picked.without_rows(&[1, 2]),
+            RowOrder::Picked(vec![2, 0, 3].into())
+        );
+        assert_eq!(picked.without_rows(&[]), picked);
+        assert_eq!(RowOrder::Natural.without_rows(&[0]), RowOrder::Natural);
     }
 
     #[test]

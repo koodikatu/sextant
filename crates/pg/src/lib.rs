@@ -39,6 +39,7 @@
 pub mod complete;
 pub mod connect;
 pub mod ddl;
+pub mod edit;
 mod error;
 mod execute;
 pub mod introspect;
