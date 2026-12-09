@@ -1,4 +1,4 @@
-# ADR 0021: One schema model per connection, refreshed after DDL once it is committed
+# ADR 0022: One schema model per connection, refreshed after DDL once it is committed
 
 - Status: accepted
 - Date: 2026-12-09
