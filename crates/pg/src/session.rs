@@ -620,6 +620,16 @@ mod tests {
     }
 
     #[test]
+    fn unknown_time_zone_settings_show_utc() {
+        let setting = ZoneSetting::new("Mars/Olympus_Mons");
+        assert_eq!(setting.name, "Mars/Olympus_Mons");
+        assert_eq!(setting.zone, TimeZone::UTC);
+        let setting = ZoneSetting::new("<+05:30>-05:30");
+        let instant = sextant_core::value::TimestampTz::from_pg_micros(0);
+        assert_eq!(instant.offset_in(&setting.zone), 19_800);
+    }
+
+    #[test]
     fn unusable_tls_settings_fail_before_connecting() {
         let runtime = crate::Runtime::new().unwrap();
         let mut params = params();

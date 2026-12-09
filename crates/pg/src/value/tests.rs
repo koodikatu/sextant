@@ -178,7 +178,11 @@ fn decodes_numerics_exactly() {
     // Leading zero digits are tolerated, though PostgreSQL never sends them.
     check(&Type::NUMERIC, &numeric_bytes(1, positive, 0, &[0, 7]), "7");
     // Digits beyond the display scale are not shown, and a zero shows no sign.
-    check(&Type::NUMERIC, &numeric_bytes(-3, negative, 2, &[1]), "0.00");
+    check(
+        &Type::NUMERIC,
+        &numeric_bytes(-3, negative, 2, &[1]),
+        "0.00",
+    );
     for bad in [
         numeric_bytes(0, 0x1234, 0, &[1]),
         numeric_bytes(0, positive, 0, &[10_000]),

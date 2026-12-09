@@ -190,9 +190,11 @@ async fn generated_numbers_match_the_servers_text() {
         .unwrap()
         .into_iter()
         .filter_map(|message| match message {
-            SimpleQueryMessage::Row(row) => {
-                Some((0..3).map(|i| row.get(i).map(str::to_owned)).collect::<Vec<_>>())
-            }
+            SimpleQueryMessage::Row(row) => Some(
+                (0..3)
+                    .map(|i| row.get(i).map(str::to_owned))
+                    .collect::<Vec<_>>(),
+            ),
             _ => None,
         })
         .collect();

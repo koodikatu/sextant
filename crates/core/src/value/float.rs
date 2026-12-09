@@ -321,9 +321,15 @@ mod tests {
         assert!(!decimal("12345678901234567890123").on_boundary(&parts));
 
         let tiny = f32_parts(f32::from_bits(1));
-        assert_eq!((tiny.mantissa, tiny.exponent, tiny.narrow_below), (1, -149, false));
+        assert_eq!(
+            (tiny.mantissa, tiny.exponent, tiny.narrow_below),
+            (1, -149, false)
+        );
         let tiny = f64_parts(f64::from_bits(1));
-        assert_eq!((tiny.mantissa, tiny.exponent, tiny.narrow_below), (1, -1074, false));
+        assert_eq!(
+            (tiny.mantissa, tiny.exponent, tiny.narrow_below),
+            (1, -1074, false)
+        );
         assert!(!f64_parts(f64::MIN_POSITIVE).narrow_below);
         assert!(f64_parts(1.0).narrow_below);
     }
@@ -331,12 +337,21 @@ mod tests {
     #[test]
     fn keeps_the_shortest_digits_when_no_longer_ones_fit() {
         let shortest = Decimal::parse("1.5").unwrap();
-        assert_eq!(shortest, Decimal { digits: "15".into(), exponent: 0 });
+        assert_eq!(
+            shortest,
+            Decimal {
+                digits: "15".into(),
+                exponent: 0
+            }
+        );
         let kept = strictly_inside(&shortest, &f64_parts(1.5), 17, |_| ("1.5".into(), false));
         assert_eq!(kept, Ok(shortest));
         assert_eq!(
             Decimal::parse("0.00120").unwrap(),
-            Decimal { digits: "12".into(), exponent: -3 }
+            Decimal {
+                digits: "12".into(),
+                exponent: -3
+            }
         );
         assert!(Decimal::parse("1ex").is_err());
     }

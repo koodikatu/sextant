@@ -13,9 +13,9 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use sextant_core::value::{
-    Array, ArrayDim, Bound, Date, Inet, Interval, MacAddr, MacAddr8, Numeric, Range,
-    RangeLiteral, Time, TimeTz, TimeZone, Timestamp, TimestampTz, Uuid, Value,
-    parse_array_literal, parse_multirange_literal, parse_range_literal,
+    Array, ArrayDim, Bound, Date, Inet, Interval, MacAddr, MacAddr8, Numeric, Range, RangeLiteral,
+    Time, TimeTz, TimeZone, Timestamp, TimestampTz, Uuid, Value, parse_array_literal,
+    parse_multirange_literal, parse_range_literal,
 };
 use tokio_postgres::types::{FromSql, Kind, Type};
 
@@ -146,10 +146,7 @@ impl RowDecoder {
 struct Raw<'a>(Option<&'a [u8]>);
 
 impl<'a> FromSql<'a> for Raw<'a> {
-    fn from_sql(
-        _: &Type,
-        raw: &'a [u8],
-    ) -> Result<Self, Box<dyn std::error::Error + Sync + Send>> {
+    fn from_sql(_: &Type, raw: &'a [u8]) -> Result<Self, Box<dyn std::error::Error + Sync + Send>> {
         Ok(Raw(Some(raw)))
     }
 
@@ -264,12 +261,8 @@ impl Plan {
             Plan::Float8 => Value::Float8(f64::from_be_bytes(raw.try_into().ok()?)),
             Plan::Text => Value::Text(utf8(raw)),
             Plan::Bytea => Value::Bytea(raw.to_vec()),
-            Plan::Date => Value::Date(Date::from_pg_days(i32::from_be_bytes(
-                raw.try_into().ok()?,
-            ))),
-            Plan::Time => Value::Time(Time::from_micros(i64::from_be_bytes(
-                raw.try_into().ok()?,
-            ))?),
+            Plan::Date => Value::Date(Date::from_pg_days(i32::from_be_bytes(raw.try_into().ok()?))),
+            Plan::Time => Value::Time(Time::from_micros(i64::from_be_bytes(raw.try_into().ok()?))?),
             Plan::TimeTz => {
                 let mut reader = Reader(raw);
                 let time = Time::from_micros(reader.i64()?)?;
@@ -556,7 +549,8 @@ fn binary_array(element: &Plan, raw: &[u8]) -> Option<Array> {
     let count = if dims.is_empty() {
         0
     } else {
-        dims.iter().try_fold(1_usize, |n, dim| n.checked_mul(dim.len))?
+        dims.iter()
+            .try_fold(1_usize, |n, dim| n.checked_mul(dim.len))?
     };
     // Every element takes at least its 4-byte length, which bounds a corrupt count.
     if count > reader.0.len() / 4 {

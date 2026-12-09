@@ -465,7 +465,10 @@ pub fn parse_multirange_literal(text: &str) -> Option<Vec<RangeLiteral>> {
 
 /// Reads one range at the start of `text`; returns it and the rest.
 fn parse_range_prefix(text: &str) -> Option<(RangeLiteral, &str)> {
-    if text.get(..5).is_some_and(|word| word.eq_ignore_ascii_case("empty")) {
+    if text
+        .get(..5)
+        .is_some_and(|word| word.eq_ignore_ascii_case("empty"))
+    {
         return Some((RangeLiteral::Empty, &text[5..]));
     }
     let lower_inclusive = match text.chars().next()? {
