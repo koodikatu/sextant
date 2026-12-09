@@ -7,7 +7,8 @@ By participating you agree to follow the [Code of Conduct](CODE_OF_CONDUCT.md).
 
 ## Before you start
 
-- **Bugs:** open an issue with the bug report template. Security issues go through
+- **Bugs:** open an issue with the bug report template, and attach the log if you can (see
+  [Attaching logs to a bug report](#attaching-logs-to-a-bug-report)). Security issues go through
   [`SECURITY.md`](SECURITY.md), never a public issue.
 - **Features:** open an issue first, so we can agree on the UX before you write code. Check
   [`ROADMAP.md`](ROADMAP.md) to see what is in scope.
@@ -127,6 +128,26 @@ wrong socket.
    other tools do, what's painful about it, and what Sextant does instead.
 
 A maintainer reviews and squash-merges once CI is green.
+
+## Attaching logs to a bug report
+
+Sextant writes a log file per day and keeps the last 7:
+
+- macOS: `~/Library/Logs/Sextant/`
+- Linux: `$XDG_STATE_HOME/sextant/`, which is `~/.local/state/sextant/` by default
+
+The files are named `sextant.YYYY-MM-DD.log`. Attach the one from the day the problem happened.
+
+1. To get more detail, start Sextant with Sextant's own debug logging on and reproduce the
+   problem: `SEXTANT_LOG=info,sextant=debug sextant` (or
+   `SEXTANT_LOG=info,sextant=debug cargo run -p sextant` from a checkout). `SEXTANT_LOG` takes a
+   level (`error`, `warn`, `info`, `debug`, `trace`) or
+   [`tracing` filter directives](https://docs.rs/tracing-subscriber/latest/tracing_subscriber/filter/struct.EnvFilter.html#directives);
+   the default is `info`. `sextant=debug` covers all of Sextant's crates. Plain `debug` also turns
+   on the graphics libraries, which write megabytes per minute.
+2. Read the file before you attach it. Logs never contain passwords, query text or result values,
+   but at `debug` they do contain host names, database names and user names. Replace anything you
+   don't want to make public.
 
 ## AI-assisted contributions
 
