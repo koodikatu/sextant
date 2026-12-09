@@ -222,6 +222,17 @@ command-test-connection = Test connection
 command-disconnect = Disconnect
 # Opens the user's keymap file, where shortcuts are changed, in the system's text editor.
 command-open-keymap-file = Open keymap file
+# Opens the keyboard shortcuts view in a tab, where every command's shortcuts can be changed.
+command-open-keyboard-shortcuts = Open keyboard shortcuts
+# The commands of the list in the keyboard shortcuts view. "Shortcut" there is a key combination
+# that runs a command.
+command-select-next-shortcut = Select the next command's shortcuts
+command-select-previous-shortcut = Select the previous command's shortcuts
+command-change-shortcut = Change the selected command's shortcut
+command-add-shortcut = Add a shortcut to the selected command
+command-remove-shortcuts = Remove the selected command's shortcuts
+command-reset-shortcuts = Reset the selected command's shortcuts
+command-focus-shortcut-search = Search keyboard shortcuts
 # Opens the settings view in a tab.
 command-open-settings = Open settings
 # Opens the user's settings file in the system's text editor.
@@ -576,6 +587,16 @@ keymap-problem-unknown-action = { $action } is not an action. Its shortcuts were
 keymap-problem-invalid-keys = "{ $keys }" is not a valid key combination for { $action }. It was ignored.
 # $first and $second are the names of two commands, as shown in the command palette.
 keymap-problem-conflict = { $keys } is the shortcut of both "{ $first }" and "{ $second }". Only one of them will run.
+# Title of the error shown when a shortcut changed in the keyboard shortcuts view couldn't be
+# saved in the keymap file. One of the four messages below follows it.
+keymap-change-failed-title = The shortcut could not be saved in { $file }
+# $detail is the operating system's error message.
+keymap-change-failed-io = { $detail }
+# $detail is the TOML parser's error message; $line is the line number.
+keymap-change-failed-syntax-line = { $file } has an error on line { $line }: { $detail }. Fix the file, then change the shortcut again.
+# $detail is the TOML parser's error message.
+keymap-change-failed-syntax = { $file } has an error: { $detail }. Fix the file, then change the shortcut again.
+keymap-change-failed-bindings = "bindings" in { $file } must be a table, written [bindings]. Fix the file, then change the shortcut again.
 # Title of the error shown when the keymap file doesn't exist and couldn't be created.
 keymap-create-failed-title = { $file } could not be created
 # The error under that title. $detail is the operating system's error message.
@@ -599,6 +620,39 @@ keymap-file-header =
     such as "ctrl-shift-p". Separate keystrokes that are pressed one after another with a space,
     such as "ctrl-k ctrl-s". An empty list removes every shortcut of the action.
 
+## Keyboard shortcuts view: every command with its shortcuts, to change them without editing
+## the keymap file. Variables named $file hold the file name, "keymap.toml". Never translate it.
+
+# The title of the view and of its tab. Also the accessible name of the list of commands.
+shortcuts-title = Keyboard shortcuts
+# Placeholder of the search field at the top of the view.
+shortcuts-search-placeholder = Search by command or by keys, such as Ctrl+B
+# Accessible name of the search field.
+shortcuts-search-label = Search keyboard shortcuts
+# Shown when no command matches what was typed. $query is what was typed.
+shortcuts-no-match = No command matches "{ $query }".
+# Button that opens the keymap file in the system's text editor.
+shortcuts-open-file = Open { $file }
+# Shown in place of the keys of a command that has no shortcut.
+shortcuts-none = No shortcut
+# Next to a command whose shortcuts were changed from the defaults.
+shortcuts-customized = Changed
+# Under a command that shares a shortcut with another command, which is named by $other.
+shortcuts-conflict = Shares a shortcut with "{ $other }"
+# Buttons of the selected command, and the hints at the bottom of the view.
+shortcuts-change = Change
+shortcuts-add = Add
+shortcuts-remove = Remove
+shortcuts-reset = Reset to default
+# Shown while a new shortcut is recorded, before any key is pressed.
+shortcuts-recording = Press the new shortcut
+shortcuts-recording-add = Press the shortcut to add
+# Under the keys being recorded.
+shortcuts-recording-hint = Enter saves it, Escape cancels. Keys pressed one after another form a sequence.
+# Shown when a key that can't be part of a shortcut was pressed. $keys is the key, as written in
+# the keymap file.
+shortcuts-rejected-key = { $keys } can't be used in a shortcut.
+
 ## Settings: the settings view, the settings file and its problems. Variables named $file hold
 ## the file name, "settings.toml". $key holds a setting's name in the file, such as
 ## "editor.font_size". Never translate those values.
@@ -612,6 +666,8 @@ settings-search-label = Search settings
 # Shown in the settings view when no setting matches what was typed.
 # $query is what was typed.
 settings-no-match = No setting matches "{ $query }".
+# Button in the settings view that opens the keyboard shortcuts view.
+settings-open-shortcuts = Keyboard shortcuts
 # Button in the settings view that opens the settings file in the system's text editor.
 settings-open-file = Open { $file }
 # Below each setting: its default value. $value is the value, such as "13" or "On".
