@@ -193,7 +193,8 @@ commit messages, PRs, issues, test data) is written as if it were already public
   the changelog, so the subject is written for users.
 - The PR description follows `.github/pull_request_template.md`: what changed and why, the UX
   note (for user-facing changes), how it was tested, and screenshots or recordings for UI changes.
-- CI must be green before merge. PRs are squash-merged by a **maintainer**.
+- CI must be green before merge. A **maintainer** queues each PR in the merge queue, which tests it
+  on top of the latest `main` and squash-merges it when CI passes there.
 
 ## 9. Releases and versioning
 
