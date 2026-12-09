@@ -66,6 +66,23 @@ Run the app with `cargo run -p sextant`.
 
 A maintainer reviews and squash-merges once CI is green.
 
+### What a PR needs before it can merge
+
+`main` is protected by a repository ruleset, and the rules apply to maintainers too:
+
+- Changes reach `main` only through a pull request. Nobody pushes to `main` directly, and it
+  can't be force-pushed or deleted.
+- The **CI passed** check must be green. It is the last job of the CI workflow and only passes
+  when every other CI job passed. PRs from forks and Dependabot run the same workflow; for a
+  first-time contributor, a maintainer approves the workflow run first.
+- The branch must be up to date with `main`. If `main` moved after CI ran, merge `main` into your
+  branch (or use **Update branch** on the PR) and let CI run again.
+- All review conversations must be resolved.
+- PRs are squash-merged, so `main` has a linear history.
+
+No approving review is required, because the project has a single maintainer for now; the
+maintainer still reads every PR before merging it.
+
 ## Adding user-visible text
 
 All text Sextant shows comes from the [Fluent](https://projectfluent.org) message catalog
