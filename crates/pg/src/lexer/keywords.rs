@@ -2,7 +2,7 @@
 //!
 //! This is the union of the lists of the major versions in `.github/postgres-versions.json`, so a
 //! word stays highlighted as long as any supported server treats it as a key word. The
-//! `pg_keywords` integration test checks it against `pg_get_keywords()` of each server.
+//! `pg_lexer` integration test checks it against `pg_get_keywords()` of each server.
 
 /// Every key word, in lowercase and in byte order, for binary search.
 pub(super) const KEYWORDS: &[&str] = &[

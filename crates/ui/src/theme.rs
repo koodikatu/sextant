@@ -385,8 +385,14 @@ mod tests {
                     assert_eq!(color_of(kind), Some(of(token)), "{kind:?} in {mode:?}");
                 }
                 let style = &highlight.style;
-                assert_eq!(style.editor_background.map(channels), Some(of(tokens.surface_pane)));
-                assert_eq!(style.editor_line_number.map(channels), Some(of(tokens.text_faint)));
+                assert_eq!(
+                    style.editor_background.map(channels),
+                    Some(of(tokens.surface_pane))
+                );
+                assert_eq!(
+                    style.editor_line_number.map(channels),
+                    Some(of(tokens.text_faint))
+                );
             });
         }
     }

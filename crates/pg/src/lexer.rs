@@ -429,7 +429,10 @@ impl Tokens<'_> {
     fn operator(&mut self) {
         self.pos += 1;
         while let Some(byte) = self.peek(0) {
-            let comment = matches!((byte, self.peek(1)), (b'-', Some(b'-')) | (b'/', Some(b'*')));
+            let comment = matches!(
+                (byte, self.peek(1)),
+                (b'-', Some(b'-')) | (b'/', Some(b'*'))
+            );
             if !is_operator_char(byte) || comment {
                 break;
             }

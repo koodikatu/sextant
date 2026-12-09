@@ -10,3 +10,4 @@ pub mod keychain;
 pub mod keymap;
 pub mod profiles;
 pub mod script;
+pub mod settings;

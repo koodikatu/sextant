@@ -66,11 +66,7 @@ async fn literals_end_where_the_server_ends_them() {
         ),
         ("$$it's$$", "it's", &[DollarString]),
         ("$q$ $$ 'x $q$", " $$ 'x ", &[DollarString]),
-        (
-            "$$ '$$ || 'x'",
-            " 'x",
-            &[DollarString, Operator, String],
-        ),
+        ("$$ '$$ || 'x'", " 'x", &[DollarString, Operator, String]),
         (
             "'a' /* 'b' */ || 'c'",
             "ac",

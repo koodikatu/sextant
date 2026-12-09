@@ -74,7 +74,9 @@ enum Tag {
     Language,
     /// `sql` or `plpgsql` in any case or quoting: a language the body is highlighted in.
     /// `keyword` tells whether it is also a key word: the bare word `sql` is one.
-    SqlLanguage { keyword: bool },
+    SqlLanguage {
+        keyword: bool,
+    },
 }
 
 /// One token that isn't white space. Offsets are relative to the text it was lexed from.
@@ -195,7 +197,14 @@ impl SqlHighlighter {
             }
             let start = restart + token.start();
             if start >= edit.new_end_byte
-                && let Some(old) = self.matching_old_token(first, start, token.end() + restart, token.kind(), edit, delta)
+                && let Some(old) = self.matching_old_token(
+                    first,
+                    start,
+                    token.end() + restart,
+                    token.kind(),
+                    edit,
+                    delta,
+                )
             {
                 resume = old;
                 break;
@@ -385,7 +394,9 @@ fn statement_language_is_sql(tokens: &[Lexeme], index: usize) -> bool {
         .map_or(tokens.len(), |offset| index + offset);
     (start..end)
         .filter(|&at| tokens[at].tag == Tag::Language)
-        .all(|at| next(tokens, at).is_none_or(|name| matches!(tokens[name].tag, Tag::SqlLanguage { .. })))
+        .all(|at| {
+            next(tokens, at).is_none_or(|name| matches!(tokens[name].tag, Tag::SqlLanguage { .. }))
+        })
 }
 
 impl InputHighlighter for SqlHighlighter {

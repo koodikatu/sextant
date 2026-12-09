@@ -9,8 +9,8 @@ use std::path::PathBuf;
 
 use criterion::{Criterion, criterion_group, criterion_main};
 use gpui_kit::base::Root;
-use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::base::input::{InputEdit, Point, Rope};
+use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AppContext as _, Focusable as _, TestAppContext, TestDispatcher};
 use sextant_store::script;
 use sextant_ui::sql_editor::{SqlEditor, SqlHighlighter};

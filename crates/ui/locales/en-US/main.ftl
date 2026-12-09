@@ -93,6 +93,10 @@ command-close-window = Close window
 command-new-connection = New connection
 # Opens the user's keymap file, where shortcuts are changed, in the system's text editor.
 command-open-keymap-file = Open keymap file
+# Opens the settings view in a tab.
+command-open-settings = Open settings
+# Opens the user's settings file in the system's text editor.
+command-open-settings-file = Open settings file
 # Shows the light or the dark theme to match the operating system's appearance. The default.
 command-follow-system-theme = Follow the system theme
 # Always shows the light theme, whatever the operating system's appearance.
@@ -189,3 +193,101 @@ keymap-file-header =
     "secondary" is Command on macOS and Control elsewhere. Join modifiers and a key with "-",
     such as "ctrl-shift-p". Separate keystrokes that are pressed one after another with a space,
     such as "ctrl-k ctrl-s". An empty list removes every shortcut of the action.
+
+## Settings: the settings view, the settings file and its problems. Variables named $file hold
+## the file name, "settings.toml". $key holds a setting's name in the file, such as
+## "editor.font_size". Never translate those values.
+
+# The title of the settings view and of its tab. Also the accessible name of the list of settings.
+settings-title = Settings
+# Placeholder of the search field at the top of the settings view.
+settings-search-placeholder = Search settings
+# Accessible name of the settings view's search field.
+settings-search-label = Search settings
+# Shown in the settings view when no setting matches what was typed.
+# $query is what was typed.
+settings-no-match = No setting matches "{ $query }".
+# Button in the settings view that opens the settings file in the system's text editor.
+settings-open-file = Open { $file }
+# Below each setting: its default value. $value is the value, such as "13" or "On".
+settings-default = Default: { $value }
+# Button next to each setting that gives it its default value back.
+settings-reset = Reset
+# Tooltip of that button. $default is the default value.
+settings-reset-tooltip = Reset to the default, { $default }
+# Shown under a number setting while its field holds something that isn't a valid value.
+settings-invalid-number = Enter a whole number from { $min } to { $max }.
+# The values of an on/off setting, as shown for its default.
+settings-on = On
+settings-off = Off
+# The choices of the theme setting.
+settings-theme-system = Follow the system
+settings-theme-light = Light
+settings-theme-dark = Dark
+
+# Each setting has a name, a description, and keywords: more words, separated by spaces, that
+# find the setting when searched for. Keywords can be synonyms in the target language; they are
+# never shown.
+setting-theme = Theme
+setting-theme-description = Use the light or dark theme, or follow the light or dark appearance of the system.
+setting-theme-keywords = appearance color colour mode night day
+setting-editor-font-size = Editor font size
+setting-editor-font-size-description = The size of text in SQL editors, in pixels.
+setting-editor-font-size-keywords = text zoom typeface letters
+setting-fetch-size = Result fetch size
+setting-fetch-size-description = How many rows are fetched from the server at a time while results stream in. Larger batches finish big results sooner; smaller ones show the first rows sooner and use less memory.
+setting-fetch-size-keywords = rows batch page limit query grid
+setting-confirm-destructive = Confirm destructive statements
+setting-confirm-destructive-description = On protected connections, ask before running DROP, TRUNCATE, or UPDATE or DELETE without WHERE.
+setting-confirm-destructive-keywords = safety protect production prod warn drop truncate delete update
+setting-sidebar-width = Sidebar width
+setting-sidebar-width-description = The width of the connections sidebar, in pixels. Saved when you resize it.
+setting-sidebar-width-keywords = layout panel pane size connections
+setting-results-height = Results panel height
+setting-results-height-description = The height of the results panel, in pixels. Saved when you resize it.
+setting-results-height-keywords = layout panel pane size grid
+
+# Title of the warning shown when the settings file has problems, and of the same notice at the
+# top of the settings view. Each problem follows on its own line.
+settings-problems-title = Problems in { $file }
+# The last line of that warning when changes are not saved because of the problems.
+settings-not-saved = { $file } is not changed while it has problems, so nothing you wrote is lost. Settings you change in the app apply until you quit, and are saved once the file is fixed.
+# $detail is the operating system's error message.
+settings-problem-unreadable = { $file } could not be read: { $detail }.
+# $detail is the TOML parser's error message; $line is the line number.
+settings-problem-syntax-line = { $file } has an error on line { $line }: { $detail }. The default settings are used.
+# $detail is the TOML parser's error message.
+settings-problem-syntax = { $file } has an error: { $detail }. The default settings are used.
+# $version is the number of the current file format. Keep "version = { $version }" as it is.
+settings-problem-missing-version = { $file } has no format version. Add the line "version = { $version }" at the top. The default settings are used.
+# $app is the product name, "Sextant"; $version is the version number found in the file.
+settings-problem-unknown-version = { $file } has format version { $version }, which no version of { $app } writes. The default settings are used.
+# $app is the product name, "Sextant"; $version is the version number found in the file.
+settings-problem-newer-version = { $file } was written by a newer version of { $app } (format version { $version }). The default settings are used.
+# $version is the format version of the file; $detail says what went wrong.
+settings-problem-migration-failed = { $file } could not be upgraded from format version { $version }: { $detail }. The default settings are used.
+settings-problem-not-a-section = "{ $key }" must be a table, written [{ $key }]. It was ignored.
+settings-problem-unknown-setting = "{ $key }" is not a setting. It was ignored.
+# $default is the default value, as written in the file, such as "system".
+settings-problem-invalid-theme = { $key } must be "system", "light" or "dark". The default, { $default }, is used.
+# $min and $max are the smallest and largest values; $default is the default value.
+settings-problem-invalid-number = { $key } must be a whole number from { $min } to { $max }. The default, { $default }, is used.
+# $default is the default value, "true" or "false".
+settings-problem-invalid-switch = { $key } must be true or false. The default, { $default }, is used.
+# $detail is the operating system's error message.
+settings-problem-write-failed = Settings could not be saved: { $detail }. Your changes apply until you quit.
+# Title of the error shown when the settings file doesn't exist and couldn't be created.
+settings-create-failed-title = { $file } could not be created
+# The error under that title. $detail is the operating system's error message.
+settings-create-failed = { $detail }
+
+# The comment at the top of the settings file. Each line becomes a comment line in the file.
+# Keep "#" as it is.
+# Variables:
+#   $app (String) - the product name, "Sextant". Never translate or hardcode it.
+settings-file-header =
+    { $app } settings. Changes apply as soon as you save this file.
+
+    A line that starts with "#" shows a setting at its default value. To change a setting,
+    remove the "#" in front of it and edit the value. You can also change settings in the app:
+    run "Open settings" from the command palette.

@@ -18,24 +18,25 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use gpui_kit::base::input::language_config::LanguageConfig;
 use gpui_kit::base::input::{
     AddCursorAbove, AddCursorBelow, AutoClosingPair, BracketPair, Copy, Cut, EditorState, Indent,
     InputEvent, Outdent, Paste, Redo, Replace, Rope, Search, SelectAll, SyntaxContext, Undo,
     set_language_config,
 };
-use gpui_kit::base::input::language_config::LanguageConfig;
+use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::input::Editor;
 use gpui_kit::component::notification::{Notification, NotificationType};
-use gpui_kit::component::WindowExt as _;
 use gpui_kit::{
     App, AppContext as _, Context, Entity, FocusHandle, Focusable, Global, PathPromptOptions,
-    SharedString, Subscription, Task, Window, actions, div, prelude::*,
+    Pixels, SharedString, Subscription, Task, Window, actions, div, prelude::*, px,
 };
 use sextant_store::script::{self, Encoding, ReadError, Script};
 
 pub use highlight::{Highlight, LANGUAGE, SqlHighlighter};
 
 use crate::commands::{self, CommandSpec};
+use crate::settings;
 use crate::workspace::{self, TabItem, Workspace};
 
 /// The key context of a SQL editor. Its bindings apply while focus is in the editor.
@@ -98,8 +99,10 @@ pub(crate) fn init(cx: &mut App) {
             .default_keys(&["secondary-o"]),
             editor(CommandSpec::new(Save, |cx| crate::t!(cx, "command-save")))
                 .default_keys(&["secondary-s"]),
-            editor(CommandSpec::new(SaveAs, |cx| crate::t!(cx, "command-save-as")))
-                .default_keys(&["secondary-shift-s"]),
+            editor(CommandSpec::new(SaveAs, |cx| {
+                crate::t!(cx, "command-save-as")
+            }))
+            .default_keys(&["secondary-shift-s"]),
             editor(CommandSpec::new(ToggleComment, |cx| {
                 crate::t!(cx, "command-toggle-comment")
             }))
@@ -123,8 +126,10 @@ pub(crate) fn init(cx: &mut App) {
             .default_keys(&["secondary-a"]),
             input(CommandSpec::new(Search, |cx| crate::t!(cx, "command-find")))
                 .default_keys(&["secondary-f"]),
-            input(CommandSpec::new(Replace, |cx| crate::t!(cx, "command-replace")))
-                .default_keys(&["secondary-alt-f"]),
+            input(CommandSpec::new(Replace, |cx| {
+                crate::t!(cx, "command-replace")
+            }))
+            .default_keys(&["secondary-alt-f"]),
             input(CommandSpec::new(AddCursorAbove, |cx| {
                 crate::t!(cx, "command-add-cursor-above")
             }))
@@ -133,10 +138,14 @@ pub(crate) fn init(cx: &mut App) {
                 crate::t!(cx, "command-add-cursor-below")
             }))
             .default_keys(&["secondary-alt-down", "shift-alt-down"]),
-            input(CommandSpec::new(Indent, |cx| crate::t!(cx, "command-indent")))
-                .default_keys(&["secondary-]"]),
-            input(CommandSpec::new(Outdent, |cx| crate::t!(cx, "command-outdent")))
-                .default_keys(&["secondary-["]),
+            input(CommandSpec::new(Indent, |cx| {
+                crate::t!(cx, "command-indent")
+            }))
+            .default_keys(&["secondary-]"]),
+            input(CommandSpec::new(Outdent, |cx| {
+                crate::t!(cx, "command-outdent")
+            }))
+            .default_keys(&["secondary-["]),
         ],
     );
 }
@@ -187,7 +196,10 @@ pub struct SqlEditor {
     saved: Rope,
     dirty: bool,
     saves: Arc<Saves>,
+    /// The size of the text, from the `editor.font_size` setting.
+    font_size: Pixels,
     _changes: Subscription,
+    _settings: Subscription,
 }
 
 impl SqlEditor {
@@ -220,10 +232,7 @@ impl SqlEditor {
         let text = script.into_text();
         let editor = cx.new(|cx| {
             let mut state = EditorState::new(window, cx).language(LANGUAGE);
-            state.set_highlighter_factory(
-                Rc::new(|_| Some(Box::new(SqlHighlighter::new()))),
-                cx,
-            );
+            state.set_highlighter_factory(Rc::new(|_| Some(Box::new(SqlHighlighter::new()))), cx);
             state.set_value(text, window, cx);
             state
         });
@@ -231,6 +240,14 @@ impl SqlEditor {
         let changes = cx.subscribe(&editor, |this: &mut Self, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
                 this.refresh_dirty(cx);
+            }
+        });
+        // The text follows the font size setting, in every open editor at once.
+        let settings = cx.observe_global::<settings::ActiveSettings>(|this: &mut Self, cx| {
+            let font_size = font_size(cx);
+            if font_size != this.font_size {
+                this.font_size = font_size;
+                cx.notify();
             }
         });
         Self {
@@ -241,8 +258,15 @@ impl SqlEditor {
             saved,
             dirty: false,
             saves: Arc::default(),
+            font_size: font_size(cx),
             _changes: changes,
+            _settings: settings,
         }
+    }
+
+    /// The size of the editor's text.
+    pub fn font_size(&self) -> Pixels {
+        self.font_size
     }
 
     /// The editing state: the text, the selections and the undo history.
@@ -308,7 +332,8 @@ impl SqlEditor {
             let Ok(Ok(Some(file))) = chosen.await else {
                 return false;
             };
-            let Ok(written) = this.update_in(cx, |this, window, cx| this.write_to(file, window, cx))
+            let Ok(written) =
+                this.update_in(cx, |this, window, cx| this.write_to(file, window, cx))
             else {
                 return false;
             };
@@ -317,7 +342,12 @@ impl SqlEditor {
     }
 
     /// Writes the text as it is now to `file`, off the UI thread.
-    fn write_to(&mut self, file: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Task<bool> {
+    fn write_to(
+        &mut self,
+        file: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<bool> {
         let snapshot = self.editor.read(cx).text().clone();
         let text = snapshot.to_string();
         let encoding = self.encoding;
@@ -325,7 +355,10 @@ impl SqlEditor {
         let generation = saves.latest.fetch_add(1, Ordering::SeqCst) + 1;
         let target = file.clone();
         let written = cx.background_spawn(async move {
-            let _serial = saves.lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let _serial = saves
+                .lock
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             if saves.latest.load(Ordering::SeqCst) != generation {
                 // A newer save of newer text follows.
                 return Ok(false);
@@ -406,10 +439,16 @@ impl Render for SqlEditor {
             .child(
                 Editor::new(&self.editor)
                     .size_full()
+                    .text_size(self.font_size)
                     .bordered(false)
                     .aria_label(crate::t!(cx, "sql-editor-label")),
             )
     }
+}
+
+/// The editor font size setting, in pixels.
+fn font_size(cx: &App) -> Pixels {
+    px(settings::get(cx).editor_font_size as f32)
 }
 
 /// The last part of `path`, for messages.
@@ -426,7 +465,10 @@ const ERROR_ID: &str = "sql-editor-error";
 /// Shows an error in `window` until the user dismisses it.
 fn show_error(title: SharedString, detail: SharedString, window: &mut Window, cx: &mut App) {
     let note = Notification::new().with_type(NotificationType::Error);
-    window.push_notification(crate::keymap::notice(note, title, ERROR_ID, vec![detail]), cx);
+    window.push_notification(
+        crate::keymap::notice(note, title, ERROR_ID, vec![detail]),
+        cx,
+    );
 }
 
 /// Opens a new, empty SQL editor in `workspace` and focuses it.

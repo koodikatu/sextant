@@ -1,6 +1,7 @@
 //! The spacing, radius and size scales. Views take their measurements from here.
 
 use gpui_kit::{Pixels, px};
+use sextant_store::settings::{DEFAULT_RESULTS_HEIGHT, DEFAULT_SIDEBAR_WIDTH};
 
 /// Gap between an icon and its badge; inner padding of key hints.
 pub const SPACE_XXS: Pixels = px(2.);
@@ -48,14 +49,16 @@ pub const TEXT_MONO: Pixels = px(13.);
 /// Width of the focus outline around the focused area.
 pub const SIZE_FOCUS_RING: Pixels = px(2.);
 
-/// Initial width of the sidebar.
-pub const SIZE_SIDEBAR: Pixels = px(260.);
+/// Initial width of the sidebar, until the user resizes it. The settings own the number, so a
+/// reset setting and a reset sidebar agree.
+pub const SIZE_SIDEBAR: Pixels = px(DEFAULT_SIDEBAR_WIDTH as f32);
 /// Narrowest the sidebar can be dragged.
 pub const SIZE_SIDEBAR_MIN: Pixels = px(180.);
 /// Widest the sidebar can be dragged.
 pub const SIZE_SIDEBAR_MAX: Pixels = px(560.);
-/// Initial height of the results panel.
-pub const SIZE_RESULTS: Pixels = px(280.);
+/// Initial height of the results panel, until the user resizes it. The settings own the number,
+/// like [`SIZE_SIDEBAR`].
+pub const SIZE_RESULTS: Pixels = px(DEFAULT_RESULTS_HEIGHT as f32);
 /// Lowest the results panel can be dragged.
 pub const SIZE_RESULTS_MIN: Pixels = px(120.);
 /// How far one keyboard resize step moves the divider of the sidebar or the results panel.
@@ -65,3 +68,6 @@ pub const SIZE_RESIZE_STEP: Pixels = px(32.);
 pub const SIZE_PALETTE_WIDTH: Pixels = px(560.);
 /// Tallest the command palette's list grows before it scrolls.
 pub const SIZE_PALETTE_LIST: Pixels = px(360.);
+
+/// Width of the number fields in the settings view.
+pub const SIZE_SETTING_NUMBER: Pixels = px(140.);

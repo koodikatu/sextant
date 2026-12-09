@@ -604,7 +604,7 @@ fn open_keymap_file(cx: &mut App) {
 }
 
 /// Writes `contents` to `path` unless a file is already there. Blocking.
-fn create_if_missing(path: &Path, contents: &str) -> Result<(), String> {
+pub(crate) fn create_if_missing(path: &Path, contents: &str) -> Result<(), String> {
     if path.exists() {
         return Ok(());
     }

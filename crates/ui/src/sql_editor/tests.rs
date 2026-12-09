@@ -5,7 +5,7 @@ use std::fs;
 use std::path::PathBuf;
 
 use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
-use gpui_kit::{AnyWindowHandle, TestAppContext};
+use gpui_kit::{AnyWindowHandle, TestAppContext, px};
 
 use super::*;
 use crate::keymap::{self, KeymapProblem, POLL_INTERVAL};
@@ -382,7 +382,11 @@ async fn a_file_that_cannot_be_opened_is_reported(cx: &mut TestAppContext) {
     assert!(ws.editors(cx).is_empty());
     let errors = errors(cx, ws.window);
     assert_eq!(errors.len(), 2, "{errors:?}");
-    assert!(errors.contains(&"The file is not UTF-8 text, the only encoding the editor reads.".to_owned()));
+    assert!(
+        errors.contains(
+            &"The file is not UTF-8 text, the only encoding the editor reads.".to_owned()
+        )
+    );
 }
 
 #[gpui_kit::test]
@@ -471,7 +475,10 @@ async fn the_window_close_button_asks_about_unsaved_editors(cx: &mut TestAppCont
     ws.new_editor(cx);
     ws.type_text(cx, "SELECT 1;");
     let mut window = gpui_kit::VisualTestContext::from_window(ws.window, cx);
-    assert!(!window.simulate_close(), "the window stays open while it asks");
+    assert!(
+        !window.simulate_close(),
+        "the window stays open while it asks"
+    );
     assert_eq!(
         cx.pending_prompt().map(|(message, _)| message),
         Some("A tab has unsaved changes.".to_owned())
@@ -532,4 +539,39 @@ async fn highlighting_follows_the_theme(cx: &mut TestAppContext) {
             .and_then(|style| style.color)
     });
     assert!(resolved.is_some(), "the theme has a keyword color");
+}
+
+#[gpui_kit::test]
+async fn open_editors_follow_the_font_size_setting(cx: &mut TestAppContext) {
+    let ws = Harness::open(cx).await;
+    let first = ws.new_editor(cx);
+    let second = ws.new_editor(cx);
+    let default = sextant_store::settings::DEFAULT_EDITOR_FONT_SIZE;
+    for editor in [&first, &second] {
+        assert_eq!(
+            editor.read_with(cx, |editor, _| editor.font_size()),
+            px(default as f32)
+        );
+    }
+
+    cx.update(|cx| settings::update(cx, |settings| settings.editor_font_size = default + 4));
+    ws.render(cx);
+    for editor in [&first, &second] {
+        assert_eq!(
+            editor.read_with(cx, |editor, _| editor.font_size()),
+            px((default + 4) as f32)
+        );
+    }
+    // The editor draws its text at that size: its rows grow with it.
+    let row = |cx: &mut TestAppContext| {
+        cx.update_window(ws.window, |_, _, cx| {
+            let state = second.read(cx).editor().clone();
+            state.read(cx).line_height()
+        })
+        .unwrap()
+    };
+    let larger = row(cx);
+    cx.update(|cx| settings::update(cx, |settings| settings.editor_font_size = default));
+    ws.render(cx);
+    assert!(row(cx).unwrap() < larger.unwrap());
 }

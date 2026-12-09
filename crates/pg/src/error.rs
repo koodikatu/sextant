@@ -8,7 +8,7 @@
 use std::io;
 use std::time::Duration;
 
-use tokio_postgres::error::{DbError, SqlState};
+use tokio_postgres::error::{DbError, ErrorPosition, SqlState};
 
 use crate::connect::ConfigError;
 use crate::tls::{HandshakeError, TlsError};
@@ -26,6 +26,12 @@ pub struct ServerError {
     pub detail: Option<String>,
     /// A hint on how to fix the problem, if the server gave one.
     pub hint: Option<String>,
+    /// Where in the statement the error is: a character position counted from 1, in the text
+    /// that was sent. [`Script::server_position`](crate::sql::Script::server_position) maps it
+    /// to the script.
+    pub position: Option<u32>,
+    /// Where the error happened, such as the line of a PL/pgSQL function, innermost first.
+    pub context: Option<String>,
 }
 
 impl ServerError {
@@ -44,6 +50,13 @@ impl From<&DbError> for ServerError {
             message: err.message().to_owned(),
             detail: err.detail().map(str::to_owned),
             hint: err.hint().map(str::to_owned),
+            position: match err.position() {
+                Some(ErrorPosition::Original(position)) => Some(*position),
+                // A position in a query the server made up, such as a function body: not in
+                // anything the user can see.
+                Some(ErrorPosition::Internal { .. }) | None => None,
+            },
+            context: err.where_().map(str::to_owned),
         }
     }
 }
@@ -51,6 +64,34 @@ impl From<&DbError> for ServerError {
 impl std::fmt::Display for ServerError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{} {}: {}", self.severity, self.code, self.message)
+    }
+}
+
+/// A message the server sent while a statement ran that is not an error: a `RAISE NOTICE`, a
+/// warning, or information such as "table does not exist, skipping".
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Notice {
+    /// The severity, such as `NOTICE`, `WARNING` or `INFO`, untranslated.
+    pub severity: String,
+    /// The SQLSTATE code, such as `01000` for a warning or `00000` for a plain notice.
+    pub code: String,
+    /// The primary message.
+    pub message: String,
+    /// Further detail, if the server gave any.
+    pub detail: Option<String>,
+    /// A hint, if the server gave one.
+    pub hint: Option<String>,
+}
+
+impl From<&DbError> for Notice {
+    fn from(notice: &DbError) -> Self {
+        Self {
+            severity: notice.severity().to_owned(),
+            code: notice.code().code().to_owned(),
+            message: notice.message().to_owned(),
+            detail: notice.detail().map(str::to_owned),
+            hint: notice.hint().map(str::to_owned),
+        }
     }
 }
 
@@ -68,7 +109,7 @@ pub enum ConnectError {
     /// The server refused the login: a wrong password, an unknown role, or a connection that
     /// `pg_hba.conf` does not allow.
     #[error("authentication failed: {0}")]
-    Auth(ServerError),
+    Auth(Box<ServerError>),
     /// TLS could not be set up, or the server's certificate was rejected.
     #[error("TLS: {0}")]
     Tls(#[from] TlsError),
@@ -81,7 +122,7 @@ pub enum ConnectError {
     /// The server refused the connection for another reason, such as an unknown database or
     /// too many connections.
     #[error("the server refused the connection: {0}")]
-    Server(ServerError),
+    Server(Box<ServerError>),
     /// The server sent something unexpected.
     #[error("unexpected response from the server: {0}")]
     Protocol(String),
@@ -120,7 +161,7 @@ impl ConnectError {
     /// What a failed tokio-postgres connection attempt means.
     pub(crate) fn from_driver(err: tokio_postgres::Error) -> Self {
         if let Some(db) = err.as_db_error() {
-            let server = ServerError::from(db);
+            let server = Box::new(ServerError::from(db));
             return if server.is_authorization() {
                 Self::Auth(server)
             } else {
@@ -157,7 +198,7 @@ pub enum QueryError {
     Canceled,
     /// The server reported an error. The session stays usable, unless the error ended it.
     #[error("{0}")]
-    Server(ServerError),
+    Server(Box<ServerError>),
     /// The session's connection is gone. See the session's [`Health`](crate::Health).
     #[error("the connection to the server was lost")]
     ConnectionLost,
@@ -178,7 +219,7 @@ impl QueryError {
             if canceled && db.code() == &SqlState::QUERY_CANCELED {
                 return Self::Canceled;
             }
-            return Self::Server(ServerError::from(db));
+            return Self::Server(Box::new(ServerError::from(db)));
         }
         if err.is_closed() || source_of::<io::Error>(err).is_some() {
             return Self::ConnectionLost;
@@ -193,7 +234,7 @@ impl QueryError {
 pub enum LostReason {
     /// The server ended the session with an error, for example because an administrator
     /// terminated it or the server shut down.
-    Terminated(ServerError),
+    Terminated(Box<ServerError>),
     /// The network connection failed.
     Network(String),
     /// The server closed the connection without saying why.
@@ -208,7 +249,7 @@ impl LostReason {
     /// What the end of a connection means.
     pub(crate) fn from_driver(err: &tokio_postgres::Error) -> Self {
         if let Some(db) = err.as_db_error() {
-            return Self::Terminated(ServerError::from(db));
+            return Self::Terminated(Box::new(ServerError::from(db)));
         }
         if let Some(io) = source_of::<io::Error>(err) {
             return Self::Network(io.to_string());
@@ -244,14 +285,16 @@ fn source_text(err: &tokio_postgres::Error) -> Option<String> {
 mod tests {
     use super::*;
 
-    fn server_error(code: &str) -> ServerError {
-        ServerError {
+    fn server_error(code: &str) -> Box<ServerError> {
+        Box::new(ServerError {
             code: code.to_owned(),
             severity: "FATAL".to_owned(),
             message: "something happened".to_owned(),
             detail: None,
             hint: None,
-        }
+            position: None,
+            context: None,
+        })
     }
 
     #[test]

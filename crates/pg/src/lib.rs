@@ -18,14 +18,33 @@
 //! # Ok(())
 //! # }
 //! ```
+//!
+//! Scripts run with [`Session::execute`], which streams what each statement returns as
+//! [`Event`]s:
+//!
+//! ```no_run
+//! # async fn example(connection: sextant_pg::Connection) {
+//! use sextant_pg::Event;
+//! use sextant_pg::sql::Script;
+//!
+//! let mut execution = connection.user().execute(Script::new("SELECT 1; SELECT 2"));
+//! while let Some(event) = execution.next().await {
+//!     if let Event::Rows { statement, rows } = event {
+//!         println!("statement {statement}: {} more rows", rows.len());
+//!     }
+//! }
+//! # }
+//! ```
 
 pub mod connect;
 mod error;
+mod execute;
 pub mod introspect;
 pub mod lexer;
 mod operation;
 mod runtime;
 mod session;
+pub mod sql;
 pub mod tls;
 pub mod value;
 
@@ -33,7 +52,8 @@ pub mod value;
 pub mod test_support;
 
 pub use connect::{ConfigError, ConnectParams};
-pub use error::{ConnectError, LostReason, QueryError, ServerError};
+pub use error::{ConnectError, LostReason, Notice, QueryError, ServerError};
+pub use execute::{Completion, Event, Execution, Failure, Outcome};
 pub use introspect::Introspector;
 pub use operation::{CancelHandle, Operation};
 pub use runtime::Runtime;
