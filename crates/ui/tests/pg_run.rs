@@ -1,5 +1,5 @@
 //! Running statements from the SQL editor against a real PostgreSQL server: the statement at
-//! the cursor, errors in the middle of a script, and cancel. The UI runs headless; the
+//! the cursor, errors in the middle of a script, cancel, and manual commit. The UI runs headless; the
 //! connection, the query engine and the server are real.
 
 // The harness below is shared by the tests, which clippy doesn't count as test code; a failed
@@ -10,6 +10,7 @@ use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AnyWindowHandle, App, AppContext as _, Entity, Focusable as _, TestAppContext};
 use sextant_core::connection::{ConnectionProfile, ProfileId, SslMode};
 use sextant_core::secret::Secret;
+use sextant_core::transaction::TransactionState;
 use sextant_pg::test_support::TestDatabase;
 use sextant_pg::{ConnectParams, Outcome};
 use sextant_store::keychain::{Keychain, KeychainError};
@@ -70,6 +71,21 @@ impl Database {
         profile.tls.mode = SslMode::Disable;
         profile.save_password = true;
         profile
+    }
+}
+
+impl Database {
+    /// Whether another session sees the table `name`: only once it is committed.
+    fn table_exists(&self, name: &str) -> bool {
+        let db = self.db.as_ref().unwrap();
+        self.runtime.block_on(async {
+            let client = db.connect().await.unwrap();
+            client
+                .query_one("SELECT to_regclass($1) IS NOT NULL", &[&name])
+                .await
+                .unwrap()
+                .get(0)
+        })
     }
 }
 
@@ -304,4 +320,57 @@ async fn escape_cancels_a_running_query_and_the_session_stays_usable(cx: &mut Te
     app.render(cx);
     let status = app.status(cx, &editor);
     assert!(status.starts_with("1 row in "), "{status}");
+}
+
+#[gpui_kit::test]
+async fn with_auto_commit_off_the_editors_changes_wait_for_commit(cx: &mut TestAppContext) {
+    let db = Database::create();
+    let app = Harness::open(cx, &db).await;
+    let editor = app.editor(cx, "SELECT 1|");
+    app.press(cx, "secondary-enter");
+    assert_eq!(ended(cx, &editor).await, Phase::Ended(Outcome::Completed));
+
+    // The transaction commands act on the editor's connection.
+    app.press(cx, "secondary-alt-x a");
+    let manager = cx.update(|cx| connections::manager(cx));
+    let connection = app.connection.clone();
+    let options = manager.read_with(cx, |manager, _| manager.execute_options(&connection));
+    assert!(!options.auto_commit);
+
+    app.set_text(
+        cx,
+        &editor,
+        "CREATE TABLE notes (id int); INSERT INTO notes VALUES (1)|",
+    );
+    app.press(cx, "secondary-shift-enter");
+    assert_eq!(ended(cx, &editor).await, Phase::Ended(Outcome::Completed));
+    let state = |cx: &mut TestAppContext| {
+        manager.read_with(cx, |manager, _| {
+            manager.transaction(&connection).map(|status| status.state)
+        })
+    };
+    assert_eq!(state(cx), Some(TransactionState::InTransaction));
+    assert!(!db.table_exists("notes"), "nothing is committed yet");
+
+    // Rolling back from the keyboard undoes both statements.
+    app.press(cx, "secondary-alt-x r");
+    wait_until(cx, &manager, |manager, _| {
+        manager
+            .transaction(&connection)
+            .is_some_and(|status| status.state == TransactionState::Idle && status.ending.is_none())
+    })
+    .await;
+    assert!(!db.table_exists("notes"));
+
+    // Committing keeps them.
+    app.press(cx, "secondary-shift-enter");
+    assert_eq!(ended(cx, &editor).await, Phase::Ended(Outcome::Completed));
+    app.press(cx, "secondary-alt-x c");
+    wait_until(cx, &manager, |manager, _| {
+        manager
+            .transaction(&connection)
+            .is_some_and(|status| status.state == TransactionState::Idle && status.ending.is_none())
+    })
+    .await;
+    assert!(db.table_exists("notes"));
 }

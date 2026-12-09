@@ -835,18 +835,25 @@ impl SqlEditor {
     }
 }
 
-/// Checks `script` before it runs on `connection`, and calls `run` if it may.
-///
-/// This is the hand-over point to the safety checks (#22): confirming destructive statements on
-/// protected connections and refusing to lift read-only.
+/// Checks `script` before it runs on `connection`, and calls `run` if it may: destructive
+/// statements on a protected connection need the user's confirmation, and a read-only connection
+/// refuses statements that would make it writable ([`crate::safety::guard`]).
 fn guard_script(
-    _connection: &ProfileId,
-    _script: &sextant_pg::sql::Script,
+    connection: &ProfileId,
+    script: &sextant_pg::sql::Script,
     window: &mut Window,
     cx: &mut App,
     run: impl FnOnce(&mut Window, &mut App) + 'static,
 ) {
-    run(window, cx);
+    let profile = crate::connections::manager(cx)
+        .read(cx)
+        .profile(connection)
+        .cloned();
+    match profile {
+        Some(profile) => crate::safety::guard(&profile, script, window, cx, run),
+        // The saved connection is gone: running it reports that.
+        None => run(window, cx),
+    }
 }
 
 /// The editor font size setting, in pixels.
