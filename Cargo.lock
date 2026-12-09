@@ -7455,6 +7455,7 @@ dependencies = [
  "sextant-pg",
  "sextant-store",
  "sys-locale",
+ "tempfile",
  "tracing",
  "unic-langid",
 ]
