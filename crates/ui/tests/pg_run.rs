@@ -1,5 +1,6 @@
 //! Running statements from the SQL editor against a real PostgreSQL server: the statement at
-//! the cursor, errors in the middle of a script, cancel, and manual commit. The UI runs
+//! the cursor, errors in the middle of a script, cancel, manual commit, and the confirmation of
+//! destructive statements on a protected connection. The UI runs
 //! headless; the connection, the query engine and the server are real.
 
 // The harness below is shared by the tests, which clippy doesn't count as test code; a failed
@@ -7,8 +8,10 @@
 #![allow(clippy::unwrap_used)]
 
 use gpui_kit::test::TestWindowExt as _;
-use gpui_kit::{AnyWindowHandle, App, AppContext as _, Entity, Focusable as _, TestAppContext};
-use sextant_core::connection::{ConnectionProfile, ProfileId, SslMode};
+use gpui_kit::{
+    AnyWindowHandle, App, AppContext as _, ElementId, Entity, Focusable as _, TestAppContext,
+};
+use sextant_core::connection::{ConnectionProfile, Environment, ProfileId, SslMode};
 use sextant_core::secret::Secret;
 use sextant_core::transaction::TransactionState;
 use sextant_pg::test_support::TestDatabase;
@@ -105,6 +108,11 @@ struct Harness {
 
 impl Harness {
     async fn open(cx: &mut TestAppContext, db: &Database) -> Self {
+        Self::open_with(cx, db, db.profile()).await
+    }
+
+    /// Opens the main window with `profile`, a connection to the test database, saved.
+    async fn open_with(cx: &mut TestAppContext, db: &Database, profile: ConnectionProfile) -> Self {
         // Connections run on the pg crate's own threads; the test waits for them.
         cx.executor().allow_parking();
         cx.update(sextant_ui::init);
@@ -113,7 +121,6 @@ impl Harness {
         let path = dir.path().join(PROFILES_FILE);
         cx.update(|cx| connections::load(path, move || Passwords(password), cx))
             .await;
-        let profile = db.profile();
         let connection = cx
             .update(|cx| {
                 connections::manager(cx).update(cx, |manager, cx| manager.create(profile, None, cx))
@@ -167,6 +174,24 @@ impl Harness {
         })
         .unwrap();
         self.render(cx);
+    }
+
+    /// Whether the element `id` is shown.
+    fn shows(&self, cx: &mut TestAppContext, id: &str) -> bool {
+        let id = ElementId::Name(id.to_owned().into());
+        cx.update_window(self.window, |_, window, _| window.try_find(id).is_some())
+            .unwrap()
+    }
+
+    /// The accessible name of the element `id`, if it is shown.
+    fn label(&self, cx: &mut TestAppContext, id: &str) -> Option<String> {
+        let id = ElementId::Name(id.to_owned().into());
+        cx.update_window(self.window, |_, window, _| {
+            window
+                .try_find(id)
+                .and_then(|found| found.label().map(str::to_owned))
+        })
+        .unwrap()
     }
 
     fn caret(&self, cx: &mut TestAppContext, editor: &Entity<SqlEditor>) -> usize {
@@ -351,6 +376,21 @@ async fn with_auto_commit_off_the_editors_changes_wait_for_commit(cx: &mut TestA
     };
     assert_eq!(state(cx), Some(TransactionState::InTransaction));
     assert!(!db.table_exists("notes"), "nothing is committed yet");
+    // The status bar shows the open transaction and its changes.
+    wait_until(cx, &manager, |manager, _| {
+        manager
+            .transaction(&connection)
+            .is_some_and(|status| status.changes == Some(true))
+    })
+    .await;
+    app.render(cx);
+    let shown = app
+        .label(cx, "workspace-status-transaction")
+        .unwrap_or_default();
+    assert!(
+        shown.contains("Manual commit") && shown.contains("uncommitted changes"),
+        "{shown}"
+    );
 
     // Rolling back from the keyboard undoes both statements.
     app.press(cx, "secondary-alt-x r");
@@ -373,4 +413,39 @@ async fn with_auto_commit_off_the_editors_changes_wait_for_commit(cx: &mut TestA
     })
     .await;
     assert!(db.table_exists("notes"));
+}
+
+#[gpui_kit::test]
+async fn a_declined_drop_on_production_leaves_the_table_in_place(cx: &mut TestAppContext) {
+    let db = Database::create();
+    let mut profile = db.profile();
+    profile.environment = Some(Environment::Production);
+    let app = Harness::open_with(cx, &db, profile).await;
+    let editor = app.editor(cx, "CREATE TABLE keep_me (id int)|");
+    app.press(cx, "secondary-enter");
+    assert_eq!(ended(cx, &editor).await, Phase::Ended(Outcome::Completed));
+    assert!(db.table_exists("keep_me"));
+
+    // The editor asks first; declining runs nothing, and the status line says so.
+    app.set_text(cx, &editor, "DROP TABLE keep_me|");
+    app.press(cx, "secondary-enter");
+    assert!(app.shows(cx, "ok"), "the confirmation is open");
+    app.press(cx, "escape");
+    assert!(!app.shows(cx, "ok"));
+    assert!(!editor.read_with(cx, |editor, _| editor.is_running()));
+    assert_eq!(
+        app.status(cx, &editor),
+        "Nothing ran: you chose not to run the destructive statements."
+    );
+    assert!(db.table_exists("keep_me"), "the table is still there");
+
+    // Confirming drops it.
+    app.press(cx, "secondary-enter");
+    cx.update_window(app.window, |_, window, cx| {
+        window.click(ElementId::Name("ok".into()), cx)
+    })
+    .unwrap();
+    app.render(cx);
+    assert_eq!(ended(cx, &editor).await, Phase::Ended(Outcome::Completed));
+    assert!(!db.table_exists("keep_me"));
 }

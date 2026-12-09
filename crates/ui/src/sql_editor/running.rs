@@ -34,6 +34,7 @@ use super::run::{Observed, RunModel, ScriptEvents, StatementError, read_to_end};
 use crate::connections::{SessionState, manager};
 use crate::results::ResultsPanel;
 use crate::results::editing::{EditBackend, ManagerBackend};
+use crate::safety::Stopped;
 use crate::t;
 use crate::theme::{ActiveTokens as _, scale};
 
@@ -140,6 +141,9 @@ pub enum RunNotice {
     ConnectionMissing,
     /// The connection could not be opened. The text says why.
     ConnectFailed(SharedString),
+    /// The safety checks stopped the script: the user declined to run its destructive
+    /// statements, or the read-only connection refused it.
+    Stopped(Stopped),
 }
 
 impl RunNotice {
@@ -152,6 +156,8 @@ impl RunNotice {
             Self::AlreadyRunning => t!(cx, "run-notice-already-running"),
             Self::ConnectionMissing => t!(cx, "run-notice-connection-missing"),
             Self::ConnectFailed(reason) => reason.clone(),
+            Self::Stopped(Stopped::Declined) => t!(cx, "run-notice-declined"),
+            Self::Stopped(Stopped::Refused) => t!(cx, "run-notice-refused"),
         }
     }
 }
@@ -437,7 +443,8 @@ impl SqlEditor {
         }
     }
 
-    /// Runs `script` on `connection`, which is open, once the safety checks let it.
+    /// Runs `script` on `connection`, which is open, once the safety checks let it. When they
+    /// stop it, the status line says why.
     fn execute(
         &mut self,
         connection: ProfileId,
@@ -446,8 +453,9 @@ impl SqlEditor {
         cx: &mut Context<Self>,
     ) {
         let editor = cx.weak_entity();
+        let declined = editor.clone();
         let checked = script.clone();
-        // A confirmation takes the focus: give it back to the editor once the script starts.
+        // A confirmation takes the focus: give it back to the editor once it is answered.
         let had_focus = self.editor.focus_handle(cx).contains_focused(window, cx);
         super::guard_script(
             &connection.clone(),
@@ -461,6 +469,18 @@ impl SqlEditor {
                     editor
                         .update(cx, |this, cx| {
                             this.launch(connection, script, window, cx);
+                            if had_focus {
+                                this.editor.update(cx, |state, cx| state.focus(window, cx));
+                            }
+                        })
+                        .ok();
+                });
+            },
+            move |stopped, window, cx| {
+                window.defer(cx, move |window, cx| {
+                    declined
+                        .update(cx, |this, cx| {
+                            this.notify_run(RunNotice::Stopped(stopped), cx);
                             if had_focus {
                                 this.editor.update(cx, |state, cx| state.focus(window, cx));
                             }

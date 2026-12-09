@@ -916,20 +916,22 @@ impl SqlEditor {
 
 /// Checks `script` before it runs on `connection`, and calls `run` if it may: destructive
 /// statements on a protected connection need the user's confirmation, and a read-only connection
-/// refuses statements that would make it writable ([`crate::safety::guard`]).
+/// refuses statements that would make it writable ([`crate::safety::guard_or_else`]). Calls
+/// `stopped` instead when the checks refuse the script or the user declines it.
 fn guard_script(
     connection: &ProfileId,
     script: &sextant_pg::sql::Script,
     window: &mut Window,
     cx: &mut App,
     run: impl FnOnce(&mut Window, &mut App) + 'static,
+    stopped: impl FnOnce(crate::safety::Stopped, &mut Window, &mut App) + 'static,
 ) {
     let profile = crate::connections::manager(cx)
         .read(cx)
         .profile(connection)
         .cloned();
     match profile {
-        Some(profile) => crate::safety::guard(&profile, script, window, cx, run),
+        Some(profile) => crate::safety::guard_or_else(&profile, script, window, cx, run, stopped),
         // The saved connection is gone: running it reports that.
         None => run(window, cx),
     }

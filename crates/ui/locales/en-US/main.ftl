@@ -604,6 +604,8 @@ run-notice-no-statement = The cursor isn't on a statement. Put it on one, or sel
 run-notice-nothing-to-run = There is no statement to run, only comments or blank lines.
 run-notice-already-running = A query is still running. Cancel it first with Escape.
 run-notice-connection-missing = This editor's connection was deleted. Choose another one.
+run-notice-declined = Nothing ran: you chose not to run the destructive statements.
+run-notice-refused = Nothing ran: this connection is read-only.
 # Variables:
 #   $name (String) - the connection's name.
 run-connection-lost = The connection to { $name } was lost.
