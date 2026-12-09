@@ -511,6 +511,13 @@ palette-placeholder = Type a command
 palette-label = Search commands
 # Shown in the command palette when no command matches what was typed.
 palette-no-match = No matching commands
+# The comment at the top of the state file, where the app keeps what it remembers between runs,
+# such as the commands recently run from the command palette. The file is rewritten by the app.
+# Variables:
+#   $app (String) - the product name, "Sextant". Never translate or hardcode it.
+state-file-header =
+    What { $app } remembers between runs, such as the commands you ran recently from the command
+    palette. { $app } rewrites this file as you use it, so changes made here may be lost.
 
 ## Keymap file: shortcuts the user changed. Variables named $file hold the file name,
 ## "keymap.toml". $action holds an action's name in the file, such as "workspace::CloseTab".

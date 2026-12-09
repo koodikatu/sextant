@@ -29,6 +29,7 @@ proptest.workspace = true
 skrifa.workspace = true
 insta.workspace = true
 tempfile = "3"
+tracing-subscriber.workspace = true
 # The integration tests connect to a real PostgreSQL server through the pg crate's test support.
 sextant-pg = { workspace = true, features = ["test-support"] }
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "net", "time", "sync"] }
