@@ -8,3 +8,4 @@ pub mod import;
 pub mod keychain;
 pub mod keymap;
 pub mod profiles;
+pub mod settings;
