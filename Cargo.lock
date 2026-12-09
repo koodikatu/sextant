@@ -7523,11 +7523,14 @@ dependencies = [
 name = "sextant-ui"
 version = "0.1.0"
 dependencies = [
+ "criterion",
  "fluent-bundle",
  "fluent-langneg",
  "fluent-syntax",
  "gpui-kit",
+ "insta",
  "proptest",
+ "serde_json",
  "sextant-core",
  "sextant-pg",
  "sextant-store",
