@@ -496,9 +496,8 @@ pub(crate) fn open_files(window: &mut Window, cx: &mut Context<Workspace>) {
             return;
         };
         for path in paths {
-            let Ok(task) = workspace.update_in(cx, |workspace, window, cx| {
-                open_file(workspace, path, window, cx)
-            }) else {
+            let Ok(task) = workspace.update_in(cx, |_, window, cx| open_file(path, window, cx))
+            else {
                 return;
             };
             task.await;
@@ -509,24 +508,18 @@ pub(crate) fn open_files(window: &mut Window, cx: &mut Context<Workspace>) {
 
 /// Opens the SQL file at `path` in an editor, or activates its editor if it is already open.
 /// The file is read off the UI thread; a file that can't be read is reported in the window.
-pub fn open_file(
-    workspace: &mut Workspace,
-    path: PathBuf,
-    window: &mut Window,
-    cx: &mut Context<Workspace>,
-) -> Task<()> {
+pub fn open_file(path: PathBuf, window: &mut Window, cx: &mut Context<Workspace>) -> Task<()> {
     let read = cx.background_spawn(async move {
         let file = std::fs::canonicalize(&path).unwrap_or(path);
         let script = script::read(&file);
         (file, script)
     });
-    let _ = workspace;
     cx.spawn_in(window, async move |workspace, cx| {
         let (file, script) = read.await;
         workspace
             .update_in(cx, |workspace, window, cx| {
                 let open = workspace
-                    .tabs_of::<SqlEditor>(cx)
+                    .tabs_of::<SqlEditor>()
                     .find(|editor| editor.read(cx).file() == Some(file.as_path()));
                 if let Some(editor) = open {
                     workspace.open_tab(editor, window, cx);

@@ -74,8 +74,8 @@ impl Harness {
 
     /// The open SQL editors, in tab order.
     fn editors(&self, cx: &mut TestAppContext) -> Vec<Entity<SqlEditor>> {
-        self.workspace.read_with(cx, |workspace, cx| {
-            workspace.tabs_of::<SqlEditor>(cx).collect()
+        self.workspace.read_with(cx, |workspace, _| {
+            workspace.tabs_of::<SqlEditor>().collect()
         })
     }
 

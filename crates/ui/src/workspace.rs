@@ -716,7 +716,7 @@ impl Workspace {
     }
 
     /// The open tabs that show a `T`, in order.
-    pub fn tabs_of<'a, T: TabItem>(&'a self, _: &App) -> impl Iterator<Item = Entity<T>> + 'a {
+    pub fn tabs_of<T: TabItem>(&self) -> impl Iterator<Item = Entity<T>> + '_ {
         self.tabs
             .iter()
             .filter_map(|tab| tab.view.clone().downcast::<T>().ok())
