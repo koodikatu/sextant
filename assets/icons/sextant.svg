@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <!-- Sextant application icon. Original artwork for this project; MIT OR Apache-2.0. -->
+  <rect x="16" y="16" width="480" height="480" rx="108" fill="#15304d"/>
+  <path d="M256 112L108.0 368.3A296 296 0 0 0 404.0 368.3Z" fill="#1f4670" stroke="#f2c14e" stroke-width="26" stroke-linejoin="round"/>
+  <path d="M368.2 342.1L385.8 378.0M357.9 364.2L366.9 386.4M340.1 370.7L347.5 393.5M317.9 360.4L327.6 399.2M303.2 379.9L307.4 403.5M284.4 382.5L286.9 406.4M264.9 367.8L266.3 407.8M246.5 383.8L245.7 407.8M227.6 382.5L225.1 406.4M211.5 364.1L204.6 403.5M190.2 375.9L184.4 399.2M171.9 370.7L164.5 393.5M160.1 349.4L145.1 386.4M136.8 356.5L126.2 378.0" stroke="#f2c14e" stroke-width="8" stroke-linecap="round"/>
+  <path d="M256 112L308.4 409.4" stroke="#ffffff" stroke-width="20" stroke-linecap="round"/>
+  <circle cx="256" cy="112" r="30" fill="#ffffff"/>
+  <circle cx="256" cy="112" r="12" fill="#15304d"/>
+</svg>

@@ -65,6 +65,34 @@ Run the app with `cargo run -p sextant`.
 
 A maintainer reviews and squash-merges once CI is green.
 
+## Releases
+
+Releases are built only by CI, from a `vX.Y.Z` tag, by `.github/workflows/release.yml`
+(ADR 0007). Nothing built on a developer machine is published. A maintainer:
+
+1. Opens a release PR that sets the version in the root `Cargo.toml` and moves the
+   `## [Unreleased]` changelog entries under the new version (`git cliff --unreleased --tag
+   vX.Y.Z --strip all` generates them).
+2. After it merges, tags the merge commit and pushes the tag:
+   `git tag -a vX.Y.Z -m "Sextant X.Y.Z" && git push origin vX.Y.Z`.
+3. The workflow builds the `.dmg`, `.deb` and `.rpm` packages, installs and starts them on clean
+   Debian, Fedora and macOS systems, and creates a **draft** release with the packages, SHA-256
+   checksums, build provenance attestations, the third-party notices and release notes.
+4. Checks the draft (`sha256sum -c SHA256SUMS`, `gh attestation verify <file> --repo
+   koodikatu/sextant`) and publishes it.
+
+Pull requests that touch packaging run the same workflow as a dry run: everything except
+publishing, with the packages uploaded as workflow artifacts. Claude Code users can follow the
+`release` skill (`.claude/skills/release/`), which spells out each step.
+
+To check packaging locally, `cargo xtask package` builds the packages for your platform into
+`target/package/`. On Linux it needs `cargo install --locked cargo-deb cargo-generate-rpm` and
+`desktop-file-validate` and `appstreamcli` (Fedora: `dnf install desktop-file-utils appstream`,
+Debian: `apt install desktop-file-utils appstream`); on macOS, the Xcode command line tools.
+`scripts/install-test.sh <image> <package>` installs a Linux package in a clean container with
+Docker or Podman and checks it. Linux packages built on a distribution newer than Debian stable
+may not install there, which is why CI builds them on Debian stable.
+
 ## AI-assisted contributions
 
 Welcome. You are responsible for every line you submit, as if you wrote it by hand: understand it,

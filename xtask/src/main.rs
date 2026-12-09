@@ -9,6 +9,8 @@
 //! cargo xtask licenses                 generate target/THIRD_PARTY_LICENSES.md (cargo-about)
 //! cargo xtask test [--no-pg|--pg-only] run tests with nextest
 //! cargo xtask coverage [--base <ref>]  run all tests under llvm-cov and enforce the gates
+//! cargo xtask package                  release packages for this platform, in target/package/
+//! cargo xtask version                  print the workspace version
 //! ```
 //!
 //! PostgreSQL integration tests live in test binaries named `pg_*` (for example
@@ -18,6 +20,7 @@
 #![allow(clippy::print_stdout, clippy::print_stderr)]
 
 mod coverage;
+mod package;
 
 use std::env;
 use std::fs;
@@ -27,6 +30,9 @@ use std::process::{Command, ExitCode};
 use anyhow::{Context, Result, bail};
 
 const PG_TESTS: &str = "binary(/^pg_/)";
+
+/// Where `cargo xtask licenses` writes the third-party notices, relative to the workspace root.
+const LICENSES_FILE: &str = "target/THIRD_PARTY_LICENSES.md";
 
 fn main() -> ExitCode {
     match run(env::args().skip(1).collect()) {
@@ -58,6 +64,15 @@ fn run(args: Vec<String>) -> Result<()> {
         "licenses" => licenses(&root),
         "test" => test(&root, rest),
         "coverage" => coverage(&root, flag_value(rest, "--base")?),
+        "package" => {
+            no_arguments(rest)?;
+            package::run(&root, &workspace_version(&root)?)
+        }
+        "version" => {
+            no_arguments(rest)?;
+            println!("{}", workspace_version(&root)?);
+            Ok(())
+        }
         "-h" | "--help" | "help" => {
             println!("{USAGE}");
             Ok(())
@@ -66,12 +81,14 @@ fn run(args: Vec<String>) -> Result<()> {
     }
 }
 
-const USAGE: &str = "usage: cargo xtask <ci|fmt|clippy|deny|secrets|licenses|test|coverage> [options]
+const USAGE: &str = "usage: cargo xtask <ci|fmt|clippy|deny|secrets|licenses|test|coverage|package|version> [options]
   ci [--base <ref>]          everything CI checks (except other OSes and the PostgreSQL version matrix)
   secrets                    scan the git history for secrets with gitleaks
   licenses                   generate target/THIRD_PARTY_LICENSES.md with cargo-about
   test [--no-pg|--pg-only]   run tests; --pg-only runs the PostgreSQL integration tests
-  coverage [--base <ref>]    tests under llvm-cov + total, per-crate and new-code gates";
+  coverage [--base <ref>]    tests under llvm-cov + total, per-crate and new-code gates
+  package                    release packages for this platform in target/package/ (.deb and .rpm, or .dmg)
+  version                    print the workspace version";
 
 fn workspace_root() -> PathBuf {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -79,6 +96,30 @@ fn workspace_root() -> PathBuf {
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or(manifest_dir)
+}
+
+fn no_arguments(args: &[String]) -> Result<()> {
+    if !args.is_empty() {
+        bail!("unexpected arguments {args:?}\n\n{USAGE}");
+    }
+    Ok(())
+}
+
+/// The version in the root `Cargo.toml` (`[workspace.package] version`).
+fn workspace_version(root: &Path) -> Result<String> {
+    let manifest = fs::read_to_string(root.join("Cargo.toml")).context("reading Cargo.toml")?;
+    parse_workspace_version(&manifest)
+}
+
+fn parse_workspace_version(manifest: &str) -> Result<String> {
+    let value: toml::Value = toml::from_str(manifest).context("invalid Cargo.toml")?;
+    value
+        .get("workspace")
+        .and_then(|w| w.get("package"))
+        .and_then(|p| p.get("version"))
+        .and_then(toml::Value::as_str)
+        .map(str::to_owned)
+        .context("Cargo.toml has no [workspace.package] version")
 }
 
 fn flag_value<'a>(args: &'a [String], flag: &str) -> Result<Option<&'a str>> {
@@ -153,7 +194,7 @@ fn secrets(root: &Path) -> Result<()> {
 }
 
 fn licenses(root: &Path) -> Result<()> {
-    let out = root.join("target/THIRD_PARTY_LICENSES.md");
+    let out = root.join(LICENSES_FILE);
     exec(&mut cargo(
         root,
         &[
@@ -352,4 +393,22 @@ fn crate_dirs(root: &Path) -> Result<Vec<String>> {
 fn path_str(path: &Path) -> Result<&str> {
     path.to_str()
         .with_context(|| format!("path is not valid UTF-8: {}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_the_workspace_version() {
+        let manifest = "[workspace]\nmembers = []\n\n[workspace.package]\nversion = \"1.2.3\"\n";
+        assert_eq!(parse_workspace_version(manifest).unwrap(), "1.2.3");
+        assert!(parse_workspace_version("[package]\nversion = \"1.0.0\"\n").is_err());
+    }
+
+    #[test]
+    fn the_real_manifest_has_a_version() {
+        let version = workspace_version(&workspace_root()).unwrap();
+        assert_eq!(version, env!("CARGO_PKG_VERSION"));
+    }
 }

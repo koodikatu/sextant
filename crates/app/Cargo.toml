@@ -12,8 +12,63 @@ name = "sextant"
 path = "src/main.rs"
 
 [dependencies]
+sextant-core.workspace = true
 sextant-ui.workspace = true
 gpui-kit.workspace = true
 
 [lints]
 workspace = true
+
+# Linux packages, built by `cargo xtask package` with cargo-deb and cargo-generate-rpm (ADR 0007).
+# Paths are relative to this file; `target/release/` means the workspace's release build.
+# Libraries the binary loads at run time (Wayland, Vulkan) are listed by hand, because the
+# automatic dependency scan only sees libraries it links against. gpui refuses to start without
+# any of its fallback fonts, so a font it knows (DejaVu) is required as well.
+[package.metadata.deb]
+name = "sextant"
+maintainer = "The Sextant contributors <https://github.com/koodikatu/sextant>"
+copyright = "The Sextant contributors"
+section = "database"
+priority = "optional"
+extended-description = """\
+A fast, modern, keyboard-first database client for PostgreSQL. Every action is reachable from \
+the keyboard, the interface never blocks while queries run, and results stream in as they arrive."""
+depends = "$auto, libwayland-client0, libvulkan1, fonts-dejavu-core"
+recommends = "mesa-vulkan-drivers"
+assets = [
+    ["target/release/sextant", "usr/bin/", "755"],
+    ["../../packaging/linux/io.github.koodikatu.Sextant.desktop", "usr/share/applications/", "644"],
+    ["../../packaging/linux/io.github.koodikatu.Sextant.metainfo.xml", "usr/share/metainfo/", "644"],
+    ["../../assets/icons/sextant.svg", "usr/share/icons/hicolor/scalable/apps/io.github.koodikatu.Sextant.svg", "644"],
+    ["../../assets/icons/sextant-256.png", "usr/share/icons/hicolor/256x256/apps/io.github.koodikatu.Sextant.png", "644"],
+    ["../../LICENSE-MIT", "usr/share/doc/sextant/", "644"],
+    ["../../LICENSE-APACHE", "usr/share/doc/sextant/", "644"],
+    ["target/release/THIRD_PARTY_LICENSES.md", "usr/share/doc/sextant/", "644"],
+]
+
+[package.metadata.generate-rpm]
+name = "sextant"
+summary = "Fast, keyboard-first PostgreSQL client"
+description = """\
+A fast, modern, keyboard-first database client for PostgreSQL. Every action is reachable from \
+the keyboard, the interface never blocks while queries run, and results stream in as they arrive."""
+url = "https://github.com/koodikatu/sextant"
+assets = [
+    { source = "target/release/sextant", dest = "/usr/bin/sextant", mode = "755" },
+    { source = "../../packaging/linux/io.github.koodikatu.Sextant.desktop", dest = "/usr/share/applications/io.github.koodikatu.Sextant.desktop", mode = "644" },
+    { source = "../../packaging/linux/io.github.koodikatu.Sextant.metainfo.xml", dest = "/usr/share/metainfo/io.github.koodikatu.Sextant.metainfo.xml", mode = "644" },
+    { source = "../../assets/icons/sextant.svg", dest = "/usr/share/icons/hicolor/scalable/apps/io.github.koodikatu.Sextant.svg", mode = "644" },
+    { source = "../../assets/icons/sextant-256.png", dest = "/usr/share/icons/hicolor/256x256/apps/io.github.koodikatu.Sextant.png", mode = "644" },
+    { source = "../../LICENSE-MIT", dest = "/usr/share/licenses/sextant/LICENSE-MIT", mode = "644" },
+    { source = "../../LICENSE-APACHE", dest = "/usr/share/licenses/sextant/LICENSE-APACHE", mode = "644" },
+    { source = "target/release/THIRD_PARTY_LICENSES.md", dest = "/usr/share/licenses/sextant/THIRD_PARTY_LICENSES.md", mode = "644" },
+]
+
+[package.metadata.generate-rpm.requires]
+libwayland-client = "*"
+vulkan-loader = "*"
+dejavu-sans-fonts = "*"
+dejavu-sans-mono-fonts = "*"
+
+[package.metadata.generate-rpm.recommends]
+mesa-vulkan-drivers = "*"

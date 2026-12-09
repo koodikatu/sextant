@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Sextant
+GenericName=Database Client
+Comment=Fast, keyboard-first PostgreSQL client
+Exec=sextant
+Icon=io.github.koodikatu.Sextant
+Terminal=false
+Categories=Development;Database;
+Keywords=PostgreSQL;Postgres;SQL;Database;Query;
+StartupNotify=true
+StartupWMClass=io.github.koodikatu.Sextant

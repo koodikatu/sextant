@@ -29,6 +29,17 @@ Install the Xcode command line tools: `xcode-select --install`.
 cargo run -p sextant
 ```
 
+### Packages
+
+`cargo xtask package` builds the release packages for the platform it runs on into
+`target/package/`: a `.deb` and a `.rpm` on Linux, a `.dmg` with `Sextant.app` on macOS. Official
+packages are built only by CI; see the release section of [`CONTRIBUTING.md`](CONTRIBUTING.md#releases)
+for the tools it needs and how releases are made.
+
+The macOS app is not yet signed with a Developer ID or notarized, so macOS blocks it the first time
+you open it. Open it anyway from **System Settings → Privacy & Security**, or remove the download
+quarantine with `xattr -dr com.apple.quarantine /Applications/Sextant.app`.
+
 ## Checks
 
 `cargo xtask ci` runs what CI runs: formatting, clippy, `cargo deny`, a secret scan of the git
@@ -38,7 +49,7 @@ history, third-party license notices, every test under coverage, and the three c
 It needs the tools listed in [`CONTRIBUTING.md`](CONTRIBUTING.md#setup).
 
 Other tasks: `cargo xtask fmt | clippy | deny | secrets | licenses | test [--no-pg|--pg-only] |
-coverage [--base <ref>]`.
+coverage [--base <ref>] | package | version`.
 
 CI additionally builds and tests on Linux aarch64 and macOS arm64, and runs the PostgreSQL
 integration tests against every supported major version.
