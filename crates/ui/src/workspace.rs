@@ -35,6 +35,7 @@ use gpui_kit::{
 };
 use jiff::tz::TimeZone;
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use sextant_core::APP_NAME;
 use sextant_core::connection::ProfileId;
@@ -56,6 +57,7 @@ use crate::queries::{
     ClearQueryHistory, QueryHistoryView, QuerySearch, SavedQueriesView, SearchQueries,
     ShowQueryHistory, ShowSavedQueries,
 };
+use crate::results::editing::EditBackend;
 use crate::results::{ResultsPanel, ScriptEvents};
 use crate::schema_browser::go_to::{self, GoToObject as GoToObjectDialog, Target};
 use crate::schema_browser::{GoToObject, SchemaBrowser};
@@ -482,12 +484,14 @@ impl Workspace {
         &mut self,
         events: impl ScriptEvents,
         time_zone: TimeZone,
+        edits: Option<Rc<dyn EditBackend>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> WeakEntity<ResultsPanel> {
         self.results_visible = true;
-        self.results
-            .update(cx, |panel, cx| panel.show(events, time_zone, window, cx));
+        self.results.update(cx, |panel, cx| {
+            panel.show_editable(events, time_zone, edits, window, cx)
+        });
         cx.notify();
         self.results.downgrade()
     }

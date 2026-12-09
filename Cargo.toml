@@ -29,6 +29,9 @@ sys-locale = "0.3"
 unic-langid = "0.9"
 
 anyhow = "1"
+# The buffer type the driver's `ToSql` writes parameters into, for parameters sent in text
+# format (`sextant-pg`). Already in the tree through tokio-postgres.
+bytes = "1"
 # Shortest round-trip digits of floats, with the same algorithm (Ryu) and tie-breaking as
 # PostgreSQL's own float output.
 ryu = "1"
