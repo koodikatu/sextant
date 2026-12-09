@@ -438,7 +438,7 @@ async fn nothing_opens_without_focus(cx: &mut TestAppContext) {
 fn every_action_in_the_app_is_a_registered_command(cx: &mut TestAppContext) {
     cx.update(crate::init);
     cx.update(|cx| {
-        let ours = ["sextant::", "workspace::"];
+        let ours = ["sextant::", "theme::", "workspace::"];
         for name in cx.all_action_names() {
             if ours.iter().any(|prefix| name.starts_with(prefix)) {
                 assert!(

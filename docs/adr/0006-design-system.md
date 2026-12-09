@@ -31,7 +31,10 @@ Sextant has one design system, implemented in `crates/ui/src/theme/`.
 - **gpui-kit is themed from the same tokens.** At startup both themes are installed as gpui-kit's
   light and dark theme configurations, so its components and our own views always agree.
 - **The theme follows the system.** Each window applies the theme matching its appearance and
-  switches when the system does. A user setting to override this can come later.
+  switches when the system does. The user can override this with a preference (follow the
+  system, always light, always dark), chosen from the command palette. The preference type lives
+  in `sextant-core` so the settings store can save it; the UI applies it, and on macOS also
+  forces the native window frame to match.
 - **Contrast is tested.** Tests check, for both themes, that text reaches WCAG 2 AA (4.5:1) on
   every ground its token may be used on, including hovered, selected and tinted grounds, and
   that control outlines and the focus color reach 3:1 on every surface.
@@ -40,7 +43,9 @@ Sextant has one design system, implemented in `crates/ui/src/theme/`.
   it builds colors through its own `Color` type.
 - **Meaning never rests on color alone.** Status, environment and transaction state always come
   with a word or an icon. The success hue is a bluish green so that it stays apart from the
-  error red for people with red-green color blindness.
+  error red for people with red-green color blindness. A test checks that the environment colors
+  stay apart from each other in both themes, for typical vision and for simulated protanopia,
+  deuteranopia and tritanopia.
 
 ## Consequences
 

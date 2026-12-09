@@ -4,6 +4,7 @@
 
 pub mod connection;
 pub mod secret;
+pub mod theme;
 
 /// The product name, shown in window titles, menus and the About dialog.
 ///
