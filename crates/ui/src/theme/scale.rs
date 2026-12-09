@@ -56,3 +56,8 @@ pub const SIZE_SIDEBAR_MAX: Pixels = px(560.);
 pub const SIZE_RESULTS: Pixels = px(280.);
 /// Lowest the results panel can be dragged.
 pub const SIZE_RESULTS_MIN: Pixels = px(120.);
+
+/// Width of the command palette.
+pub const SIZE_PALETTE_WIDTH: Pixels = px(560.);
+/// Tallest the command palette's list grows before it scrolls.
+pub const SIZE_PALETTE_LIST: Pixels = px(360.);
