@@ -1,0 +1,497 @@
+---
+source: crates/pg/src/complete/tests.rs
+expression: render(CORPUS)
+---
+## |
+  position: Statement, prefix: "", qualifier: []
+  Keyword SELECT
+  Keyword INSERT INTO
+  Keyword UPDATE
+  Keyword DELETE FROM
+  Keyword WITH
+  Keyword VALUES
+  Keyword TABLE
+  Keyword MERGE INTO
+
+## sel|
+  position: Statement, prefix: "sel", qualifier: []
+  Keyword select
+
+## SELECT 1; up|
+  position: Statement, prefix: "up", qualifier: []
+  Keyword update
+
+## SELECT * FROM |
+  position: Relation, prefix: "", qualifier: []
+  Table customers (public)
+  Table Order Items => "Order Items" (public)
+  Table order => "order" (public)
+  Table orders (public)
+  ForeignTable remote_rates (public)
+  View order_totals (public)
+  MaterializedView daily_sales (public)
+  Schema archive
+
+## SELECT * FROM ord|
+  position: Relation, prefix: "ord", qualifier: []
+  Table order => "order" (public)
+  Table orders (public)
+  Table Order Items => "Order Items" (public)
+  View order_totals (public)
+
+## select * from ord|
+  position: Relation, prefix: "ord", qualifier: []
+  Table order => "order" (public)
+  Table orders (public)
+  Table Order Items => "Order Items" (public)
+  View order_totals (public)
+
+## SELECT * FROM orders |
+  position: AfterRelation(From), prefix: "", qualifier: []
+  scope: orders=orders
+  Keyword WHERE
+  Keyword JOIN
+  Keyword INNER JOIN
+  Keyword LEFT JOIN
+  Keyword RIGHT JOIN
+  Keyword FULL JOIN
+  Keyword CROSS JOIN
+  Keyword NATURAL JOIN
+
+## SELECT * FROM orders o |
+  position: AfterRelation(From), prefix: "", qualifier: []
+  scope: o=orders
+  Keyword WHERE
+  Keyword JOIN
+  Keyword INNER JOIN
+  Keyword LEFT JOIN
+  Keyword RIGHT JOIN
+  Keyword FULL JOIN
+  Keyword CROSS JOIN
+  Keyword NATURAL JOIN
+
+## SELECT * FROM orders AS |
+  position: NewName, prefix: "", qualifier: []
+  scope: orders=orders
+
+## SELECT * FROM orders o JOIN customers c |
+  position: AfterRelation(Join), prefix: "", qualifier: []
+  scope: o=orders, c=customers
+  Keyword ON
+  Keyword USING
+  Keyword WHERE
+  Keyword JOIN
+  Keyword INNER JOIN
+  Keyword LEFT JOIN
+  Keyword RIGHT JOIN
+  Keyword FULL JOIN
+
+## SELECT * FROM orders, |
+  position: Relation, prefix: "", qualifier: []
+  scope: orders=orders
+  Table customers (public)
+  Table Order Items => "Order Items" (public)
+  Table order => "order" (public)
+  Table orders (public)
+  ForeignTable remote_rates (public)
+  View order_totals (public)
+  MaterializedView daily_sales (public)
+  Schema archive
+
+## SELECT * FROM sales.|
+  position: Relation, prefix: "", qualifier: ["sales"]
+  scope: sales=sales
+  Table invoices
+
+## SELECT * FROM archive.|
+  position: Relation, prefix: "", qualifier: ["archive"]
+  scope: archive=archive
+  missing: columns [], schemas [Oid(16500)]
+
+## SELECT * FROM "Ord|
+  position: Relation, prefix: "Ord", qualifier: []
+  Table order => "order" (public)
+  Table orders => "orders" (public)
+  Table Order Items => "Order Items" (public)
+  View order_totals => "order_totals" (public)
+
+## SELECT o.| FROM orders o
+  position: Expression, prefix: "", qualifier: ["o"]
+  scope: o=orders
+  Column id : integer
+  Column customer_id : integer
+  Column created_at : timestamp with time zone
+  Column total : numeric(12,2)
+
+## SELECT o.cu| FROM orders o
+  position: Expression, prefix: "cu", qualifier: ["o"]
+  scope: o=orders
+  Column customer_id : integer
+
+## SELECT * FROM orders o JOIN customers c ON c.id = o.|
+  position: Expression, prefix: "", qualifier: ["o"]
+  scope: o=orders, c=customers
+  Column id : integer
+  Column customer_id : integer
+  Column created_at : timestamp with time zone
+  Column total : numeric(12,2)
+
+## SELECT * FROM orders o WHERE |
+  position: Expression, prefix: "", qualifier: []
+  scope: o=orders
+  Column id : integer
+  Column customer_id : integer
+  Column created_at : timestamp with time zone
+  Column total : numeric(12,2)
+  Alias o : orders
+  Keyword AND
+  Keyword OR
+  Keyword NOT
+
+## SELECT * FROM orders o WHERE tot|
+  position: Expression, prefix: "tot", qualifier: []
+  scope: o=orders
+  Column total : numeric(12,2)
+
+## SELECT * FROM orders o JOIN customers c ON c.id = o.customer_id WHERE c.|
+  position: Expression, prefix: "", qualifier: ["c"]
+  scope: o=orders, c=customers
+  Column id : integer
+  Column name : text
+  Column Email => "Email" : text
+
+## SELECT * FROM orders o JOIN customers c ON true ORDER BY |
+  position: Expression, prefix: "", qualifier: []
+  scope: o=orders, c=customers
+  Column id : integer (o)
+  Column customer_id : integer (o)
+  Column created_at : timestamp with time zone (o)
+  Column total : numeric(12,2) (o)
+  Column id : integer (c)
+  Column name : text (c)
+  Column Email => "Email" : text (c)
+  Alias o : orders
+
+## SELECT * FROM orders ORDER BY cre|
+  position: Expression, prefix: "cre", qualifier: []
+  scope: orders=orders
+  Column created_at : timestamp with time zone
+  Keyword create
+  Keyword current_date
+  Keyword current_user
+  Keyword current_timestamp
+
+## SELECT * FROM orders GROUP BY |
+  position: Expression, prefix: "", qualifier: []
+  scope: orders=orders
+  Column id : integer
+  Column customer_id : integer
+  Column created_at : timestamp with time zone
+  Column total : numeric(12,2)
+  Alias orders
+  Keyword AND
+  Keyword OR
+  Keyword NOT
+
+## SELECT | FROM orders
+  position: Expression, prefix: "", qualifier: []
+  scope: orders=orders
+  Column id : integer
+  Column customer_id : integer
+  Column created_at : timestamp with time zone
+  Column total : numeric(12,2)
+  Alias orders
+  Keyword AND
+  Keyword OR
+  Keyword NOT
+
+## SELECT orders.| FROM orders
+  position: Expression, prefix: "", qualifier: ["orders"]
+  scope: orders=orders
+  Column id : integer
+  Column customer_id : integer
+  Column created_at : timestamp with time zone
+  Column total : numeric(12,2)
+
+## SELECT public.orders.| FROM public.orders
+  position: Expression, prefix: "", qualifier: ["public", "orders"]
+  scope: orders=public.orders
+  Column id : integer
+  Column customer_id : integer
+  Column created_at : timestamp with time zone
+  Column total : numeric(12,2)
+
+## SELECT c."E| FROM customers c
+  position: Expression, prefix: "E", qualifier: ["c"]
+  scope: c=customers
+  Column Email => "Email" : text
+  Column name => "name" : text
+
+## SELECT * FROM "Order Items" i WHERE i.|
+  position: Expression, prefix: "", qualifier: ["i"]
+  scope: i=Order Items
+  Column order_id : integer
+  Column sku : text
+
+## SELECT * FROM sales.invoices WHERE |
+  position: Expression, prefix: "", qualifier: []
+  scope: invoices=sales.invoices
+  Column number : text
+  Column order_id : integer
+  Alias invoices
+  Keyword AND
+  Keyword OR
+  Keyword NOT
+  Keyword IN
+  Keyword IS NULL
+
+## SELECT * FROM order_totals t WHERE t.|
+  position: Expression, prefix: "", qualifier: ["t"]
+  scope: t=order_totals
+  missing: columns [Oid(16405)], schemas []
+
+## SELECT * FROM archive.old_orders a WHERE a.|
+  position: Expression, prefix: "", qualifier: ["a"]
+  scope: a=archive.old_orders
+  missing: columns [], schemas [Oid(16500)]
+
+## SELECT co| FROM orders
+  position: Expression, prefix: "co", qualifier: []
+  scope: orders=orders
+  Aggregate count : bigint (pg_catalog)
+  Keyword coalesce
+  Keyword copy
+  Keyword cost
+  Keyword column
+  Keyword commit
+  Keyword collate
+  Keyword columns
+
+## SELECT * FROM orders WHERE created_at < no|
+  position: Expression, prefix: "no", qualifier: []
+  scope: orders=orders
+  Function now : timestamp with time zone (pg_catalog)
+  Keyword not
+  Keyword no
+  Keyword none
+  Keyword notify
+  Keyword nowait
+  Keyword nothing
+  Keyword notnull
+
+## SELECT public.| 
+  position: Expression, prefix: "", qualifier: ["public"]
+  Table customers
+  Table Order Items => "Order Items"
+  Table order => "order"
+  Table orders
+  ForeignTable remote_rates
+  View order_totals
+  MaterializedView daily_sales
+
+## SELECT * FROM orders o WHERE o.customer_id IN (SELECT c.| FROM customers c)
+  position: Expression, prefix: "", qualifier: ["c"]
+  scope: c=customers, o=orders
+  Column id : integer
+  Column name : text
+  Column Email => "Email" : text
+
+## SELECT * FROM orders o WHERE EXISTS (SELECT 1 FROM customers c WHERE c.id = |)
+  position: Expression, prefix: "", qualifier: []
+  scope: c=customers, o=orders
+  Column id : integer (c)
+  Column name : text (c)
+  Column Email => "Email" : text (c)
+  Column id : integer (o)
+  Column customer_id : integer (o)
+  Column created_at : timestamp with time zone (o)
+  Column total : numeric(12,2) (o)
+  Alias c : customers
+
+## SELECT * FROM (SELECT id, total AS amount, count(*) FROM orders) s WHERE s.|
+  position: Expression, prefix: "", qualifier: ["s"]
+  scope: s=["id", "amount", "count"]
+  Column id
+  Column amount
+  Column count
+
+## WITH big AS (SELECT id, total FROM orders WHERE total > 100) SELECT * FROM |
+  position: Relation, prefix: "", qualifier: []
+  Cte big
+  Table customers (public)
+  Table Order Items => "Order Items" (public)
+  Table order => "order" (public)
+  Table orders (public)
+  ForeignTable remote_rates (public)
+  View order_totals (public)
+  MaterializedView daily_sales (public)
+
+## WITH big AS (SELECT id, total FROM orders) SELECT b.| FROM big b
+  position: Expression, prefix: "", qualifier: ["b"]
+  scope: b=["id", "total"]
+  Column id
+  Column total
+
+## WITH big(a, b) AS (SELECT 1, 2) SELECT * FROM big WHERE |
+  position: Expression, prefix: "", qualifier: []
+  scope: big=["a", "b"]
+  Column a
+  Column b
+  Alias big
+  Keyword AND
+  Keyword OR
+  Keyword NOT
+  Keyword IN
+  Keyword IS NULL
+
+## SELECT * FROM generate_series(1, 3) AS g(n) WHERE g.|
+  position: Expression, prefix: "", qualifier: ["g"]
+  scope: g=["n"]
+  Column n
+
+## INSERT INTO |
+  position: Relation, prefix: "", qualifier: []
+  Table customers (public)
+  Table Order Items => "Order Items" (public)
+  Table order => "order" (public)
+  Table orders (public)
+  ForeignTable remote_rates (public)
+  View order_totals (public)
+  MaterializedView daily_sales (public)
+  Schema archive
+
+## INSERT INTO orders (|
+  position: TargetColumn, prefix: "", qualifier: []
+  scope: orders=orders
+  Column id : integer
+  Column customer_id : integer
+  Column created_at : timestamp with time zone
+  Column total : numeric(12,2)
+
+## INSERT INTO orders (id, |) VALUES (1, 2)
+  position: TargetColumn, prefix: "", qualifier: []
+  scope: orders=orders
+  Column id : integer
+  Column customer_id : integer
+  Column created_at : timestamp with time zone
+  Column total : numeric(12,2)
+
+## INSERT INTO orders |
+  position: AfterRelation(Into), prefix: "", qualifier: []
+  scope: orders=orders
+  Keyword VALUES
+  Keyword SELECT
+  Keyword DEFAULT VALUES
+  Keyword OVERRIDING SYSTEM VALUE
+  Keyword OVERRIDING USER VALUE
+  Keyword AS
+
+## UPDATE |
+  position: Relation, prefix: "", qualifier: []
+  Table customers (public)
+  Table Order Items => "Order Items" (public)
+  Table order => "order" (public)
+  Table orders (public)
+  ForeignTable remote_rates (public)
+  View order_totals (public)
+  MaterializedView daily_sales (public)
+  Schema archive
+
+## UPDATE orders |
+  position: AfterRelation(Update), prefix: "", qualifier: []
+  scope: orders=orders
+  Keyword SET
+  Keyword AS
+
+## UPDATE orders SET |
+  position: TargetColumn, prefix: "", qualifier: []
+  scope: orders=orders
+  Column id : integer
+  Column customer_id : integer
+  Column created_at : timestamp with time zone
+  Column total : numeric(12,2)
+
+## UPDATE orders SET total = |
+  position: Expression, prefix: "", qualifier: []
+  scope: orders=orders
+  Column id : integer
+  Column customer_id : integer
+  Column created_at : timestamp with time zone
+  Column total : numeric(12,2)
+  Alias orders
+  Keyword AND
+  Keyword OR
+  Keyword NOT
+
+## UPDATE orders SET total = total * 2, |
+  position: TargetColumn, prefix: "", qualifier: []
+  scope: orders=orders
+  Column id : integer
+  Column customer_id : integer
+  Column created_at : timestamp with time zone
+  Column total : numeric(12,2)
+
+## DELETE FROM orders WHERE |
+  position: Expression, prefix: "", qualifier: []
+  scope: orders=orders
+  Column id : integer
+  Column customer_id : integer
+  Column created_at : timestamp with time zone
+  Column total : numeric(12,2)
+  Alias orders
+  Keyword AND
+  Keyword OR
+  Keyword NOT
+
+## DELETE FROM orders o USING customers c WHERE c.|
+  position: Expression, prefix: "", qualifier: ["c"]
+  scope: o=orders, c=customers
+  Column id : integer
+  Column name : text
+  Column Email => "Email" : text
+
+## TRUNCATE |
+  position: Relation, prefix: "", qualifier: []
+  Table customers (public)
+  Table Order Items => "Order Items" (public)
+  Table order => "order" (public)
+  Table orders (public)
+  ForeignTable remote_rates (public)
+  View order_totals (public)
+  MaterializedView daily_sales (public)
+  Schema archive
+
+## EXPLAIN ANALYZE |
+  position: Statement, prefix: "", qualifier: []
+  Keyword SELECT
+  Keyword INSERT INTO
+  Keyword UPDATE
+  Keyword DELETE FROM
+  Keyword WITH
+  Keyword VALUES
+  Keyword TABLE
+  Keyword MERGE INTO
+
+## SELECT 'ord|'
+  (nothing to complete)
+
+## SELECT 1 -- ord|
+  (nothing to complete)
+
+## SELECT /* ord| */ 1
+  (nothing to complete)
+
+## SELECT 12|
+  (nothing to complete)
+
+## SELECT $1|
+  (nothing to complete)
+
+## CREATE TABLE |
+  position: NewName, prefix: "", qualifier: []
+
+## CREATE TABLE t (|
+  position: Other, prefix: "", qualifier: []
+
+## SELECT total AS |
+  position: NewName, prefix: "", qualifier: []

@@ -347,7 +347,7 @@ async fn enter_saves_a_new_connection_opens_it_and_shows_it_everywhere(cx: &mut 
     );
     assert_eq!(
         app.label(cx, "workspace-status-bar").as_deref(),
-        Some("Shop, Connected, not encrypted")
+        Some("Shop, Connected, not encrypted, Auto-commit")
     );
     let active = app.window(cx, |_, cx| app.workspace.read(cx).active_connection(cx));
     assert_eq!(active, Some(id.clone()));

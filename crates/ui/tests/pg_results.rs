@@ -1,6 +1,6 @@
 //! The results panel against a real server: rows stream in from the query engine, fetching
-//! pauses at the fetch limit with the server waiting, more rows are fetched on request, and a
-//! cancel stops the query. Runs against every supported major version.
+//! pauses at the fetch limit with the server waiting, more rows are fetched on request, rows
+//! arrive in batches of the fetch size setting, and a cancel stops the query. Runs against every supported major version.
 
 // The harness's helpers aren't tests themselves, but a failure in them is a test failure.
 #![allow(clippy::unwrap_used)]
@@ -118,6 +118,13 @@ impl Harness {
         })
     }
 
+    /// The rows of the shown result that arrived past the fetch limit and wait to be shown.
+    fn held(&self, cx: &mut TestAppContext) -> Option<usize> {
+        self.panel.read_with(cx, |panel, cx| {
+            panel.read_active(cx, |grid| grid.set().held())
+        })
+    }
+
     fn value(&self, cx: &mut TestAppContext, cell: Cell) -> Option<Value> {
         self.panel.read_with(cx, |panel, cx| {
             panel
@@ -168,6 +175,54 @@ async fn a_huge_result_pauses_at_the_fetch_limit_and_fetches_more_on_request(
     ws.until_ended(cx).await;
     assert_eq!(ws.outcome(cx), Some(Outcome::Completed));
     assert_eq!(ws.value(cx, Cell::new(0, 0)), Some(Value::Int4(42)));
+}
+
+#[gpui_kit::test]
+async fn a_query_started_after_the_fetch_size_changes_fetches_rows_in_batches_of_the_new_size(
+    cx: &mut TestAppContext,
+) {
+    const ROWS: usize = 20;
+    const SIZE: u32 = 3;
+    let ws = Harness::open(cx).await;
+    cx.update(|cx| sextant_ui::settings::update(cx, |settings| settings.fetch_size = SIZE));
+    // A fetch limit of one row stops reading after each batch: the batch's rows past the limit
+    // are held back until more are fetched, one at a time.
+    ws.panel.update(cx, |panel, _| panel.set_fetch_limit(1));
+    // With `generate_series` in `FROM`, the server builds every row before it sends the first,
+    // so the rows arrive together and only the fetch size splits them into batches.
+    ws.run(cx, &format!("select g from generate_series(1, {ROWS}) g"));
+
+    let mut batches = Vec::new();
+    loop {
+        ws.until(cx, |panel, _| {
+            panel.is_paused() || panel.outcome().is_some()
+        })
+        .await;
+        if ws.outcome(cx).is_some() {
+            break;
+        }
+        // Reading stopped right after a batch: what it holds back is at most that batch.
+        let held = ws.held(cx).unwrap();
+        batches.push(held);
+        // Show the held rows; showing the last one lets the next batch in.
+        for _ in 0..held {
+            ws.press(cx, "alt-m");
+        }
+    }
+    assert!(
+        batches
+            .iter()
+            .all(|&held| (1..=SIZE as usize).contains(&held)),
+        "{batches:?}"
+    );
+    // Only the first row was shown without being held back.
+    assert_eq!(batches.iter().sum::<usize>(), ROWS - 1, "{batches:?}");
+    assert_eq!(ws.outcome(cx), Some(Outcome::Completed));
+    assert_eq!(
+        ws.fetch_state(cx).map(|(fetched, _)| fetched),
+        Some(ROWS),
+        "every row arrived"
+    );
 }
 
 #[gpui_kit::test]

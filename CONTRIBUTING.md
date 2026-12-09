@@ -190,6 +190,27 @@ and queue the PR again once its checks are green.
 No approving review is required, because the project has a single maintainer for now; the
 maintainer still reads every PR before merging it.
 
+### When a job never gets a runner
+
+GitHub sometimes has no free macOS arm64 runner, mostly in the afternoon and evening (UTC). The
+`test (macos-arm64)` job then stays queued for about 15 minutes and is cancelled, with the
+annotation "The job was not acquired by Runner of type hosted even after multiple attempts".
+Nothing is wrong with your change, but nothing was built or tested on macOS either. So **CI
+passed** fails, with the error "job never got a runner": a missing macOS run never counts as a
+pass.
+
+- **On a pull request or on `main`:** the **CI retry** workflow re-runs the failed jobs for you,
+  at most twice, and only when no other job failed and no newer CI run of the branch exists.
+  Each attempt can take another 15 minutes if GitHub is still short of runners. If the third
+  attempt also gets no runner, or another job failed too, open the run and choose **Re-run jobs
+  → Re-run failed jobs**. That re-runs only the failed jobs and **CI passed**, which then judges
+  the latest attempt of each job. Pushing a new commit also starts a new run.
+- **In the merge queue:** a failed merge-group run removes the PR from the queue, and nothing
+  is re-run automatically. Add the PR to the queue again; the branch does not need an update.
+
+The packaging dry run (the Release workflow on a PR) is not retried automatically. Use **Re-run
+failed jobs** there too.
+
 ## Adding user-visible text
 
 All text Sextant shows comes from the [Fluent](https://projectfluent.org) message catalog

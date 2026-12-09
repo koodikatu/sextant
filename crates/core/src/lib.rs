@@ -3,11 +3,13 @@
 //! This crate performs no I/O and knows nothing about the UI or the database driver.
 
 pub mod connection;
+pub mod edit;
 pub mod query;
 pub mod results;
 pub mod schema;
 pub mod secret;
 pub mod theme;
+pub mod transaction;
 pub mod value;
 
 /// The product name, shown in window titles, menus and the About dialog.

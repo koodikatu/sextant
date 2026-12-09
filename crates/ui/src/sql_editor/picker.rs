@@ -1,0 +1,165 @@
+//! The connection picker: chooses which saved connection an editor runs its statements on.
+//!
+//! It lists the saved connections in a dialog, with their environment, filtered as the user
+//! types. Choosing one gives it to the editor and returns focus there.
+
+use std::cell::Cell;
+
+use gpui_kit::component::command::{Command, CommandItem, CommandState};
+use gpui_kit::component::{Sizable as _, WindowExt as _, h_flex};
+use gpui_kit::{
+    App, AppContext as _, Context, Entity, Focusable as _, IntoElement, Render, Role, SharedString,
+    TestSupportExt as _, WeakEntity, Window, div, prelude::*,
+};
+use sextant_core::connection::{ConnectionProfile, ProfileId};
+
+use super::SqlEditor;
+use crate::connections::{connection_tags, manager, marker_color};
+use crate::t;
+use crate::theme::{ActiveTokens as _, scale};
+
+/// The connection picker of one editor, while it is open.
+pub struct ConnectionPicker {
+    state: Entity<CommandState>,
+    editor: WeakEntity<SqlEditor>,
+    /// The saved connections, in the order the connection list shows them.
+    choices: Vec<(ProfileId, ConnectionProfile)>,
+}
+
+impl ConnectionPicker {
+    fn new(editor: WeakEntity<SqlEditor>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let choices = manager(cx)
+            .read(cx)
+            .profiles()
+            .iter()
+            .map(|saved| (saved.id.clone(), saved.profile.clone()))
+            .collect();
+        Self {
+            state: cx.new(|cx| CommandState::new(window, cx)),
+            editor,
+            choices,
+        }
+    }
+
+    /// The names of the connections offered, in order.
+    pub fn names(&self) -> Vec<String> {
+        self.choices
+            .iter()
+            .map(|(_, profile)| profile.name.clone())
+            .collect()
+    }
+
+    /// Gives the connection at `index` to the editor, closes the picker and returns focus to
+    /// the editor.
+    pub fn choose(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((id, _)) = self.choices.get(index) else {
+            return;
+        };
+        let id = id.clone();
+        window.close_dialog(cx);
+        self.editor
+            .update(cx, |editor, cx| {
+                editor.set_connection(Some(id), cx);
+                editor.focus_handle(cx).focus(window, cx);
+            })
+            .ok();
+    }
+}
+
+impl Render for ConnectionPicker {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let current = self
+            .editor
+            .upgrade()
+            .and_then(|editor| editor.read(cx).connection().cloned());
+        let items = self.choices.iter().map(|(id, profile)| {
+            let target = sextant_store::import::default_name(profile);
+            let label = SharedString::from(profile.name.clone());
+            let row_profile = profile.clone();
+            let row_label = label.clone();
+            CommandItem::new()
+                .label(label)
+                .keywords([target.clone()])
+                .checked(current.as_ref() == Some(id))
+                .child(move |_, cx| picker_row(&row_profile, &row_label, &target, cx))
+        });
+        let on_confirm = cx.entity().downgrade();
+        div().id("connection-picker").test_support().child(
+            Command::new(&self.state)
+                .large()
+                .bordered(false)
+                .max_h(scale::SIZE_PALETTE_LIST)
+                .placeholder(t!(cx, "connection-picker-placeholder"))
+                .aria_label(t!(cx, "connection-picker-label"))
+                .items(items)
+                .empty(|_, _, cx| {
+                    let message = t!(cx, "connection-picker-empty");
+                    div()
+                        .id("connection-picker-empty")
+                        .role(Role::Status)
+                        .aria_label(message.clone())
+                        .test_support()
+                        .p(scale::SPACE_MD)
+                        .text_color(cx.tokens().text_muted)
+                        .child(message)
+                })
+                .on_confirm(move |index, window, cx| {
+                    on_confirm
+                        .update(cx, |picker, cx| picker.choose(index.row, window, cx))
+                        .ok();
+                }),
+        )
+    }
+}
+
+/// A row of the picker: the connection's color, its name and tags, and where it connects.
+fn picker_row(
+    profile: &ConnectionProfile,
+    name: &SharedString,
+    target: &str,
+    cx: &App,
+) -> impl IntoElement + use<> {
+    let tokens = *cx.tokens();
+    h_flex()
+        .flex_1()
+        .gap(scale::SPACE_SM)
+        .child(
+            div()
+                .flex_none()
+                .size(scale::SIZE_DOT)
+                .rounded_full()
+                .bg(marker_color(profile, &tokens)),
+        )
+        .child(div().flex_none().child(name.clone()))
+        .children(connection_tags("connection-picker", profile, &tokens, cx))
+        .child(
+            div()
+                .flex_1()
+                .truncate()
+                .text_color(tokens.text_muted)
+                .child(target.to_owned()),
+        )
+}
+
+/// Opens the connection picker for `editor` over `window`, and returns it.
+pub fn open(
+    editor: &Entity<SqlEditor>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Entity<ConnectionPicker> {
+    let weak = editor.downgrade();
+    let picker = cx.new(|cx| ConnectionPicker::new(weak, window, cx));
+    let focus_query = Cell::new(true);
+    let shown = picker.clone();
+    window.open_dialog(cx, move |dialog, window, cx| {
+        if focus_query.replace(false) {
+            let query = shown.read(cx).state.focus_handle(cx);
+            query.focus(window, cx);
+        }
+        dialog
+            .w(scale::SIZE_PALETTE_WIDTH)
+            .close_button(false)
+            .child(shown.clone())
+    });
+    picker
+}

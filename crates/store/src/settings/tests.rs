@@ -16,6 +16,8 @@ fn custom() -> Settings {
         editor_font_size: 16,
         fetch_size: 250,
         confirm_destructive_statements: false,
+        history_max_entries: 1_000,
+        history_max_age_days: 30,
         sidebar_width: 300,
         results_height: 200,
     }
@@ -35,6 +37,8 @@ fn defaults() {
     assert_eq!(settings.editor_font_size, DEFAULT_EDITOR_FONT_SIZE);
     assert_eq!(settings.fetch_size, DEFAULT_FETCH_SIZE);
     assert!(settings.confirm_destructive_statements);
+    assert_eq!(settings.history_max_entries, DEFAULT_HISTORY_MAX_ENTRIES);
+    assert_eq!(settings.history_max_age_days, DEFAULT_HISTORY_MAX_AGE_DAYS);
     assert_eq!(settings.sidebar_width, DEFAULT_SIDEBAR_WIDTH);
     assert_eq!(settings.results_height, DEFAULT_RESULTS_HEIGHT);
     for key in SettingKey::ALL {
@@ -150,6 +154,10 @@ theme = \"dark\"
 
 [safety]
 # confirm_destructive_statements = true
+
+[history]
+# max_entries = 50000
+# max_age_days = 180
 
 [layout]
 sidebar_width = 312
@@ -600,6 +608,8 @@ prop_compose! {
         editor_font_size in EDITOR_FONT_SIZE_RANGE,
         fetch_size in FETCH_SIZE_RANGE,
         confirm_destructive_statements in any::<bool>(),
+        history_max_entries in HISTORY_MAX_ENTRIES_RANGE,
+        history_max_age_days in HISTORY_MAX_AGE_DAYS_RANGE,
         sidebar_width in PANEL_SIZE_RANGE,
         results_height in PANEL_SIZE_RANGE,
     ) -> Settings {
@@ -608,6 +618,8 @@ prop_compose! {
             editor_font_size,
             fetch_size,
             confirm_destructive_statements,
+            history_max_entries,
+            history_max_age_days,
             sidebar_width,
             results_height,
         }

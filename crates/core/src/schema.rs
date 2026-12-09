@@ -498,6 +498,98 @@ pub struct Constraint {
     pub comment: Option<String>,
 }
 
+/// Any object a schema lists, of one of the [`SchemaObjectKind`]s.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SchemaObject {
+    /// A table.
+    Table(Table),
+    /// A view.
+    View(View),
+    /// A materialized view.
+    MaterializedView(MaterializedView),
+    /// A sequence.
+    Sequence(Sequence),
+    /// A function, procedure or aggregate.
+    Function(Function),
+    /// A data type.
+    Type(DataType),
+}
+
+impl SchemaObject {
+    /// The object's id.
+    pub fn id(&self) -> &ObjectId {
+        match self {
+            Self::Table(o) => &o.id,
+            Self::View(o) => &o.id,
+            Self::MaterializedView(o) => &o.id,
+            Self::Sequence(o) => &o.id,
+            Self::Function(o) => &o.id,
+            Self::Type(o) => &o.id,
+        }
+    }
+
+    /// The OID of the object's schema.
+    pub fn schema(&self) -> Oid {
+        match self {
+            Self::Table(o) => o.schema,
+            Self::View(o) => o.schema,
+            Self::MaterializedView(o) => o.schema,
+            Self::Sequence(o) => o.schema,
+            Self::Function(o) => o.schema,
+            Self::Type(o) => o.schema,
+        }
+    }
+
+    /// Which kind of object it is.
+    pub fn kind(&self) -> SchemaObjectKind {
+        match self {
+            Self::Table(_) => SchemaObjectKind::Table,
+            Self::View(_) => SchemaObjectKind::View,
+            Self::MaterializedView(_) => SchemaObjectKind::MaterializedView,
+            Self::Sequence(_) => SchemaObjectKind::Sequence,
+            Self::Function(_) => SchemaObjectKind::Function,
+            Self::Type(_) => SchemaObjectKind::Type,
+        }
+    }
+
+    /// The comment on the object.
+    pub fn comment(&self) -> Option<&str> {
+        match self {
+            Self::Table(o) => o.comment.as_deref(),
+            Self::View(o) => o.comment.as_deref(),
+            Self::MaterializedView(o) => o.comment.as_deref(),
+            Self::Sequence(o) => o.comment.as_deref(),
+            Self::Function(o) => o.comment.as_deref(),
+            Self::Type(o) => o.comment.as_deref(),
+        }
+    }
+
+    /// Whether the object has rows that `SELECT * FROM` it can read: a table, a view, or a
+    /// materialized view that holds data.
+    pub fn has_rows(&self) -> bool {
+        match self {
+            Self::Table(_) | Self::View(_) => true,
+            Self::MaterializedView(view) => view.is_populated,
+            Self::Sequence(_) | Self::Function(_) | Self::Type(_) => false,
+        }
+    }
+
+    /// Whether the object is a relation, with columns: a table, view, materialized view or
+    /// composite type. Its columns load from [`SchemaObject::relation`].
+    pub fn relation(&self) -> Option<Oid> {
+        match self {
+            Self::Table(o) => Some(o.id.oid),
+            Self::View(o) => Some(o.id.oid),
+            Self::MaterializedView(o) => Some(o.id.oid),
+            Self::Type(DataType {
+                kind: TypeKind::Composite { relation },
+                ..
+            }) => Some(*relation),
+            Self::Sequence(_) | Self::Function(_) | Self::Type(_) => None,
+        }
+    }
+}
+
 /// Where a page of objects starts: after the object with this name and OID.
 ///
 /// Objects are ordered by name, then OID, so the order is stable and a page never repeats or
@@ -610,6 +702,65 @@ mod tests {
             "dropped and created again"
         );
         assert_eq!(id.oid.to_string(), "16384");
+    }
+
+    fn view(populated: bool) -> SchemaObject {
+        SchemaObject::MaterializedView(MaterializedView {
+            id: ObjectId::new(3, "totals"),
+            schema: Oid(9),
+            is_populated: populated,
+            owner: "app".into(),
+            comment: Some("Totals".into()),
+        })
+    }
+
+    #[test]
+    fn schema_objects_tell_their_kind_and_whether_they_have_rows() {
+        let table = SchemaObject::Table(Table {
+            id: ObjectId::new(1, "orders"),
+            schema: Oid(9),
+            kind: TableKind::Ordinary,
+            persistence: Persistence::Permanent,
+            is_partition: false,
+            estimated_rows: None,
+            owner: "app".into(),
+            comment: None,
+        });
+        assert_eq!(table.kind(), SchemaObjectKind::Table);
+        assert_eq!(table.id().name, "orders");
+        assert_eq!(table.schema(), Oid(9));
+        assert_eq!(table.relation(), Some(Oid(1)));
+        assert!(table.has_rows());
+        assert_eq!(table.comment(), None);
+
+        assert!(view(true).has_rows());
+        assert!(!view(false).has_rows(), "not populated");
+        assert_eq!(view(true).kind(), SchemaObjectKind::MaterializedView);
+        assert_eq!(view(true).comment(), Some("Totals"));
+
+        let composite = SchemaObject::Type(DataType {
+            id: ObjectId::new(5, "address"),
+            schema: Oid(9),
+            kind: TypeKind::Composite { relation: Oid(6) },
+            owner: "app".into(),
+            comment: None,
+        });
+        assert_eq!(composite.relation(), Some(Oid(6)));
+        assert!(!composite.has_rows());
+        let function = SchemaObject::Function(Function {
+            id: ObjectId::new(7, "add"),
+            schema: Oid(9),
+            kind: FunctionKind::Function,
+            arguments: "a integer".into(),
+            result: Some("integer".into()),
+            language: "sql".into(),
+            volatility: Volatility::Immutable,
+            security_definer: false,
+            owner: "app".into(),
+            comment: None,
+        });
+        assert_eq!(function.relation(), None);
+        assert_eq!(function.kind(), SchemaObjectKind::Function);
     }
 
     #[test]

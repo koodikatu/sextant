@@ -14,8 +14,12 @@ sextant-store.workspace = true
 gpui-kit.workspace = true
 fluent-bundle.workspace = true
 fluent-langneg.workspace = true
+# The time of day a query finished, in the editor's status line.
+jiff.workspace = true
 # Builds gpui-kit's editor highlight style, which only its theme file format can create.
 serde_json.workspace = true
+futures-channel.workspace = true
+lsp-types.workspace = true
 sys-locale.workspace = true
 tracing.workspace = true
 unic-langid.workspace = true
@@ -29,6 +33,7 @@ proptest.workspace = true
 skrifa.workspace = true
 insta.workspace = true
 tempfile = "3"
+tracing-subscriber.workspace = true
 # The integration tests connect to a real PostgreSQL server through the pg crate's test support.
 sextant-pg = { workspace = true, features = ["test-support"] }
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "net", "time", "sync"] }
@@ -39,6 +44,10 @@ harness = false
 
 [[bench]]
 name = "grid"
+harness = false
+
+[[bench]]
+name = "schema_tree"
 harness = false
 
 [lints]

@@ -15,7 +15,10 @@ use gpui_kit::{
 };
 use sextant_core::connection::{ConnectionProfile, ProfileId};
 use sextant_core::secret::Secret;
-use sextant_pg::{ConnectError, ConnectParams, Connection, LostReason, Runtime};
+use sextant_core::transaction::TransactionState;
+use sextant_pg::{
+    ConnectError, ConnectParams, Connection, ExecuteOptions, LostReason, QueryError, Runtime,
+};
 use sextant_store::keychain::{Keychain, KeychainError};
 use sextant_store::profiles::{PasswordChange, ProfileStore, SavedProfile, StoreError};
 
@@ -70,6 +73,42 @@ pub enum SessionState {
     Lost(LostReason),
     /// The last attempt to open it failed.
     Failed(ConnectionFailure),
+}
+
+/// Where an open connection's user session stands with transactions, as the server reports it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TransactionStatus {
+    /// Whether a transaction block is open, or failed.
+    pub state: TransactionState,
+    /// Whether the open transaction has changed anything: `Some(true)` once it has written,
+    /// `Some(false)` while it has only read, `None` while unknown.
+    pub changes: Option<bool>,
+    /// Whether statements commit on their own. With auto-commit off, the first statement opens
+    /// a transaction that waits for a commit.
+    pub auto_commit: bool,
+    /// A commit or rollback that is running.
+    pub ending: Option<Ending>,
+}
+
+impl TransactionStatus {
+    /// Whether there is something to commit or roll back.
+    pub fn is_open(&self) -> bool {
+        self.state.is_open()
+    }
+
+    /// Whether the open transaction has written, or may have.
+    pub fn may_have_changes(&self) -> bool {
+        self.is_open() && self.changes != Some(false)
+    }
+}
+
+/// How an open transaction is ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Ending {
+    /// `COMMIT`.
+    Commit,
+    /// `ROLLBACK`.
+    Rollback,
 }
 
 /// What the manager tells the windows.
@@ -133,6 +172,12 @@ pub struct ConnectionManager {
     runtime: Option<Arc<Runtime>>,
     /// Watches each open connection, and ends with it.
     watchers: HashMap<ProfileId, Task<()>>,
+    /// The transaction state of each open connection.
+    transactions: HashMap<ProfileId, TransactionStatus>,
+    /// Watches each open connection's transaction state, and ends with it.
+    transaction_watchers: HashMap<ProfileId, Task<()>>,
+    /// The connections whose auto-commit the user turned off, for as long as the app runs.
+    manual_commit: std::collections::HashSet<ProfileId>,
 }
 
 impl EventEmitter<ManagerEvent> for ConnectionManager {}
@@ -151,6 +196,9 @@ pub(crate) fn init(cx: &mut App) {
         sessions: HashMap::new(),
         runtime: None,
         watchers: HashMap::new(),
+        transactions: HashMap::new(),
+        transaction_watchers: HashMap::new(),
+        manual_commit: Default::default(),
     });
     cx.set_global(GlobalManager(manager));
 }
@@ -477,6 +525,8 @@ impl ConnectionManager {
                             tracing::info!("connection lost");
                             this.sessions.insert(id.clone(), SessionState::Lost(reason));
                             this.watchers.remove(&id);
+                            this.transaction_watchers.remove(&id);
+                            this.transactions.remove(&id);
                             cx.notify();
                         }
                     })
@@ -484,6 +534,17 @@ impl ConnectionManager {
                 }
             }),
         );
+        self.transactions.insert(
+            id.clone(),
+            TransactionStatus {
+                state: connection.user().transaction(),
+                changes: Some(false),
+                auto_commit: !self.manual_commit.contains(&id),
+                ending: None,
+            },
+        );
+        let watching = self.watch_transaction(id.clone(), &connection, cx);
+        self.transaction_watchers.insert(id.clone(), watching);
         if let Some(password) = password {
             self.keep_password(id.clone(), password, cx);
         }
@@ -513,9 +574,145 @@ impl ConnectionManager {
         .detach();
     }
 
-    /// Closes the connection of profile `id`, if it is open, and forgets a failed attempt.
+    /// Follows the transaction state the server reports for `connection`'s user session, and
+    /// asks whether an open transaction has written yet, until the connection ends.
+    fn watch_transaction(
+        &mut self,
+        id: ProfileId,
+        connection: &Arc<Connection>,
+        cx: &mut Context<Self>,
+    ) -> Task<()> {
+        let mut watch = connection.user().watch_transaction();
+        let watched = Arc::downgrade(connection);
+        cx.spawn(async move |this, cx| {
+            while let Some(state) = watch.next().await {
+                let ask = this
+                    .update(cx, |this, cx| this.transaction_reported(&id, state, cx))
+                    .unwrap_or(false);
+                if !ask {
+                    continue;
+                }
+                let Some(connection) = watched.upgrade() else {
+                    break;
+                };
+                let asking = connection.uncommitted_changes();
+                drop(connection);
+                let changes = asking.await.ok().flatten();
+                this.update(cx, |this, cx| this.changes_reported(&id, changes, cx))
+                    .ok();
+            }
+        })
+    }
+
+    /// Records a state the server reported. Returns whether to ask if the transaction has
+    /// written yet.
+    fn transaction_reported(
+        &mut self,
+        id: &ProfileId,
+        state: TransactionState,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(status) = self.transactions.get_mut(id) else {
+            return false;
+        };
+        let before = *status;
+        status.state = state;
+        if state == TransactionState::Idle {
+            status.changes = Some(false);
+        }
+        if *status != before {
+            cx.notify();
+        }
+        state == TransactionState::InTransaction && status.changes != Some(true)
+    }
+
+    fn changes_reported(&mut self, id: &ProfileId, changes: Option<bool>, cx: &mut Context<Self>) {
+        if let Some(status) = self.transactions.get_mut(id)
+            && status.state.is_open()
+            && status.changes != changes
+        {
+            status.changes = changes;
+            cx.notify();
+        }
+    }
+
+    /// The transaction state of `id`'s connection, while it is open.
+    pub fn transaction(&self, id: &ProfileId) -> Option<&TransactionStatus> {
+        self.transactions.get(id)
+    }
+
+    /// How statements on `id`'s connection run: with or without auto-commit.
+    pub fn execute_options(&self, id: &ProfileId) -> ExecuteOptions {
+        ExecuteOptions {
+            auto_commit: !self.manual_commit.contains(id),
+        }
+    }
+
+    /// Turns auto-commit on or off for `id`'s connection, for as long as the app runs. A
+    /// transaction that is open stays open: turning auto-commit on commits nothing.
+    pub fn set_auto_commit(&mut self, id: &ProfileId, on: bool, cx: &mut Context<Self>) {
+        let changed = if on {
+            self.manual_commit.remove(id)
+        } else {
+            self.manual_commit.insert(id.clone())
+        };
+        if let Some(status) = self.transactions.get_mut(id) {
+            status.auto_commit = on;
+        }
+        if changed {
+            cx.notify();
+        }
+    }
+
+    /// Commits or rolls back the open transaction of `id`'s connection. Resolves when the
+    /// server has done it, with the server's error if it refused, such as a deferred
+    /// constraint that fails at `COMMIT`.
+    pub fn end_transaction(
+        &mut self,
+        id: &ProfileId,
+        ending: Ending,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<(), QueryError>> {
+        let Some(connection) = self.connection(id) else {
+            return Task::ready(Ok(()));
+        };
+        let running = match ending {
+            Ending::Commit => connection.user().commit(),
+            Ending::Rollback => connection.user().rollback(),
+        };
+        if let Some(status) = self.transactions.get_mut(id) {
+            status.ending = Some(ending);
+            cx.notify();
+        }
+        let id = id.clone();
+        cx.spawn(async move |this, cx| {
+            let result = running.await;
+            this.update(cx, |this, cx| {
+                // The session's state is exact once the command has its answer; the watch may
+                // report it a moment later.
+                let state = this.connection(&id).map(|c| c.user().transaction());
+                if let Some(status) = this.transactions.get_mut(&id) {
+                    status.ending = None;
+                    if let Some(state) = state {
+                        status.state = state;
+                        if state == TransactionState::Idle {
+                            status.changes = Some(false);
+                        }
+                    }
+                    cx.notify();
+                }
+            })
+            .ok();
+            result
+        })
+    }
+
+    /// Closes the connection of profile `id`, if it is open, and forgets a failed attempt. An
+    /// open transaction is rolled back by the server.
     pub fn disconnect(&mut self, id: &ProfileId, cx: &mut Context<Self>) {
         self.watchers.remove(id);
+        self.transaction_watchers.remove(id);
+        self.transactions.remove(id);
         if self.sessions.remove(id).is_some() {
             cx.notify();
         }

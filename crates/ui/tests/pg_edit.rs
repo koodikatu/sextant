@@ -1,0 +1,524 @@
+//! Editing rows in the results grid against a real PostgreSQL server: the result of a query is
+//! found to be editable through the connection's metadata session, the changes are made from
+//! the keyboard, reviewed and applied in one transaction, and a failing change rolls back
+//! without breaking the user's own transaction. The UI runs headless; the connections are
+//! real.
+
+// The harness below is shared by the tests, which clippy doesn't count as test code; a failed
+// setup step should fail the test loudly.
+#![allow(clippy::unwrap_used)]
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use gpui_kit::component::WindowExt as _;
+use gpui_kit::test::TestWindowExt as _;
+use gpui_kit::{AnyWindowHandle, App, AppContext as _, Entity, TestAppContext};
+use sextant_core::connection::{ConnectionProfile, ProfileId, SslMode};
+use sextant_core::secret::Secret;
+use sextant_core::transaction::TransactionState;
+use sextant_pg::sql::Script;
+use sextant_pg::test_support::TestDatabase;
+use sextant_pg::{Connection, Execution};
+use sextant_store::keychain::{Keychain, KeychainError};
+use sextant_store::profiles::PROFILES_FILE;
+use sextant_ui::connections::{self, ConnectionManager, SessionState};
+use sextant_ui::results::ResultsPanel;
+use sextant_ui::results::editing::{Editability, ManagerBackend};
+use sextant_ui::workspace::Workspace;
+use tempfile::TempDir;
+
+#[derive(Clone, Default)]
+struct FakeKeychain(Arc<Mutex<HashMap<String, Secret>>>);
+
+impl Keychain for FakeKeychain {
+    fn get(&self, account: &str) -> Result<Option<Secret>, KeychainError> {
+        Ok(self.0.lock().unwrap().get(account).cloned())
+    }
+
+    fn set(&self, account: &str, secret: &Secret) -> Result<(), KeychainError> {
+        self.0
+            .lock()
+            .unwrap()
+            .insert(account.into(), secret.clone());
+        Ok(())
+    }
+
+    fn delete(&self, account: &str) -> Result<(), KeychainError> {
+        self.0.lock().unwrap().remove(account);
+        Ok(())
+    }
+}
+
+/// A test database, with the Tokio runtime its container needs while it lives.
+struct Database {
+    runtime: tokio::runtime::Runtime,
+    db: Option<TestDatabase>,
+}
+
+impl Database {
+    fn create() -> Self {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let db = runtime.block_on(TestDatabase::create()).unwrap();
+        Self {
+            runtime,
+            db: Some(db),
+        }
+    }
+
+    /// The database as a saved profile, without a password.
+    fn profile(&self, name: &str) -> ConnectionProfile {
+        let params = self.db.as_ref().unwrap().connect_params();
+        let mut profile = ConnectionProfile::new(name, params.host.clone());
+        profile.port = params.port;
+        profile.database = params.database.clone();
+        profile.user = params.user.clone();
+        profile.tls.mode = SslMode::Disable;
+        profile
+    }
+
+    fn password(&self) -> Secret {
+        let params = self.db.as_ref().unwrap().connect_params();
+        params.password.unwrap()
+    }
+
+    /// The committed rows of `query`, which returns text, as another session sees them.
+    fn rows(&self, query: &str) -> Vec<Vec<Option<String>>> {
+        let db = self.db.as_ref().unwrap();
+        self.runtime.block_on(async {
+            let client = db.connect().await.unwrap();
+            client
+                .query(query, &[])
+                .await
+                .unwrap()
+                .iter()
+                .map(|row| (0..row.len()).map(|i| row.get(i)).collect())
+                .collect()
+        })
+    }
+}
+
+impl Drop for Database {
+    fn drop(&mut self) {
+        let db = self.db.take();
+        self.runtime.block_on(async move { drop(db) });
+    }
+}
+
+struct Harness {
+    window: AnyWindowHandle,
+    workspace: Entity<Workspace>,
+    panel: Entity<ResultsPanel>,
+    _dir: TempDir,
+}
+
+impl Harness {
+    async fn open(cx: &mut TestAppContext) -> Self {
+        // Connections run on the pg crate's own threads; the test waits for them.
+        cx.executor().allow_parking();
+        cx.update(sextant_ui::init);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(PROFILES_FILE);
+        cx.update(|cx| connections::load(path, FakeKeychain::default, cx))
+            .await;
+        let (window, workspace) = cx.update(sextant_ui::open_main_window).await.unwrap();
+        let panel = workspace.read_with(cx, |workspace, _| workspace.results().clone());
+        let harness = Self {
+            window,
+            workspace,
+            panel,
+            _dir: dir,
+        };
+        harness.render(cx);
+        harness
+    }
+
+    /// Saves `profile`, opens its connection and waits until it is open.
+    async fn connect(
+        &self,
+        cx: &mut TestAppContext,
+        db: &Database,
+        profile: ConnectionProfile,
+    ) -> (ProfileId, Arc<Connection>) {
+        let password = Some(db.password());
+        let creating = cx.update(|cx| {
+            manager(cx).update(cx, |manager, cx| manager.create(profile, password, cx))
+        });
+        let id = creating.await.unwrap();
+        let origin = Some(self.window);
+        let opening = cx.update(|cx| {
+            manager(cx).update(cx, |manager, cx| manager.open(id.clone(), None, origin, cx))
+        });
+        opening.await;
+        self.render(cx);
+        let connection = match cx.update(|cx| manager(cx).read(cx).state(&id).cloned()) {
+            Some(SessionState::Open(connection)) => Some(connection),
+            _ => None,
+        };
+        // The connection opened.
+        let connection = connection.unwrap();
+        (id, connection)
+    }
+
+    fn render(&self, cx: &mut TestAppContext) {
+        for _ in 0..2 {
+            cx.run_until_parked();
+            cx.update_window(self.window, |_, window, cx| window.render_frame(cx))
+                .unwrap();
+        }
+    }
+
+    fn press(&self, cx: &mut TestAppContext, keys: &str) {
+        cx.simulate_keystrokes(self.window, keys);
+        self.render(cx);
+    }
+
+    fn type_text(&self, cx: &mut TestAppContext, text: &str) {
+        cx.simulate_input(self.window, text);
+        self.render(cx);
+    }
+
+    /// Edits the cell under the cursor in place to `text`.
+    fn edit(&self, cx: &mut TestAppContext, text: &str) {
+        self.press(cx, "f2");
+        self.type_text(cx, text);
+        self.press(cx, "enter");
+    }
+
+    /// Runs `sql` on the user session, as the editor does, to the end.
+    async fn run(
+        &self,
+        cx: &mut TestAppContext,
+        id: &ProfileId,
+        connection: &Connection,
+        sql: &str,
+    ) {
+        let options = cx.update(|cx| manager(cx).read(cx).execute_options(id));
+        let mut execution = connection.user().execute_with(Script::new(sql), options);
+        while execution.next().await.is_some() {}
+        self.render(cx);
+    }
+
+    /// Shows the result of `sql`, editable through the connection `id`, and waits until it is
+    /// complete and known to be editable or not.
+    async fn show(
+        &self,
+        cx: &mut TestAppContext,
+        id: &ProfileId,
+        connection: &Connection,
+        sql: &str,
+    ) {
+        let options = cx.update(|cx| manager(cx).read(cx).execute_options(id));
+        let execution: Execution = connection.user().execute_with(Script::new(sql), options);
+        let time_zone = connection.user().time_zone();
+        let edits = Some(ManagerBackend::shared(id.clone()));
+        let workspace = self.workspace.clone();
+        cx.update_window(self.window, |_, window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.show_results(execution, time_zone, edits, window, cx)
+            });
+        })
+        .unwrap();
+        self.press(cx, "secondary-3");
+        self.wait_for(cx, |panel, cx| {
+            !panel.is_running()
+                && panel
+                    .read_active(cx, |grid| {
+                        !matches!(grid.set().editability(), Editability::Checking)
+                    })
+                    .unwrap_or(false)
+        })
+        .await;
+    }
+
+    /// Waits until `done` holds for the panel, re-checking each time it changes.
+    async fn wait_for(
+        &self,
+        cx: &mut TestAppContext,
+        mut done: impl FnMut(&ResultsPanel, &App) -> bool,
+    ) {
+        let (changed, mut changes) = tokio::sync::mpsc::unbounded_channel();
+        let _observing = cx.update(|cx| {
+            cx.observe(&self.panel, move |_, _| {
+                changed.send(()).ok();
+            })
+        });
+        loop {
+            self.render(cx);
+            if self.panel.read_with(cx, |panel, cx| done(panel, cx)) {
+                return;
+            }
+            changes.recv().await;
+        }
+    }
+
+    /// Reviews the staged changes and applies them, and waits until that is done.
+    async fn apply(&self, cx: &mut TestAppContext) {
+        self.press(cx, "secondary-s");
+        assert!(self.has_dialog(cx), "the review is open");
+        self.press(cx, "enter");
+        self.wait_for(cx, |panel, _| !panel.is_applying()).await;
+        assert!(!self.has_dialog(cx));
+    }
+
+    fn has_dialog(&self, cx: &mut TestAppContext) -> bool {
+        // Let a closing dialog finish its exit transition.
+        cx.executor().advance_clock(Duration::from_secs(1));
+        self.render(cx);
+        cx.update_window(self.window, |_, window, cx| window.has_active_dialog(cx))
+            .unwrap()
+    }
+
+    fn label(&self, cx: &mut TestAppContext, id: &str) -> Option<String> {
+        cx.update_window(self.window, |_, window, _| {
+            window
+                .try_find(id.to_owned())
+                .and_then(|found| found.label().map(String::from))
+        })
+        .unwrap()
+    }
+
+    fn pending(&self, cx: &mut TestAppContext) -> usize {
+        self.panel
+            .read_with(cx, |panel, cx| {
+                panel.read_active(cx, |grid| grid.set().edits().counts().total())
+            })
+            .unwrap()
+    }
+
+    fn transaction(&self, cx: &mut TestAppContext, id: &ProfileId) -> Option<TransactionState> {
+        cx.update(|cx| {
+            manager(cx)
+                .read(cx)
+                .transaction(id)
+                .map(|status| status.state)
+        })
+    }
+}
+
+fn manager(cx: &App) -> Entity<ConnectionManager> {
+    connections::manager(cx)
+}
+
+fn text(values: &[&str]) -> Vec<Option<String>> {
+    values
+        .iter()
+        .map(|value| (*value != "NULL").then(|| (*value).to_owned()))
+        .collect()
+}
+
+const SETUP: &str = "CREATE TABLE items (id int PRIMARY KEY, name text, tags text[], doc jsonb);
+    INSERT INTO items VALUES
+        (1, 'one', '{a}', '{\"n\": 1}'),
+        (2, 'two', NULL, NULL),
+        (3, 'three', '{c}', '[]')";
+
+const ITEMS: &str = "SELECT id::text, name, tags::text, doc::text FROM items ORDER BY id";
+
+#[gpui_kit::test]
+async fn rows_edited_from_the_keyboard_are_saved_in_one_transaction(cx: &mut TestAppContext) {
+    let db = Database::create();
+    let app = Harness::open(cx).await;
+    let (id, connection) = app.connect(cx, &db, db.profile("Shop")).await;
+    app.run(cx, &id, &connection, SETUP).await;
+    app.show(cx, &id, &connection, "SELECT * FROM items ORDER BY id")
+        .await;
+    assert_eq!(app.label(cx, "results-read-only"), None, "it can be edited");
+
+    // Row 1: a new name, NULL tags, and JSON typed as text.
+    app.press(cx, "right");
+    app.edit(cx, "uno");
+    app.press(cx, "right shift-delete right");
+    app.edit(cx, r#"{"n": [1, 2], "q": "it's"}"#);
+    // Row 2 goes.
+    app.press(cx, "down delete");
+    // A new row, with an array; its doc keeps the column's default (NULL).
+    app.press(cx, "alt-n");
+    app.edit(cx, "4");
+    app.press(cx, "right");
+    app.edit(cx, "four");
+    app.press(cx, "right");
+    app.edit(cx, r#"{x,"y z",NULL}"#);
+    assert_eq!(app.pending(cx), 3);
+
+    app.apply(cx).await;
+    assert_eq!(app.pending(cx), 0);
+    assert_eq!(app.label(cx, "results-error"), None);
+    assert_eq!(
+        db.rows(ITEMS),
+        [
+            text(&["1", "uno", "NULL", r#"{"n": [1, 2], "q": "it's"}"#]),
+            text(&["3", "three", "{c}", "[]"]),
+            text(&["4", "four", r#"{x,"y z",NULL}"#, "NULL"]),
+        ],
+        "another session sees the changes: they were committed"
+    );
+    assert_eq!(app.transaction(cx, &id), Some(TransactionState::Idle));
+    // The grid shows the rows as they now are.
+    let shown = app.panel.read_with(cx, |panel, cx| {
+        panel.read_active(cx, |grid| grid.set().fetched()).unwrap()
+    });
+    assert_eq!(shown, 3);
+}
+
+#[gpui_kit::test]
+async fn a_failing_change_rolls_back_to_the_savepoint_in_an_open_transaction(
+    cx: &mut TestAppContext,
+) {
+    let db = Database::create();
+    let app = Harness::open(cx).await;
+    let (id, connection) = app.connect(cx, &db, db.profile("Shop")).await;
+    app.run(cx, &id, &connection, SETUP).await;
+    app.run(cx, &id, &connection, "BEGIN").await;
+    app.show(
+        cx,
+        &id,
+        &connection,
+        "SELECT id, name FROM items ORDER BY id",
+    )
+    .await;
+    assert_eq!(
+        app.transaction(cx, &id),
+        Some(TransactionState::InTransaction)
+    );
+
+    // The new name of row 1 is fine; the new id of row 3 collides with row 2.
+    app.press(cx, "right");
+    app.edit(cx, "uno");
+    app.press(cx, "down down left");
+    app.edit(cx, "2");
+    app.apply(cx).await;
+    let error = app.label(cx, "results-error").unwrap();
+    assert!(
+        error.starts_with("Row 3 failed, nothing was saved: duplicate key value"),
+        "{error}"
+    );
+    assert_eq!(app.pending(cx), 2, "the changes stay, to be fixed");
+    // The user's transaction is still usable: only the changes were rolled back.
+    assert_eq!(
+        app.transaction(cx, &id),
+        Some(TransactionState::InTransaction)
+    );
+
+    // Fixed, they apply inside the open transaction, which no one else sees yet.
+    app.edit(cx, "30");
+    app.apply(cx).await;
+    assert_eq!(app.label(cx, "results-error"), None);
+    assert_eq!(
+        db.rows("SELECT id::text, name FROM items ORDER BY id"),
+        [
+            text(&["1", "one"]),
+            text(&["2", "two"]),
+            text(&["3", "three"])
+        ]
+    );
+    app.run(cx, &id, &connection, "COMMIT").await;
+    assert_eq!(
+        db.rows("SELECT id::text, name FROM items ORDER BY id"),
+        [
+            text(&["1", "uno"]),
+            text(&["2", "two"]),
+            text(&["30", "three"])
+        ]
+    );
+}
+
+#[gpui_kit::test]
+async fn results_of_a_view_say_why_they_cant_be_edited(cx: &mut TestAppContext) {
+    let db = Database::create();
+    let app = Harness::open(cx).await;
+    let (id, connection) = app.connect(cx, &db, db.profile("Shop")).await;
+    app.run(
+        cx,
+        &id,
+        &connection,
+        &format!("{SETUP}; CREATE VIEW item_names AS SELECT id, name FROM items"),
+    )
+    .await;
+    app.show(cx, &id, &connection, "SELECT name FROM items")
+        .await;
+    assert_eq!(
+        app.label(cx, "results-read-only").as_deref(),
+        Some("To edit public.items, select its key columns too: id.")
+    );
+    app.show(cx, &id, &connection, "SELECT * FROM item_names")
+        .await;
+    assert_eq!(
+        app.label(cx, "results-read-only").as_deref(),
+        Some("public.item_names is a view; only tables can be edited.")
+    );
+    app.press(cx, "delete");
+    assert_eq!(app.pending(cx), 0);
+}
+
+#[gpui_kit::test]
+async fn opening_a_tables_data_asks_before_discarding_changes_not_applied(cx: &mut TestAppContext) {
+    let db = Database::create();
+    let app = Harness::open(cx).await;
+    let (id, connection) = app.connect(cx, &db, db.profile("Shop")).await;
+    app.run(cx, &id, &connection, SETUP).await;
+    app.show(cx, &id, &connection, "SELECT * FROM items ORDER BY id")
+        .await;
+    app.press(cx, "right");
+    app.edit(cx, "uno");
+    assert_eq!(app.pending(cx), 1);
+
+    let open_data = |cx: &mut TestAppContext| {
+        let workspace = app.workspace.clone();
+        let id = id.clone();
+        cx.update_window(app.window, |_, window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.open_data(&id, "SELECT id, name FROM public.items", window, cx)
+            })
+        })
+        .unwrap();
+        app.render(cx);
+    };
+    let columns = |cx: &mut TestAppContext| {
+        app.panel.read_with(cx, |panel, cx| {
+            panel.read_active(cx, |grid| grid.set().columns().len())
+        })
+    };
+
+    // Canceling keeps the results and their change, and runs nothing.
+    open_data(cx);
+    assert_eq!(
+        cx.pending_prompt().map(|(message, _)| message).as_deref(),
+        Some("A row in the results has a change that was not applied.")
+    );
+    cx.simulate_prompt_answer("Cancel");
+    app.render(cx);
+    assert!(!app.panel.read_with(cx, |panel, _| panel.is_running()));
+    assert_eq!(app.pending(cx), 1);
+    assert_eq!(columns(cx), Some(4));
+
+    // Discarding the change shows the table's data in place of the results.
+    open_data(cx);
+    cx.simulate_prompt_answer("Discard changes");
+    app.wait_for(cx, |panel, cx| {
+        !panel.is_running() && panel.read_active(cx, |grid| grid.set().fetched()) == Some(3)
+    })
+    .await;
+    assert_eq!(columns(cx), Some(2));
+    assert_eq!(
+        app.panel
+            .read_with(cx, |panel, cx| panel.staged_changes(cx)),
+        0
+    );
+    assert_eq!(
+        db.rows(ITEMS)[0],
+        text(&["1", "one", "{a}", r#"{"n": 1}"#]),
+        "the change was never applied"
+    );
+
+    // With nothing to lose, the data opens again without a question.
+    open_data(cx);
+    assert!(!cx.has_pending_prompt());
+    app.wait_for(cx, |panel, _| !panel.is_running()).await;
+    assert_eq!(columns(cx), Some(2));
+}

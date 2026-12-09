@@ -36,7 +36,10 @@
 //! # }
 //! ```
 
+pub mod complete;
 pub mod connect;
+pub mod ddl;
+pub mod edit;
 mod error;
 mod execute;
 pub mod introspect;
@@ -44,19 +47,21 @@ pub mod lexer;
 mod operation;
 mod runtime;
 mod session;
+mod socket;
 pub mod sql;
 pub mod tls;
 pub mod value;
+mod wire;
 
 #[cfg(feature = "test-support")]
 pub mod test_support;
 
 pub use connect::{ChannelBinding, ConfigError, ConnectParams};
 pub use error::{ConnectError, ConnectProblem, LostReason, Notice, QueryError, ServerError};
-pub use execute::{Completion, Event, Execution, Failure, Outcome};
+pub use execute::{Completion, Event, ExecuteOptions, Execution, Failure, Outcome};
 pub use introspect::Introspector;
 pub use operation::{CancelHandle, Operation};
 pub use runtime::Runtime;
-pub use session::{Connection, Health, Session, SessionKind, TextRow};
+pub use session::{Connection, Health, Session, SessionKind, TextRow, TransactionWatch};
 pub use tls::{ChannelBindingProblem, Encryption, TlsError, Verification};
 pub use value::{Decoder, Format, RowDecoder, resolve_time_zone};

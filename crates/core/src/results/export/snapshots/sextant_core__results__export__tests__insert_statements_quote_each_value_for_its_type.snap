@@ -1,0 +1,9 @@
+---
+source: crates/core/src/results/export/tests.rs
+assertion_line: 302
+expression: "export(ExportFormat::Insert(InsertOptions\n{ table: \"public.\\\"All Types\\\"\".into(), batch_rows: 100, }))"
+---
+INSERT INTO public."All Types" ("bool", "int2", "int4", "int8", "numeric", "float4", "float8", "text", "bytea", "date", "time", "timetz", "timestamp", "timestamptz", "interval", "uuid", "json", "jsonb", "int_array", "text_matrix", "enum", "range", "multirange", "inet", "cidr", "macaddr", "macaddr8", "point") VALUES
+(TRUE, -32768, 42, 9223372036854775807, 12345678901234567890.000000001, 1.5, 1e+100, 'O''Brien, "Bob"
+line 2	tab|pipe;semi\back', '\xdead00ff', '2024-02-29', '12:34:56.789', '12:00:00+05:30', '2024-01-02 03:04:05.6', '2024-07-01 14:00:00+02', '1 year 2 mons 3 days 04:05:06', 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', '{"a": [1, 2], "b": null}', '{"k": "v''s"}', '{1,NULL,3}', '{{"a b","NULL"},{"q\"x",NULL}}', 'happy', '[1,10)', '{[1,3),[5,7)}', '192.168.0.1/24', '10.0.0.0/8', '08:00:2b:01:02:03', '08:00:2b:01:02:03:04:05', '(1,2)'),
+(NULL, 0, NULL, -9223372036854775808, 'NaN', 'NaN', '-0', '', '\x', 'infinity', NULL, NULL, '-infinity', '0044-03-15 14:00:00+02 BC', '-1 days', NULL, '"just a string"', '[]', '{}', '[0:1]={Infinity,-Infinity}', NULL, 'empty', '{}', NULL, NULL, NULL, NULL, '');

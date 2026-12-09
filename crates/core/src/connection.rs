@@ -252,6 +252,9 @@ pub struct ConnectionProfile {
     pub environment: Option<Environment>,
     /// Whether the connection refuses to change data.
     pub read_only: bool,
+    /// Whether the statements run on the connection are recorded in the query history. Turned
+    /// off, nothing run on it is kept, for example on production.
+    pub keep_history: bool,
     /// A color that overrides the environment's color.
     pub color: Option<ProfileColor>,
     /// Further libpq connection parameters, such as `application_name` or `connect_timeout`.
@@ -261,7 +264,8 @@ pub struct ConnectionProfile {
 
 impl ConnectionProfile {
     /// A profile with the given name and host, and defaults for everything else: port 5432,
-    /// libpq's default database and user, `sslmode=prefer`, a saved password, no environment.
+    /// libpq's default database and user, `sslmode=prefer`, a saved password, no environment,
+    /// and a query history.
     pub fn new(name: impl Into<String>, host: impl Into<String>) -> Self {
         Self {
             name: name.into(),
@@ -273,9 +277,16 @@ impl ConnectionProfile {
             tls: TlsSettings::default(),
             environment: None,
             read_only: false,
+            keep_history: true,
             color: None,
             options: BTreeMap::new(),
         }
+    }
+
+    /// Whether destructive statements on this connection need the user's confirmation: it is
+    /// tagged [`Environment::Production`].
+    pub fn is_protected(&self) -> bool {
+        self.environment == Some(Environment::Production)
     }
 
     /// Checks that the profile can be saved and used. Returns the first problem found.
@@ -345,6 +356,8 @@ mod tests {
         assert_eq!(profile.tls.mode, SslMode::Prefer);
         assert!(profile.save_password);
         assert!(!profile.read_only);
+        assert!(profile.keep_history);
+        assert!(!profile.is_protected());
         assert_eq!((profile.environment, profile.color), (None, None));
         assert!(profile.database.is_empty() && profile.user.is_empty());
         assert_eq!(profile.validate(), Ok(()));
@@ -433,6 +446,11 @@ mod tests {
             assert_eq!(ProfileColor::from_key(color.key()), Some(color));
         }
         assert_eq!(Environment::from_key("prod"), None);
+        let mut profile = ConnectionProfile::new("shop", "db.test");
+        for env in Environment::ALL {
+            profile.environment = Some(env);
+            assert_eq!(profile.is_protected(), env == Environment::Production);
+        }
         assert_eq!(ProfileColor::from_key("pink"), None);
     }
 

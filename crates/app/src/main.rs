@@ -39,6 +39,12 @@ fn main() {
                 Some(path) => sextant_ui::keymap::watch(path, cx),
                 None => tracing::warn!("no home directory: using the default shortcuts only"),
             }
+            // Read in the background: the window doesn't wait for it, and commands run before it
+            // is read stay first.
+            match sextant_ui::palette::default_state_path() {
+                Some(path) => sextant_ui::palette::load_recent(path, cx).detach(),
+                None => tracing::warn!("no home directory: recent commands are not remembered"),
+            }
 
             cx.on_window_closed(|cx, _| {
                 if cx.windows().is_empty() {
@@ -51,6 +57,14 @@ fn main() {
                 if let Some(loaded) = settings_loaded {
                     loaded.await;
                 }
+                // Its retention limits are settings, so the query history opens after them.
+                cx.update(|cx| match sextant_ui::queries::default_path() {
+                    Some(path) => sextant_ui::queries::open(path, cx).detach(),
+                    None => {
+                        tracing::warn!("no home directory: the query history is kept until quit");
+                        sextant_ui::queries::open_in_memory(cx).detach();
+                    }
+                });
                 let opened = cx.update(sextant_ui::open_main_window);
                 if let Err(err) = opened.await {
                     tracing::error!("failed to open the main window: {err:#}");

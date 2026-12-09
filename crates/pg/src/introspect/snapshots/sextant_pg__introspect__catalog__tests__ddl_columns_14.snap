@@ -1,0 +1,27 @@
+---
+source: crates/pg/src/introspect/catalog.rs
+expression: "Catalog::new(version).sql(Query::DdlColumns)"
+---
+SELECT a.attname::text, format_type(a.atttypid, a.atttypmod), a.attnotnull,
+       NULL::text,
+       pg_get_expr(d.adbin, d.adrelid),
+       EXISTS (
+           SELECT 1
+           FROM pg_depend uses
+           JOIN pg_depend owned
+             ON owned.classid = 'pg_class'::regclass AND owned.objid = uses.refobjid
+            AND owned.refclassid = 'pg_class'::regclass AND owned.refobjid = a.attrelid
+            AND owned.deptype = 'a'
+           WHERE uses.classid = 'pg_attrdef'::regclass AND uses.objid = d.oid
+             AND uses.refclassid = 'pg_class'::regclass),
+       a.attgenerated::text, coll_ns.nspname::text, coll.collname::text,
+       col_description(a.attrelid, a.attnum)
+FROM pg_attribute a
+JOIN pg_type t ON t.oid = a.atttypid
+LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
+LEFT JOIN pg_collation coll ON coll.oid = a.attcollation AND a.attcollation <> t.typcollation
+LEFT JOIN pg_namespace coll_ns ON coll_ns.oid = coll.collnamespace
+WHERE a.attrelid = $1
+  AND a.attnum > 0
+  AND NOT a.attisdropped
+ORDER BY a.attnum

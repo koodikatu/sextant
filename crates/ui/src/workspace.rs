@@ -33,25 +33,39 @@ use gpui_kit::{
     Stateful, Subscription, Task, TestSupportExt as _, WeakEntity, Window, actions, div,
     prelude::*,
 };
+use jiff::tz::TimeZone;
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use sextant_core::APP_NAME;
 use sextant_core::connection::ProfileId;
+use sextant_core::transaction::TransactionState;
 
 pub use area::Area;
 pub use resize_mode::{RESIZE_MODE_TIMEOUT, ResizeModeKey};
 pub use tabs::TabSet;
 
 use crate::commands::{self, CommandSpec};
+use crate::connections::ConnectionTabEvent;
 use crate::connections::{
     self, ConnectionFailure, ConnectionList, ConnectionManager, ConnectionTab, ManagerEvent,
     SessionState,
 };
+use crate::keymap::{OpenKeyboardShortcuts, ShortcutsView};
 use crate::palette::CommandPalette;
-use crate::results::ResultsPanel;
+use crate::queries::{
+    ClearQueryHistory, QueryHistoryView, QuerySearch, SavedQueriesView, SearchQueries,
+    ShowQueryHistory, ShowSavedQueries,
+};
+use crate::results::editing::EditBackend;
+use crate::results::{CancelExport, ExportResults, ResultsPanel, ScriptEvents};
+use crate::schema_browser::go_to::{self, GoToObject as GoToObjectDialog, Target};
+use crate::schema_browser::{GoToObject, SchemaBrowser};
 use crate::settings::{self, OpenSettings, SettingsView};
-use crate::sql_editor::{NewSqlEditor, OpenSqlFile};
+use crate::sql_editor::{NewSqlEditor, OpenSqlFile, SqlEditor};
 use crate::theme::{ActiveTokens as _, scale};
+use crate::transactions::{self, Attention, Closing, Commit, Rollback, ToggleAutoCommit};
+use sextant_pg::sql::Script;
 
 /// The key context of the workspace. Its bindings apply wherever focus is in the main window.
 pub const KEY_CONTEXT: &str = "Workspace";
@@ -263,6 +277,18 @@ pub enum AfterDiscard {
     Quit,
 }
 
+/// What to do with results whose row changes were not applied, when new results would replace
+/// them ([`Workspace::ask_before_replacing_results`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReplaceResults {
+    /// Show the new results. There were no changes, or the user chose to lose them.
+    Replace,
+    /// Keep the results: the user reviews the changes, whose review is open.
+    Review,
+    /// Keep the results and their changes.
+    Keep,
+}
+
 /// Reads the saved connection a tab works on.
 type ConnectionOf = Box<dyn Fn(&App) -> Option<ProfileId>>;
 
@@ -292,13 +318,25 @@ pub struct Workspace {
     palette: Option<WeakEntity<CommandPalette>>,
     /// The settings view, while its tab is open.
     settings_view: Option<WeakEntity<SettingsView>>,
+    /// The keyboard shortcuts view, while its tab is open.
+    shortcuts_view: Option<WeakEntity<ShortcutsView>>,
     /// The sizes the panels start with: the ones saved in the settings.
     initial_sidebar_width: Pixels,
     initial_results_height: Pixels,
     /// The saved connections, in the sidebar.
     connection_list: Entity<ConnectionList>,
-    /// The tab of each opened connection, while it is open.
-    connection_tabs: HashMap<ProfileId, WeakEntity<ConnectionTab>>,
+    /// The tab of each opened connection, while it is open, and the subscription to its events.
+    connection_tabs: HashMap<ProfileId, (WeakEntity<ConnectionTab>, Subscription)>,
+    /// "Go to object", while it is open.
+    go_to: Option<WeakEntity<GoToObjectDialog>>,
+    /// The SQL editor that had focus last: queries chosen in the history go there.
+    last_editor: Option<WeakEntity<SqlEditor>>,
+    /// "Search queries", while it is open.
+    query_search: Option<WeakEntity<QuerySearch>>,
+    /// The query history view, while its tab is open.
+    history_view: Option<WeakEntity<QueryHistoryView>>,
+    /// The saved queries view, while its tab is open.
+    saved_view: Option<WeakEntity<SavedQueriesView>>,
     _subscriptions: Vec<Subscription>,
     _resize_mode_keys: Subscription,
 }
@@ -340,6 +378,7 @@ impl Workspace {
                 .update(cx, |this, cx| {
                     let unsaved = this.dirty_tab_count(cx);
                     !this.confirm_discard(unsaved, AfterDiscard::CloseWindow, window, cx)
+                        && this.request_close_window(window, cx)
                 })
                 .unwrap_or(true)
         });
@@ -378,10 +417,16 @@ impl Workspace {
             resize_mode: None,
             palette: None,
             settings_view: None,
+            shortcuts_view: None,
             initial_sidebar_width: panel_pixels(saved.sidebar_width),
             initial_results_height: panel_pixels(saved.results_height),
             connection_list: cx.new(|cx| ConnectionList::new(window, cx)),
             connection_tabs: HashMap::new(),
+            go_to: None,
+            last_editor: None,
+            query_search: None,
+            history_view: None,
+            saved_view: None,
             _subscriptions: subscriptions,
             _resize_mode_keys: resize_mode_keys,
         };
@@ -442,6 +487,88 @@ impl Workspace {
     /// The results panel, which shows what a script returns.
     pub fn results(&self) -> &Entity<ResultsPanel> {
         &self.results
+    }
+
+    /// Shows the results of a script in the results panel, in place of what it showed, and
+    /// shows the panel if it is hidden. Focus stays where it is, so typing goes on in the
+    /// editor that ran the script. Returns the panel.
+    pub fn show_results(
+        &mut self,
+        events: impl ScriptEvents,
+        time_zone: TimeZone,
+        edits: Option<Rc<dyn EditBackend>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> WeakEntity<ResultsPanel> {
+        self.results_visible = true;
+        self.results.update(cx, |panel, cx| {
+            panel.show_editable(events, time_zone, edits, window, cx)
+        });
+        cx.notify();
+        self.results.downgrade()
+    }
+
+    /// Calls `then` with [`ReplaceResults::Replace`] if the results panel may show new
+    /// results: when no row in the results it shows has changes that were not applied.
+    /// Otherwise asks first, and calls `then` with the answer: replace them and lose the
+    /// changes, review the changes (which opens their review in the results panel), or keep
+    /// them. Enter reviews, Escape keeps them.
+    ///
+    /// `then` never runs before this returns, so the caller may update what `then` updates.
+    pub fn ask_before_replacing_results(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        then: impl FnOnce(ReplaceResults, &mut Window, &mut App) + 'static,
+    ) {
+        let staged = self.results.read(cx).staged_changes(cx);
+        if staged == 0 {
+            window.defer(cx, move |window, cx| {
+                then(ReplaceResults::Replace, window, cx)
+            });
+            return;
+        }
+        let answers = [
+            PromptButton::ok(crate::t!(cx, "workspace-replace-results-review")),
+            PromptButton::new(crate::t!(cx, "workspace-replace-results-discard")),
+            PromptButton::cancel(crate::t!(cx, "workspace-prompt-cancel")),
+        ];
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            &crate::t!(cx, "workspace-replace-results-prompt", count = staged),
+            Some(&crate::t!(cx, "workspace-replace-results-detail")),
+            &answers,
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            let answer = match answer.await {
+                Ok(0) => ReplaceResults::Review,
+                Ok(1) => ReplaceResults::Replace,
+                _ => ReplaceResults::Keep,
+            };
+            if answer == ReplaceResults::Review {
+                this.update_in(cx, |this, window, cx| {
+                    this.focus_area(Area::Results, window, cx);
+                    this.results
+                        .update(cx, |panel, cx| panel.review_staged_changes(window, cx));
+                })
+                .ok();
+            }
+            cx.update(|window, cx| then(answer, window, cx)).ok();
+        })
+        .detach();
+    }
+
+    /// Opens the export dialog for the result shown, and shows the results panel, where the
+    /// export's progress shows.
+    pub fn export_results(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let opened = self
+            .results
+            .update(cx, |results, cx| results.open_export(window, cx));
+        if opened.is_some() && !self.results_visible {
+            self.results_visible = true;
+            cx.notify();
+        }
     }
 
     /// The command palette, while it is open or closing.
@@ -635,6 +762,24 @@ impl Workspace {
         self.settings_view.as_ref().and_then(WeakEntity::upgrade)
     }
 
+    /// Opens the keyboard shortcuts view in a tab, or activates its tab if it is already open.
+    pub fn open_shortcuts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let view = match self.shortcuts_view() {
+            Some(view) => view,
+            None => {
+                let view = cx.new(|cx| ShortcutsView::new(window, cx));
+                self.shortcuts_view = Some(view.downgrade());
+                view
+            }
+        };
+        self.open_tab(view, window, cx);
+    }
+
+    /// The keyboard shortcuts view, while its tab is open.
+    pub fn shortcuts_view(&self) -> Option<Entity<ShortcutsView>> {
+        self.shortcuts_view.as_ref().and_then(WeakEntity::upgrade)
+    }
+
     /// Whether resize mode is on: plain arrow keys resize the panels until `escape`, `enter`,
     /// any other key, or [`RESIZE_MODE_TIMEOUT`] without a key ends it.
     pub fn resize_mode_active(&self) -> bool {
@@ -780,7 +925,8 @@ impl Workspace {
             return;
         };
         if !(tab.dirty)(cx) {
-            self.discard_tab(index, window, cx);
+            let entity = tab.id;
+            self.discard_after_transaction(entity, window, cx);
             return;
         }
         let id = tab.id;
@@ -820,9 +966,7 @@ impl Workspace {
                 return;
             }
             this.update_in(cx, |this, window, cx| {
-                if let Some(index) = this.tabs.position(|tab| tab.id == id) {
-                    this.discard_tab(index, window, cx);
-                }
+                this.discard_after_transaction(id, window, cx)
             })
             .ok();
         })
@@ -847,6 +991,95 @@ impl Workspace {
     pub fn close_active_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(index) = self.tabs.active_index() {
             self.close_tab(index, window, cx);
+        }
+    }
+
+    /// Discards the tab `entity`, once its connection allows: when it is the last tab of a
+    /// connection whose transaction is open, a warning asks first, and confirming rolls the
+    /// transaction back. Asked after unsaved changes, so cancelling either loses nothing.
+    fn discard_after_transaction(
+        &mut self,
+        entity: EntityId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(index) = self.tabs.position(|tab| tab.id == entity) else {
+            return;
+        };
+        let connection = self.tabs.get(index).and_then(|tab| (tab.connection)(cx));
+        let Some(id) = connection else {
+            self.discard_tab(index, window, cx);
+            return;
+        };
+        let shared = self
+            .tabs
+            .iter()
+            .any(|other| other.id != entity && (other.connection)(cx).as_ref() == Some(&id));
+        let open = connections::manager(cx)
+            .read(cx)
+            .transaction(&id)
+            .is_some_and(connections::TransactionStatus::is_open);
+        if shared || !open {
+            self.discard_tab(index, window, cx);
+            return;
+        }
+        let this = cx.weak_entity();
+        transactions::confirm_closing(&id, Closing::LastTab, window, cx, move |window, cx| {
+            this.update(cx, |this, cx| {
+                // The tab may have moved while the warning was open.
+                if let Some(index) = this.tabs.position(|tab| tab.id == entity) {
+                    this.discard_tab(index, window, cx);
+                }
+            })
+            .ok();
+        });
+    }
+
+    /// Closes the window as the user asked: while a connection shown in it has an open
+    /// transaction, a warning asks first, and confirming rolls it back. Returns whether the
+    /// window may close now.
+    pub fn request_close_window(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let manager = connections::manager(cx);
+        let open = self.tabs.iter().find_map(|tab| {
+            let id = (tab.connection)(cx)?;
+            manager
+                .read(cx)
+                .transaction(&id)
+                .is_some_and(connections::TransactionStatus::is_open)
+                .then_some(id)
+        });
+        let Some(id) = open else {
+            return true;
+        };
+        let this = cx.weak_entity();
+        transactions::confirm_closing(&id, Closing::Window, window, cx, move |window, cx| {
+            // Another connection may still have one open: ask again, then close.
+            let close = this
+                .update(cx, |this, cx| this.request_close_window(window, cx))
+                .unwrap_or(true);
+            if close {
+                window.remove_window();
+            }
+        });
+        false
+    }
+
+    /// Commits or rolls back the open transaction of the active tab's connection.
+    fn end_transaction(
+        &mut self,
+        ending: connections::Ending,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(id) = self.active_connection(cx) {
+            transactions::end(&id, ending, window, cx);
+        }
+    }
+
+    /// Turns auto-commit on or off for the active tab's connection.
+    fn toggle_auto_commit(&mut self, cx: &mut Context<Self>) {
+        if let Some(id) = self.active_connection(cx) {
+            transactions::toggle_auto_commit(&id, cx);
         }
     }
 
@@ -878,13 +1111,18 @@ impl Workspace {
             &answers,
             cx,
         );
-        cx.spawn_in(window, async move |_, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             if answer.await != Ok(0) {
                 return;
             }
             match then {
                 AfterDiscard::CloseWindow => {
-                    cx.update(|window, _| window.remove_window()).ok();
+                    this.update_in(cx, |this, window, cx| {
+                        if this.request_close_window(window, cx) {
+                            window.remove_window();
+                        }
+                    })
+                    .ok();
                 }
                 AfterDiscard::Quit => {
                     cx.update(|_, cx| cx.quit()).ok();
@@ -898,7 +1136,9 @@ impl Workspace {
     /// Closes the window, asking first if tabs have unsaved changes.
     pub fn close_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let unsaved = self.dirty_tab_count(cx);
-        if !self.confirm_discard(unsaved, AfterDiscard::CloseWindow, window, cx) {
+        if !self.confirm_discard(unsaved, AfterDiscard::CloseWindow, window, cx)
+            && self.request_close_window(window, cx)
+        {
             window.remove_window();
         }
     }
@@ -934,7 +1174,9 @@ impl Workspace {
 
     /// The tab of the connection `id`, while it is open.
     pub fn connection_tab(&self, id: &ProfileId) -> Option<Entity<ConnectionTab>> {
-        self.connection_tabs.get(id).and_then(WeakEntity::upgrade)
+        self.connection_tabs
+            .get(id)
+            .and_then(|(tab, _)| tab.upgrade())
     }
 
     /// Opens the tab of the connection `id`, or activates it if it is open.
@@ -948,7 +1190,8 @@ impl Workspace {
             Some(tab) => tab,
             None => {
                 let tab = cx.new(|cx| ConnectionTab::new(id.clone(), cx));
-                self.connection_tabs.insert(id, tab.downgrade());
+                let events = cx.subscribe_in(&tab, window, Self::on_connection_tab_event);
+                self.connection_tabs.insert(id, (tab.downgrade(), events));
                 tab
             }
         };
@@ -965,8 +1208,15 @@ impl Workspace {
         let here =
             |origin: &Option<gpui_kit::AnyWindowHandle>| *origin == Some(window.window_handle());
         match event {
+            // An editor that runs a statement opens its connection itself, and keeps focus:
+            // the connection's tab doesn't open over it.
             ManagerEvent::Opened { id, origin } if here(origin) => {
-                self.open_connection_tab(id.clone(), window, cx);
+                let waiting = self
+                    .tabs_of::<SqlEditor>()
+                    .any(|editor| editor.read(cx).is_waiting_for(id));
+                if !waiting {
+                    self.open_connection_tab(id.clone(), window, cx);
+                }
             }
             ManagerEvent::PasswordNeeded { id, origin } if here(origin) => {
                 connections::open_password_prompt(id.clone(), window, cx);
@@ -981,7 +1231,11 @@ impl Workspace {
                 show_connection_failure(&profile, &failure, window, cx);
             }
             ManagerEvent::Deleted(id) => {
-                if let Some(tab) = self.connection_tabs.remove(id).and_then(|t| t.upgrade()) {
+                if let Some(tab) = self
+                    .connection_tabs
+                    .remove(id)
+                    .and_then(|(tab, _)| tab.upgrade())
+                {
                     let entity = tab.entity_id();
                     if let Some(index) = self.tabs.position(|open| open.id == entity) {
                         self.close_tab(index, window, cx);
@@ -989,6 +1243,200 @@ impl Workspace {
                 }
             }
             _ => {}
+        }
+    }
+}
+
+impl Workspace {
+    fn on_connection_tab_event(
+        &mut self,
+        _: &Entity<ConnectionTab>,
+        event: &ConnectionTabEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            ConnectionTabEvent::OpenData { profile, sql, .. } => {
+                self.open_data(profile, sql, window, cx)
+            }
+        }
+    }
+
+    /// Shows the rows of a table or view of the connection `profile`: runs `sql` on the
+    /// connection's SQL session, in the results panel, and moves the focus there. When the
+    /// results shown have row changes that were not applied, asks first
+    /// ([`Workspace::ask_before_replacing_results`]). Does nothing if the connection has closed
+    /// in the meantime.
+    pub fn open_data(
+        &mut self,
+        profile: &ProfileId,
+        sql: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if connections::manager(cx)
+            .read(cx)
+            .connection(profile)
+            .is_none()
+        {
+            return;
+        }
+        let this = cx.weak_entity();
+        let profile = profile.clone();
+        let sql = sql.to_owned();
+        self.ask_before_replacing_results(window, cx, move |answer, window, cx| {
+            if answer == ReplaceResults::Replace {
+                this.update(cx, |this, cx| this.show_data(&profile, &sql, window, cx))
+                    .ok();
+            }
+        });
+    }
+
+    /// Runs `sql` on the SQL session of `profile` in the results panel, in place of what it
+    /// shows, and moves the focus there.
+    fn show_data(
+        &mut self,
+        profile: &ProfileId,
+        sql: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(connection) = connections::manager(cx).read(cx).connection(profile) else {
+            return;
+        };
+        let session = connection.user().clone();
+        self.results.update(cx, |results, cx| {
+            results.run(&session, Script::new(sql), window, cx)
+        });
+        self.focus_area(Area::Results, window, cx);
+    }
+
+    /// The schema browsers of the open connections, with each connection's name, in the order
+    /// of the saved connections.
+    pub fn schema_browsers(&self, cx: &App) -> Vec<(SharedString, Entity<SchemaBrowser>)> {
+        let manager = connections::manager(cx);
+        let manager = manager.read(cx);
+        manager
+            .profiles()
+            .iter()
+            .filter_map(|saved| {
+                let tab = self.connection_tab(&saved.id)?;
+                let browser = tab.read(cx).browser()?.clone();
+                Some((SharedString::from(saved.profile.name.clone()), browser))
+            })
+            .collect()
+    }
+
+    /// Remembers `editor` as the SQL editor worked in last.
+    pub(crate) fn remember_editor(&mut self, editor: WeakEntity<SqlEditor>) {
+        self.last_editor = Some(editor);
+    }
+
+    /// The SQL editor worked in last, if its tab is still open; else the active tab when it is an
+    /// editor, else the last editor opened.
+    pub fn last_editor(&self) -> Option<Entity<SqlEditor>> {
+        let open: Vec<Entity<SqlEditor>> = self.tabs_of::<SqlEditor>().collect();
+        let remembered = self
+            .last_editor
+            .as_ref()
+            .and_then(WeakEntity::upgrade)
+            .filter(|editor| open.contains(editor));
+        let active = self
+            .tabs
+            .active()
+            .and_then(|tab| open.iter().find(|editor| editor.entity_id() == tab.id))
+            .cloned();
+        remembered.or(active).or_else(|| open.last().cloned())
+    }
+
+    /// "Search queries", while it is open.
+    pub fn query_search(&self) -> Option<Entity<QuerySearch>> {
+        self.query_search.as_ref().and_then(WeakEntity::upgrade)
+    }
+
+    /// Opens "Search queries" over the saved queries and the history. Choosing one puts it into
+    /// the editor worked in last.
+    pub fn open_query_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.end_resize_mode(cx);
+        let workspace = cx.weak_entity();
+        let dialog = crate::queries::search::open(workspace, window, cx);
+        self.query_search = Some(dialog.downgrade());
+    }
+
+    /// Opens the query history in a tab, or activates its tab if it is already open.
+    pub fn open_query_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let view = match self.history_view() {
+            Some(view) => view,
+            None => {
+                let workspace = cx.weak_entity();
+                let view = cx.new(|cx| QueryHistoryView::new(workspace, window, cx));
+                self.history_view = Some(view.downgrade());
+                view
+            }
+        };
+        self.open_tab(view, window, cx);
+    }
+
+    /// The query history view, while its tab is open.
+    pub fn history_view(&self) -> Option<Entity<QueryHistoryView>> {
+        self.history_view.as_ref().and_then(WeakEntity::upgrade)
+    }
+
+    /// Opens the saved queries in a tab, or activates its tab if it is already open.
+    pub fn open_saved_queries(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let view = match self.saved_view() {
+            Some(view) => view,
+            None => {
+                let workspace = cx.weak_entity();
+                let view = cx.new(|cx| SavedQueriesView::new(workspace, window, cx));
+                self.saved_view = Some(view.downgrade());
+                view
+            }
+        };
+        self.open_tab(view, window, cx);
+    }
+
+    /// The saved queries view, while its tab is open.
+    pub fn saved_view(&self) -> Option<Entity<SavedQueriesView>> {
+        self.saved_view.as_ref().and_then(WeakEntity::upgrade)
+    }
+
+    /// "Go to object", while it is open.
+    pub fn go_to_dialog(&self) -> Option<Entity<GoToObjectDialog>> {
+        self.go_to.as_ref().and_then(WeakEntity::upgrade)
+    }
+
+    /// Opens "go to object" over the objects of every open connection. Choosing one shows it in
+    /// its connection's tab.
+    pub fn open_go_to(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.end_resize_mode(cx);
+        let browsers = self.schema_browsers(cx);
+        let workspace = cx.weak_entity();
+        let dialog = go_to::open(
+            browsers,
+            move |target: &Target, window, cx| {
+                let target = target.clone();
+                workspace
+                    .update(cx, |this, cx| this.show_object(&target, window, cx))
+                    .ok();
+            },
+            window,
+            cx,
+        );
+        self.go_to = Some(dialog.downgrade());
+    }
+
+    /// Shows an object in its connection's tab: activates the tab, reveals the object in the
+    /// schema tree and focuses it.
+    pub fn show_object(&mut self, target: &Target, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.connection_tab(&target.profile) else {
+            return;
+        };
+        self.open_tab(tab.clone(), window, cx);
+        if let Some(browser) = tab.read(cx).browser().cloned() {
+            browser.update(cx, |browser, cx| {
+                browser.reveal(target.kind, target.oid, window, cx)
+            });
         }
     }
 }
@@ -1070,6 +1518,13 @@ impl Render for Workspace {
                 this.focus_area(Area::Results, window, cx)
             }))
             .on_action(
+                cx.listener(|this, _: &ExportResults, window, cx| this.export_results(window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &CancelExport, _, cx| {
+                this.results
+                    .update(cx, |results, cx| results.cancel_export(cx));
+            }))
+            .on_action(
                 cx.listener(|this, _: &FocusNextArea, window, cx| {
                     this.cycle_focus(true, window, cx)
                 }),
@@ -1120,12 +1575,37 @@ impl Render for Workspace {
             .on_action(cx.listener(|_, _: &OpenSqlFile, window, cx| {
                 crate::sql_editor::open_files(window, cx)
             }))
+            .on_action(cx.listener(|this, _: &Commit, window, cx| {
+                this.end_transaction(connections::Ending::Commit, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &Rollback, window, cx| {
+                this.end_transaction(connections::Ending::Rollback, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ToggleAutoCommit, _, cx| this.toggle_auto_commit(cx)))
             .on_action(|_: &NewConnection, window, cx| {
                 connections::open_editor(None, window, cx);
             })
             .on_action(
                 cx.listener(|this, _: &OpenSettings, window, cx| this.open_settings(window, cx)),
             )
+            .on_action(cx.listener(|this, _: &GoToObject, window, cx| this.open_go_to(window, cx)))
+            .on_action(
+                cx.listener(|this, _: &SearchQueries, window, cx| {
+                    this.open_query_search(window, cx)
+                }),
+            )
+            .on_action(cx.listener(|this, _: &ShowQueryHistory, window, cx| {
+                this.open_query_history(window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ShowSavedQueries, window, cx| {
+                this.open_saved_queries(window, cx)
+            }))
+            .on_action(cx.listener(|_, _: &ClearQueryHistory, window, cx| {
+                crate::queries::history_view::confirm_clear(None, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &OpenKeyboardShortcuts, window, cx| {
+                this.open_shortcuts(window, cx)
+            }))
             .on_action(cx.listener(|this, _: &OpenCommandPalette, window, cx| {
                 // The palette's list moves with the arrows: they must not resize behind it.
                 this.end_resize_mode(cx);
@@ -1424,6 +1904,12 @@ impl Workspace {
             words.push(crate::t!(cx, "connection-tag-read-only").to_string());
         }
         words.push(state.to_string());
+        let transaction = manager
+            .transaction(&id)
+            .map(|status| (*status, transactions::describe(status, cx)));
+        if let Some((_, (text, _))) = &transaction {
+            words.push(text.to_string());
+        }
         let label = words.join(", ");
         let bar = if production {
             bar.bg(tokens.env_prod)
@@ -1468,7 +1954,72 @@ impl Workspace {
                 ))
             })
             .child(div().flex_1())
+            .children(transaction.map(|(status, (text, attention))| {
+                self.render_transaction(status, text, attention, production, cx)
+            }))
             .child(state)
+    }
+
+    /// The transaction state of the active tab's connection, with Commit and Roll back while
+    /// a transaction is open. A dot in the warning color marks an open transaction, in the
+    /// danger color a failed one.
+    fn render_transaction(
+        &self,
+        status: connections::TransactionStatus,
+        text: SharedString,
+        attention: Attention,
+        production: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let tokens = *cx.tokens();
+        let dot = match (attention, production) {
+            (Attention::None, _) => None,
+            (_, true) => Some(tokens.status_danger_contrast),
+            (Attention::Open, false) => Some(tokens.status_warning),
+            (Attention::Failed, false) => Some(tokens.status_danger),
+        };
+        let idle = status.ending.is_none();
+        h_flex()
+            .gap(scale::SPACE_XS)
+            .children(dot.map(|color| {
+                div()
+                    .size(scale::SPACE_SM)
+                    .rounded(scale::RADIUS_SM)
+                    .bg(color)
+            }))
+            .child(
+                div()
+                    .id("workspace-status-transaction")
+                    .test_support()
+                    .aria_label(text.clone())
+                    .child(text),
+            )
+            .when(status.is_open() && idle, |row| {
+                // A failed transaction can only be rolled back: COMMIT would roll it back too,
+                // which would mislead.
+                row.when(status.state != TransactionState::Failed, |row| {
+                    row.child(
+                        Button::new("workspace-status-commit")
+                            .ghost()
+                            .xsmall()
+                            .label(crate::t!(cx, "transaction-commit"))
+                            .tab_stop(false)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.end_transaction(connections::Ending::Commit, window, cx)
+                            })),
+                    )
+                })
+                .child(
+                    Button::new("workspace-status-rollback")
+                        .ghost()
+                        .xsmall()
+                        .label(crate::t!(cx, "transaction-rollback"))
+                        .tab_stop(false)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.end_transaction(connections::Ending::Rollback, window, cx)
+                        })),
+                )
+            })
     }
 
     /// The hint shown while resize mode is on, centered at the bottom of the window: which keys

@@ -1,6 +1,7 @@
 //! Turning catalog rows into the schema model. The column order matches the queries in
 //! [`super::catalog`].
 
+use sextant_core::edit::{RelationKind, UniqueKey};
 use sextant_core::schema::{
     Column, Constraint, ConstraintKind, DataType, Database, Domain, ForeignKey, Function,
     FunctionKind, Generated, GeneratedKind, Identity, Index, MatchType, MaterializedView, ObjectId,
@@ -219,6 +220,28 @@ pub(crate) fn index(row: &Row, table: Oid) -> Result<Index, LoadError> {
         predicate: row.try_get(9)?,
         definition: row.try_get(10)?,
         comment: row.try_get(11)?,
+    })
+}
+
+/// The kind, schema and name of a relation, from [`super::catalog::Query::EditRelation`].
+pub(crate) fn edit_relation(row: &Row) -> Result<(RelationKind, String, String), LoadError> {
+    let kind = match row.try_get::<_, String>(0)?.as_str() {
+        "r" => RelationKind::Table,
+        "p" => RelationKind::PartitionedTable,
+        "v" => RelationKind::View,
+        "m" => RelationKind::MaterializedView,
+        "f" => RelationKind::ForeignTable,
+        _ => RelationKind::Other,
+    };
+    Ok((kind, row.try_get(1)?, row.try_get(2)?))
+}
+
+/// A unique key, from [`super::catalog::Query::EditKeys`].
+pub(crate) fn edit_key(row: &Row) -> Result<UniqueKey, LoadError> {
+    Ok(UniqueKey {
+        name: row.try_get(0)?,
+        primary: row.try_get(1)?,
+        columns: row.try_get(2)?,
     })
 }
 

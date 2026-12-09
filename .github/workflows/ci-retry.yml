@@ -1,0 +1,38 @@
+name: CI retry
+
+# When GitHub never gives a CI job a runner (it happens to macOS arm64 jobs when GitHub is short of
+# them), the job is cancelled after about 15 minutes and `CI passed` fails. This workflow re-runs
+# the failed jobs of such a run, at most twice, and only when nothing else failed. See
+# scripts/ci-retry.sh for the rules and CONTRIBUTING.md ("When a job never gets a runner").
+#
+# `workflow_run` runs the workflow file and scripts of the default branch, with this repository's
+# token, also for runs from forks. It never checks out or runs code from the pull request: it only
+# reads the run through the API and asks GitHub to re-run it.
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  retry:
+    name: re-run jobs that never got a runner
+    # A failed merge-group run has already removed the PR from the queue; a re-run cannot help.
+    if: >-
+      github.event.workflow_run.conclusion == 'failure' &&
+      github.event.workflow_run.event != 'merge_group'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read # check out the default branch for the script
+      actions: write # read the run's jobs and re-run its failed jobs
+      checks: read # read GitHub's annotation on a job that never started
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Re-run the failed jobs if no job got a runner and nothing else failed
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+        run: ./scripts/ci-retry.sh run "$RUN_ID"

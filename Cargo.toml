@@ -1,6 +1,8 @@
 [workspace]
 resolver = "3"
 members = ["crates/*", "xtask"]
+# Patched third-party crates are dependencies, not members: see third_party/README.md.
+exclude = ["third_party"]
 
 [workspace.package]
 version = "0.1.0"
@@ -27,6 +29,9 @@ sys-locale = "0.3"
 unic-langid = "0.9"
 
 anyhow = "1"
+# The buffer type the driver's `ToSql` writes parameters into, for parameters sent in text
+# format (`sextant-pg`). Already in the tree through tokio-postgres.
+bytes = "1"
 # Shortest round-trip digits of floats, with the same algorithm (Ryu) and tie-breaking as
 # PostgreSQL's own float output.
 ryu = "1"
@@ -38,12 +43,21 @@ jiff = { version = "1.1", default-features = false, features = ["std"] }
 # Already in the tree through tokio-postgres.
 futures-util = { version = "0.3", default-features = false, features = ["sink"] }
 serde_json = "1"
+# A one-shot channel: autocompletion waits for the schema cache to load what it needs
+# (`sextant-ui`). Already in the tree through tokio-postgres and gpui.
+futures-channel = { version = "0.3", default-features = false, features = ["alloc"] }
+# The completion items of gpui-kit's editor are LSP types; gpui-kit doesn't re-export them.
+# Already in the tree through gpui-kit, at this version.
+lsp-types = "0.97"
 thiserror = "2"
 tokio = { version = "1", features = ["rt"] }
 tokio-postgres = "0.7"
 # Hashes for SCRAM channel binding (`sextant-pg`), independent of the TLS crypto provider. Already
 # in the tree through tokio-postgres.
 sha2 = "0.11"
+# TCP keepalives on the sockets Sextant opens to servers (`sextant-pg`, ADR 0015). Already in the
+# tree through tokio and tokio-postgres.
+socket2 = { version = "0.6", features = ["all"] }
 
 # TLS for PostgreSQL connections (`sextant-pg`). rustls with the aws-lc-rs provider, for
 # post-quantum key exchange (ADR 0012). AWS-LC is built from source with the C compiler; no
@@ -70,6 +84,9 @@ criterion = { version = "0.8", default-features = false, features = ["cargo_benc
 # Test certificates for the TLS-enabled PostgreSQL test server (`sextant-pg`'s `test-support`).
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem", "crypto"] }
 tempfile = "3"
+# The query history and saved queries database (`sextant-store`, ADR 0020). `bundled` builds
+# SQLite from source with the C compiler, so every platform gets the same, current SQLite.
+rusqlite = { version = "0.43", default-features = false, features = ["bundled", "cache"] }
 
 # Reads the bundled fonts' tables in tests. Already in the tree through gpui's font stack.
 skrifa = "0.44"
@@ -87,6 +104,10 @@ unimplemented = "deny"
 dbg_macro = "deny"
 print_stdout = "deny"
 print_stderr = "deny"
+
+# Patched third-party crates (third_party/README.md).
+[patch.crates-io]
+tokio-postgres = { path = "third_party/tokio-postgres" }
 
 # Debug builds (the dev and test profiles) keep full debug info only for the workspace's own
 # crates. Dependencies get line tables only: backtraces still show the file and line of every

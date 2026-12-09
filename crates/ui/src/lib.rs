@@ -8,10 +8,14 @@ pub mod fonts;
 pub mod i18n;
 pub mod keymap;
 pub mod palette;
+pub mod queries;
 pub mod results;
+pub mod safety;
+pub mod schema_browser;
 pub mod settings;
 pub mod sql_editor;
 pub mod theme;
+pub mod transactions;
 pub mod workspace;
 
 use gpui_kit::{
@@ -56,7 +60,10 @@ pub fn init(cx: &mut App) {
     results::init(cx);
     workspace::init(cx);
     connections::init(cx);
+    transactions::init(cx);
+    schema_browser::init(cx);
     sql_editor::init(cx);
+    queries::init(cx);
     keymap::init(cx);
 }
 

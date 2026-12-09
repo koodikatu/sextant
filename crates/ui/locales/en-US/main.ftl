@@ -41,6 +41,18 @@ workspace-discard-detail = Your changes will be lost. To keep them, cancel and s
 workspace-discard-close-window = Close without saving
 # The answer that quits and loses the changes.
 workspace-discard-quit = Quit without saving
+# Asked before new results replace results whose row changes were not applied: running a
+# query, or opening a table's data.
+# Variables:
+#   $count (Number) - how many rows have changes that were not applied.
+workspace-replace-results-prompt = { $count ->
+    [one] A row in the results has a change that was not applied.
+   *[other] { $count } rows in the results have changes that were not applied.
+}
+workspace-replace-results-detail = New results replace the ones shown, and these changes will be lost. To keep them, review and apply them first.
+# The answers to that question: open the review of the changes, or replace the results and lose them.
+workspace-replace-results-review = Review changes
+workspace-replace-results-discard = Discard changes
 
 # The heading of the empty editor area, shown when no tab is open.
 # Variables:
@@ -160,6 +172,124 @@ results-error-canceled = The query was canceled.
 results-error-connection-lost = The connection to the server was lost.
 results-error-protocol = The server sent an unexpected response.
 results-error-runtime-stopped = Sextant stopped the connection.
+
+## Editing rows in the results grid
+
+# Shown in a new row's cell that has no value: the database fills in the column's default.
+results-cell-default = DEFAULT
+# What assistive technology reads for cells with staged changes.
+# Variables:
+#   $value (String) - the text the cell shows.
+results-cell-label-changed = { $value }, changed
+results-cell-label-new = { $value }, new row
+results-cell-label-deleted = { $value }, row to be deleted
+# A badge in the results header when the result can't be edited; its accessible label is the reason.
+results-read-only = Read-only
+# How many changes are staged, in the results header.
+# Variables:
+#   $changes (Number) - how many rows have changes.
+results-changes = { $changes ->
+    [one] 1 change
+   *[other] { $changes } changes
+}
+results-review = Review changes
+results-discard = Discard
+# Why a result can't be edited.
+results-edit-no-connection = These results were not run on a connection that can save changes.
+results-edit-checking = Checking whether these results can be edited…
+results-edit-read-only-connection = The connection is read-only.
+# Variables:
+#   $reason (String) - why the table's description could not be loaded.
+results-edit-load-failed = The table could not be looked up: { $reason }
+results-edit-no-table = No column of these results comes straight from a table.
+results-edit-several-tables = These results come from more than one table.
+results-edit-table-gone = The table these results come from no longer exists.
+# Variables:
+#   $table (String) - the relation, as schema.name.
+#   $kind (String) - what it is: view, materialized-view, foreign-table or other.
+results-edit-not-a-table = { $table } is { $kind ->
+    [view] a view
+    [materialized-view] a materialized view
+    [foreign-table] a foreign table
+   *[other] not a table
+}; only tables can be edited.
+# Variables:
+#   $table (String) - the table, as schema.name.
+results-edit-no-key = { $table } has no primary key or unique key on NOT NULL columns, so its rows can't be told apart.
+# Variables:
+#   $table (String) - the table, as schema.name.
+#   $columns (String) - the key's columns, separated by commas.
+results-edit-key-not-shown = To edit { $table }, select its key columns too: { $columns }.
+# A notification when an edit command is used on results that can't be edited.
+# Variables:
+#   $reason (String) - why, one of the messages above.
+results-edit-unavailable = Can't edit: { $reason }
+results-edit-cell-read-only = This column can't be edited: it is computed, generated or shown twice.
+# The editor for long values.
+# Variables:
+#   $column (String) - the column's name.
+#   $type (String) - the column's type.
+results-value-editor-title = Edit { $column } ({ $type })
+results-value-editor-hint = The text is saved exactly as written. To store NULL, use “Set the value to NULL” instead.
+results-value-editor-save = Save
+# The review of staged changes.
+# Variables:
+#   $table (String) - the table, as schema.name.
+results-review-title = Review changes to { $table }
+# Variables:
+#   $updated (Number), $inserted (Number), $deleted (Number) - how many rows of each.
+results-review-summary = { $updated ->
+    [one] 1 row updated
+   *[other] { $updated } rows updated
+}, { $inserted ->
+    [one] 1 row inserted
+   *[other] { $inserted } rows inserted
+}, { $deleted ->
+    [one] 1 row deleted
+   *[other] { $deleted } rows deleted
+}
+results-review-commits = The changes run in one transaction, which commits if every statement succeeds and rolls back entirely if one fails.
+results-review-manual-commit = Auto-commit is off: the changes run in a transaction that stays open until you commit or roll back. If one fails, none is kept.
+results-review-in-transaction = A transaction is open: the changes join it under a savepoint, and stay uncommitted until you commit. If one fails, the savepoint is rolled back.
+# Variables:
+#   $name (String) - the connection's name.
+results-review-production = { $name } is a production connection.
+# Variables:
+#   $name (String) - the connection's name.
+#   $deleted (Number) - how many rows will be deleted.
+results-review-production-deletes = { $name } is a production connection, and { $deleted ->
+    [one] 1 row
+   *[other] { $deleted } rows
+} will be deleted.
+results-review-apply = Apply
+# A comment above each statement of the review, naming the row as the grid numbers it.
+# Variables:
+#   $row (Number) - the row's number.
+results-review-row = Row { $row }
+results-review-new-row = New row { $row }
+results-review-nothing = There are no changes to apply.
+results-status-applying = Applying changes…
+# Variables:
+#   $changes (Number) - how many statements ran.
+results-applied = { $changes ->
+    [one] 1 change saved.
+   *[other] { $changes } changes saved.
+}
+results-applied-uncommitted = { $changes ->
+    [one] 1 change applied; commit the transaction to keep it.
+   *[other] { $changes } changes applied; commit the transaction to keep them.
+}
+results-apply-busy = Wait for the query to finish, or cancel it, before applying changes.
+results-apply-closed = The connection is not open.
+results-apply-failed-transaction = The transaction has failed; roll it back before applying changes.
+results-apply-row-not-found = The row no longer exists, or its key changed.
+# Variables:
+#   $row (Number) - the number of the row whose change failed.
+#   $message (String) - why, usually PostgreSQL's own message.
+results-apply-failed-row = Row { $row } failed, nothing was saved: { $message }
+# Variables:
+#   $message (String) - why, usually PostgreSQL's own message.
+results-apply-failed = The changes were not saved: { $message }
 # A duration below a second.
 # Variables:
 #   $ms (Number) - milliseconds.
@@ -182,6 +312,109 @@ results-viewer-null = NULL: no value
 results-viewer-truncated = Showing the first { $chars } characters. Copy value copies all of it.
 # Button in the cell viewer that copies the whole value.
 results-viewer-copy = Copy value
+
+## Exporting results to a file.
+
+# Title of the export dialog.
+results-export-title = Export results
+# Label of the choice of file format.
+results-export-format = Format
+results-export-format-csv = CSV
+results-export-format-json = JSON
+results-export-format-insert = SQL INSERT
+# Label of the choice of CSV field delimiter, and the delimiters.
+results-export-delimiter = Delimiter
+results-export-delimiter-comma = Comma
+results-export-delimiter-semicolon = Semicolon
+results-export-delimiter-tab = Tab
+results-export-delimiter-pipe = Pipe
+# Switch: whether the CSV file starts with a line of column names.
+results-export-header = Column names in the first line
+# Label of the choice of JSON layout, and the layouts.
+results-export-json-style = Layout
+results-export-json-array = One array
+results-export-json-lines = JSON Lines, one row per line
+# Field: the table the SQL INSERT statements insert into.
+results-export-table = Table
+# Field: the most rows one INSERT statement inserts.
+results-export-batch = Rows per INSERT
+# Label of the choice of rows, shown when not every row was fetched.
+results-export-rows = Rows
+# The rows fetched into the grid.
+# Variables:
+#   $rows (Number) - how many.
+results-export-rows-fetched = { $rows ->
+    [one] The row fetched
+   *[other] The { $rows } rows fetched
+}
+# The rows the grid shows through its filter.
+# Variables:
+#   $rows (Number) - how many.
+results-export-rows-shown = { $rows ->
+    [one] The row shown
+   *[other] The { $rows } rows shown
+}
+# Every row of the query, which runs again for the export.
+results-export-rows-all = All rows (runs the query again)
+# Note when the statement may change data, so only the fetched rows can be exported.
+results-export-rows-no-rerun = This statement may change data, so it doesn't run again: only the fetched rows are exported.
+# Label of the file to export to.
+results-export-file = File
+# Button that opens the system's save dialog to choose the file.
+results-export-browse = Browse…
+# The file name an export suggests when the result doesn't come from one table.
+results-export-file-name = results
+# Buttons of the export dialog.
+results-export-cancel = Cancel
+results-export-start = Export
+# Problems that keep the export from starting.
+results-export-problem-file = Choose the file to export to.
+results-export-problem-table = Enter the table the INSERT statements insert into.
+# Variables:
+#   $max (Number) - the most rows an INSERT statement may hold.
+results-export-problem-batch = Enter the rows per INSERT, a number from 1 to { $max }.
+# Shown when the system's save dialog could not open.
+# Variables:
+#   $reason (String) - the system's reason.
+results-export-browse-failed = The save dialog could not open: { $reason }
+# Shown when "export" is chosen while an export runs.
+results-export-busy = An export is already running. Wait for it, or cancel it first.
+# Shown when "export" is chosen and no result is shown.
+results-export-nothing = There are no results to export. Run a query first.
+# The progress of an export of the rows fetched, in the results header.
+# Variables:
+#   $rows (Number) - rows written so far.
+#   $total (Number) - rows to write.
+results-export-progress-of = Exporting… { $rows } of { $total } rows
+# The progress of an export of all rows of a query, in the results header.
+# Variables:
+#   $rows (Number) - rows written so far.
+results-export-progress = { $rows ->
+    [one] Exporting… 1 row
+   *[other] Exporting… { $rows } rows
+}
+# The results header after the export was canceled, until it stops.
+results-export-canceling = Canceling the export…
+# Button in the results header that cancels the running export.
+results-export-stop = Cancel export
+# Notification when an export is done.
+# Variables:
+#   $rows (Number) - rows written.
+#   $file (String) - the file's name.
+results-export-done = { $rows ->
+    [one] Exported 1 row to { $file }.
+   *[other] Exported { $rows } rows to { $file }.
+}
+# Button of that notification: shows the file in the system's file manager.
+results-export-show-in-folder = Show in folder
+# Notification when an export was canceled.
+results-export-canceled = Export canceled. The partly written file was removed.
+# Notification when an export failed.
+# Variables:
+#   $reason (String) - why, such as the system's or the server's message.
+results-export-failed = Export failed: { $reason }
+# Why an export failed: the statement returned no rows to write.
+results-export-no-result = the statement returned no rows to export.
 
 ## Commands: the names of actions in the command palette and in the keymap file
 
@@ -222,6 +455,17 @@ command-test-connection = Test connection
 command-disconnect = Disconnect
 # Opens the user's keymap file, where shortcuts are changed, in the system's text editor.
 command-open-keymap-file = Open keymap file
+# Opens the keyboard shortcuts view in a tab, where every command's shortcuts can be changed.
+command-open-keyboard-shortcuts = Open keyboard shortcuts
+# The commands of the list in the keyboard shortcuts view. "Shortcut" there is a key combination
+# that runs a command.
+command-select-next-shortcut = Select the next command's shortcuts
+command-select-previous-shortcut = Select the previous command's shortcuts
+command-change-shortcut = Change the selected command's shortcut
+command-add-shortcut = Add a shortcut to the selected command
+command-remove-shortcuts = Remove the selected command's shortcuts
+command-reset-shortcuts = Reset the selected command's shortcuts
+command-focus-shortcut-search = Search keyboard shortcuts
 # Opens the settings view in a tab.
 command-open-settings = Open settings
 # Opens the user's settings file in the system's text editor.
@@ -232,6 +476,49 @@ command-follow-system-theme = Follow the system theme
 command-use-light-theme = Use the light theme
 # Always shows the dark theme, whatever the operating system's appearance.
 command-use-dark-theme = Use the dark theme
+# Schema browser: moves the selection in the tree of schemas and objects.
+command-schema-select-next = Schema browser: select next item
+command-schema-select-previous = Schema browser: select previous item
+command-schema-select-first = Schema browser: select first item
+command-schema-select-last = Schema browser: select last item
+command-schema-select-page-down = Schema browser: select one page down
+command-schema-select-page-up = Schema browser: select one page up
+# Schema browser: opens the selected schema or folder, or moves into it when it is open.
+command-schema-expand = Schema browser: expand
+# Schema browser: closes the selected schema or folder, or moves to the one containing it.
+command-schema-collapse = Schema browser: collapse
+# Schema browser: opens a table's data, opens or closes a folder, or loads more objects.
+command-schema-activate = Schema browser: open selected item
+# Schema browser: shows the first rows of the selected table or view.
+command-schema-open-data = Schema browser: open data
+# Schema browser: copies the selected object's name, quoted for SQL where needed.
+command-schema-copy-name = Schema browser: copy name
+# Schema browser: copies the selected object's name with its schema, such as "public.orders".
+command-schema-copy-qualified-name = Schema browser: copy qualified name
+# Schema browser: copies the SQL that creates the selected object.
+command-schema-copy-ddl = Schema browser: copy DDL
+# Schema browser: loads the selected item again from the database.
+command-schema-refresh = Schema browser: refresh
+# Schema browser: removes the text typed to filter the tree.
+command-schema-clear-filter = Schema browser: clear filter
+# Schema browser: deletes the last character typed to filter the tree.
+command-schema-delete-filter-character = Schema browser: delete last filter character
+# Schema browser: moves the keyboard focus to the details of the selected object.
+command-schema-focus-details = Schema browser: focus details
+# Schema browser: moves the keyboard focus from the details back to the tree.
+command-schema-focus-tree = Schema browser: focus tree
+command-schema-scroll-details-down = Schema browser: scroll details down
+command-schema-scroll-details-up = Schema browser: scroll details up
+# Finds a table, view or other database object by name in every open connection, and shows it.
+command-go-to-object = Go to object
+
+# Commits the open transaction of the active tab's connection.
+command-commit = Commit
+# Rolls back the open transaction of the active tab's connection: its changes are undone.
+command-rollback = Roll back
+# Turns auto-commit on or off for the active tab's connection. With auto-commit on, each
+# statement is saved as soon as it runs; with it off, changes wait for Commit.
+command-toggle-auto-commit = Turn auto-commit on or off
 command-results-move-up = Results: move up
 command-results-move-down = Results: move down
 command-results-move-left = Results: move left
@@ -270,6 +557,20 @@ command-results-previous-result = Results: previous result
 command-results-fetch-more = Results: fetch more rows
 # Cancels the running query with a cancel request to the server.
 command-results-cancel-query = Results: cancel the query
+command-results-edit-cell = Results: edit the value
+# Edits the value in a larger editor, for long values or values on several lines.
+command-results-edit-cell-in-editor = Results: edit the value in an editor
+command-results-set-null = Results: set the value to NULL
+command-results-add-row = Results: add a row
+command-results-delete-rows = Results: delete the selected rows
+command-results-discard-row-changes = Results: discard the changes of the selected rows
+command-results-discard-all-changes = Results: discard all changes
+# Shows the SQL of the staged changes, to apply them.
+command-results-review-changes = Results: review and apply changes
+# Opens the dialog that exports the result shown to a CSV, JSON or SQL file.
+command-results-export = Results: export…
+# Cancels the export that runs, and removes its partly written file.
+command-results-cancel-export = Results: cancel the export
 command-new-sql-editor = New SQL editor
 command-open-sql-file = Open SQL file
 command-save = Save
@@ -289,6 +590,23 @@ command-add-cursor-above = Add cursor above
 command-add-cursor-below = Add cursor below
 command-indent = Indent
 command-outdent = Outdent
+# Opens the autocomplete list at the cursor, without typing anything.
+command-show-completions = Show suggestions
+# Loads the schema that autocomplete suggests tables, columns and functions from again, after
+# the database changed.
+command-refresh-completions = Refresh autocomplete
+# Runs the selected SQL, or the statement the cursor is on when nothing is selected.
+command-run-statement = Run statement
+# Runs every statement of the editor's script, one after another.
+command-run-script = Run script
+# Stops the running query on the server.
+command-cancel-run = Cancel query
+# Moves the cursor to where the last run's error is in the script.
+command-go-to-error = Go to error
+# Hides the last run's error.
+command-dismiss-error = Dismiss error
+# Opens a list of saved connections to choose the one the editor runs its SQL on.
+command-choose-connection = Choose connection
 
 ## SQL editor
 
@@ -306,6 +624,167 @@ sql-editor-open-failed = { $file } could not be opened
 sql-editor-save-failed = { $file } could not be saved
 # Shown under the open error when the file isn't UTF-8 text.
 sql-editor-not-utf8 = The file is not UTF-8 text, the only encoding the editor reads.
+# In the editor's status line when no connection is chosen for it.
+sql-editor-no-connection = No connection
+
+## Connection picker: chooses the connection a SQL editor runs on
+
+# Placeholder of the picker's search field.
+connection-picker-placeholder = Choose a connection…
+# Accessible name of the picker's search field.
+connection-picker-label = Connection for this editor
+# Shown when there is no saved connection to choose.
+connection-picker-empty = No saved connections. Create one first.
+
+## Running SQL from the editor: the status line under the text and the inline error
+
+# Variables:
+#   $name (String) - the connection's name.
+run-status-connecting = Connecting to { $name }…
+# A run started but waits for the session, which is busy.
+# Variables:
+#   $elapsed (String) - how long it has waited, such as "1.2 s".
+run-status-waiting = Waiting for the session… { $elapsed }
+# Variables:
+#   $statement (Number) - the running statement, counted from 1.
+#   $total (Number) - how many statements run.
+#   $rows (Number) - rows the statement returned so far.
+#   $elapsed (String) - how long the run has taken so far, such as "1.2 s".
+run-status-running = { $total ->
+    [one] Running
+   *[other] Running statement { $statement } of { $total }
+}{ $rows ->
+    [0] {""}
+    [one] {" "}· 1 row so far
+   *[other] {" "}· { $rows } rows so far
+} · { $elapsed }
+# The cancel request was sent; the server is stopping the statement.
+# Variables:
+#   $elapsed (String) - how long the run has taken so far.
+run-status-canceling = Canceling… { $elapsed }
+# The statement returned rows.
+# Variables:
+#   $rows (Number) - how many rows it returned.
+#   $elapsed (String) - how long it took, such as "35 ms".
+#   $at (String) - the time of day it finished, such as "14:03:12".
+run-status-rows = { $rows ->
+    [one] 1 row
+   *[other] { $rows } rows
+} in { $elapsed } · at { $at }
+# The statement changed rows or did something else, such as creating a table.
+# Variables:
+#   $rows (Number) - how many rows it inserted, updated, deleted or copied; 0 for others.
+#   $elapsed (String) - how long it took.
+#   $at (String) - the time of day it finished.
+run-status-affected = { $rows ->
+    [0] Done
+    [one] 1 row affected
+   *[other] { $rows } rows affected
+} in { $elapsed } · at { $at }
+# Variables:
+#   $total (Number) - how many statements ran.
+#   $elapsed (String) - how long they took together.
+#   $at (String) - the time of day the last one finished.
+run-status-script-done = { $total } statements done in { $elapsed } · at { $at }
+# The script ended without running a statement.
+# Variables:
+#   $at (String) - the time of day it ended.
+run-status-nothing = Nothing ran · at { $at }
+# Variables:
+#   $statement (Number) - the statement that failed, counted from 1.
+#   $total (Number) - how many statements the script had.
+#   $elapsed (String) - how long the run took.
+#   $at (String) - the time of day it failed.
+run-status-failed = { $total ->
+    [one] Failed
+   *[other] Statement { $statement } of { $total } failed
+} after { $elapsed } · at { $at }
+# Variables:
+#   $elapsed (String) - how long the run took until it stopped.
+#   $at (String) - the time of day it stopped.
+run-status-canceled = Canceled after { $elapsed } · at { $at }
+# The run stopped because the connection broke.
+# Variables:
+#   $reason (String) - why, such as "The connection to the server was lost."
+#   $at (String) - the time of day it stopped.
+run-status-interrupted = Stopped: { $reason } · at { $at }
+# Variables:
+#   $ms (Number) - milliseconds.
+run-duration-ms = { $ms } ms
+# Variables:
+#   $seconds (String) - seconds with one decimal, such as "1.2".
+run-duration-s = { $seconds } s
+# Variables:
+#   $minutes (Number) - whole minutes.
+#   $seconds (Number) - the seconds after them.
+run-duration-min = { $minutes } min { $seconds } s
+run-notice-no-connection = Choose a connection for this editor first.
+run-notice-no-statement = The cursor isn't on a statement. Put it on one, or select what to run.
+run-notice-nothing-to-run = There is no statement to run, only comments or blank lines.
+run-notice-already-running = A query is still running. Cancel it first with Escape.
+run-notice-connection-missing = This editor's connection was deleted. Choose another one.
+run-notice-declined = Nothing ran: you chose not to run the destructive statements.
+run-notice-refused = Nothing ran: this connection is read-only.
+run-notice-changes-kept = Nothing ran: the results have changes that were not applied. Apply or discard them first.
+# Variables:
+#   $name (String) - the connection's name.
+run-connection-lost = The connection to { $name } was lost.
+run-error-canceled = The query was canceled.
+run-error-connection-lost = The connection to the server was lost.
+run-error-runtime-stopped = Sextant is shutting down.
+# Variables:
+#   $detail (String) - what the server sent, untranslated.
+run-error-protocol = The server sent an unexpected response: { $detail }
+run-error-other = The query failed.
+# The first line of an error from the server.
+# Variables:
+#   $severity (String) - the server's severity, such as ERROR, untranslated.
+#   $code (String) - the SQLSTATE code, such as 42703.
+#   $message (String) - the server's message, untranslated.
+run-error-headline = { $severity } { $code }: { $message }
+# Labels of the further lines of an error from the server.
+run-error-detail = Detail
+run-error-hint = Hint
+# Where the error happened, such as a line of a function.
+run-error-context = Where
+# Variables:
+#   $statement (Number) - the statement that failed, counted from 1.
+#   $total (Number) - how many statements the run had.
+#   $line (Number) - the error's line in the script, counted from 1.
+#   $column (Number) - its column, counted from 1.
+run-error-place = { $total ->
+    [one] Line { $line }, column { $column }
+   *[other] Statement { $statement } of { $total }, line { $line }, column { $column }
+}
+# Variables:
+#   $statement (Number) - the statement that failed, counted from 1.
+#   $total (Number) - how many statements the run had.
+run-error-statement = { $total ->
+    [one] In the statement that ran
+   *[other] In statement { $statement } of { $total }
+}
+# The failed statement was edited or deleted since it ran, so its error isn't marked.
+# Variables:
+#   $place (String) - where the error was, such as "Line 3, column 8".
+run-error-changed = { $place }, before the script was edited
+
+## Autocomplete: what each suggestion is, shown next to its name in the list
+
+completion-kind-keyword = keyword
+completion-kind-schema = schema
+completion-kind-table = table
+completion-kind-foreign-table = foreign table
+completion-kind-view = view
+completion-kind-materialized-view = materialized view
+# A query named in the statement's WITH clause (a common table expression).
+completion-kind-cte = WITH query
+# A table's alias, or a table's name, to qualify a column with: "o" in "FROM orders o".
+completion-kind-alias = alias
+completion-kind-column = column
+completion-kind-function = function
+completion-kind-aggregate = aggregate
+completion-kind-window-function = window function
+completion-kind-procedure = procedure
 
 ## Status bar: the line at the bottom of the window that shows the active tab's connection
 
@@ -388,6 +867,10 @@ connection-field-sslmode = TLS (sslmode)
 connection-field-environment = Environment
 connection-field-read-only = Read-only
 connection-field-save-password = Save password in the system keychain
+# The switch that turns the query history on or off for one connection.
+connection-field-keep-history = Keep query history
+# The tooltip of that switch.
+connection-field-keep-history-tooltip = Record the statements you run on this connection in the query history, on this computer only. Turn it off for connections whose queries shouldn't be kept, such as production.
 # Placeholders of the form's fields.
 connection-field-name-placeholder = Named after the server if left empty
 connection-field-host-placeholder = Host name, IP address or socket directory
@@ -511,6 +994,13 @@ palette-placeholder = Type a command
 palette-label = Search commands
 # Shown in the command palette when no command matches what was typed.
 palette-no-match = No matching commands
+# The comment at the top of the state file, where the app keeps what it remembers between runs,
+# such as the commands recently run from the command palette. The file is rewritten by the app.
+# Variables:
+#   $app (String) - the product name, "Sextant". Never translate or hardcode it.
+state-file-header =
+    What { $app } remembers between runs, such as the commands you ran recently from the command
+    palette. { $app } rewrites this file as you use it, so changes made here may be lost.
 
 ## Keymap file: shortcuts the user changed. Variables named $file hold the file name,
 ## "keymap.toml". $action holds an action's name in the file, such as "workspace::CloseTab".
@@ -534,6 +1024,16 @@ keymap-problem-unknown-action = { $action } is not an action. Its shortcuts were
 keymap-problem-invalid-keys = "{ $keys }" is not a valid key combination for { $action }. It was ignored.
 # $first and $second are the names of two commands, as shown in the command palette.
 keymap-problem-conflict = { $keys } is the shortcut of both "{ $first }" and "{ $second }". Only one of them will run.
+# Title of the error shown when a shortcut changed in the keyboard shortcuts view couldn't be
+# saved in the keymap file. One of the four messages below follows it.
+keymap-change-failed-title = The shortcut could not be saved in { $file }
+# $detail is the operating system's error message.
+keymap-change-failed-io = { $detail }
+# $detail is the TOML parser's error message; $line is the line number.
+keymap-change-failed-syntax-line = { $file } has an error on line { $line }: { $detail }. Fix the file, then change the shortcut again.
+# $detail is the TOML parser's error message.
+keymap-change-failed-syntax = { $file } has an error: { $detail }. Fix the file, then change the shortcut again.
+keymap-change-failed-bindings = "bindings" in { $file } must be a table, written [bindings]. Fix the file, then change the shortcut again.
 # Title of the error shown when the keymap file doesn't exist and couldn't be created.
 keymap-create-failed-title = { $file } could not be created
 # The error under that title. $detail is the operating system's error message.
@@ -557,6 +1057,39 @@ keymap-file-header =
     such as "ctrl-shift-p". Separate keystrokes that are pressed one after another with a space,
     such as "ctrl-k ctrl-s". An empty list removes every shortcut of the action.
 
+## Keyboard shortcuts view: every command with its shortcuts, to change them without editing
+## the keymap file. Variables named $file hold the file name, "keymap.toml". Never translate it.
+
+# The title of the view and of its tab. Also the accessible name of the list of commands.
+shortcuts-title = Keyboard shortcuts
+# Placeholder of the search field at the top of the view.
+shortcuts-search-placeholder = Search by command or by keys, such as Ctrl+B
+# Accessible name of the search field.
+shortcuts-search-label = Search keyboard shortcuts
+# Shown when no command matches what was typed. $query is what was typed.
+shortcuts-no-match = No command matches "{ $query }".
+# Button that opens the keymap file in the system's text editor.
+shortcuts-open-file = Open { $file }
+# Shown in place of the keys of a command that has no shortcut.
+shortcuts-none = No shortcut
+# Next to a command whose shortcuts were changed from the defaults.
+shortcuts-customized = Changed
+# Under a command that shares a shortcut with another command, which is named by $other.
+shortcuts-conflict = Shares a shortcut with "{ $other }"
+# Buttons of the selected command, and the hints at the bottom of the view.
+shortcuts-change = Change
+shortcuts-add = Add
+shortcuts-remove = Remove
+shortcuts-reset = Reset to default
+# Shown while a new shortcut is recorded, before any key is pressed.
+shortcuts-recording = Press the new shortcut
+shortcuts-recording-add = Press the shortcut to add
+# Under the keys being recorded.
+shortcuts-recording-hint = Enter saves it, Escape cancels. Keys pressed one after another form a sequence.
+# Shown when a key that can't be part of a shortcut was pressed. $keys is the key, as written in
+# the keymap file.
+shortcuts-rejected-key = { $keys } can't be used in a shortcut.
+
 ## Settings: the settings view, the settings file and its problems. Variables named $file hold
 ## the file name, "settings.toml". $key holds a setting's name in the file, such as
 ## "editor.font_size". Never translate those values.
@@ -570,6 +1103,8 @@ settings-search-label = Search settings
 # Shown in the settings view when no setting matches what was typed.
 # $query is what was typed.
 settings-no-match = No setting matches "{ $query }".
+# Button in the settings view that opens the keyboard shortcuts view.
+settings-open-shortcuts = Keyboard shortcuts
 # Button in the settings view that opens the settings file in the system's text editor.
 settings-open-file = Open { $file }
 # Below each setting: its default value. $value is the value, such as "13" or "On".
@@ -603,6 +1138,12 @@ setting-fetch-size-keywords = rows batch page limit query grid
 setting-confirm-destructive = Confirm destructive statements
 setting-confirm-destructive-description = On protected connections, ask before running DROP, TRUNCATE, or UPDATE or DELETE without WHERE.
 setting-confirm-destructive-keywords = safety protect production prod warn drop truncate delete update
+setting-history-max-entries = Query history size
+setting-history-max-entries-description = The most statements the query history keeps. When it is full, the oldest are removed first.
+setting-history-max-entries-keywords = retention limit entries statements queries log keep
+setting-history-max-age = Query history age
+setting-history-max-age-description = How many days the query history keeps a statement before removing it.
+setting-history-max-age-keywords = retention days old expire keep queries log
 setting-sidebar-width = Sidebar width
 setting-sidebar-width-description = The width of the connections sidebar, in pixels. Saved when you resize it.
 setting-sidebar-width-keywords = layout panel pane size connections
@@ -654,3 +1195,264 @@ settings-file-header =
     A line that starts with "#" shows a setting at its default value. To change a setting,
     remove the "#" in front of it and edit the value. You can also change settings in the app:
     run "Open settings" from the command palette.
+
+## Schema browser: the tree of a connection's schemas and objects, and the details of the
+## selected object. Names of schemas, objects, columns and types, SQL, and messages from the
+## server come from the database: never translate them.
+
+# Accessible name of the tree of schemas and objects.
+schema-tree-label = Schemas
+# Folders under each schema, one per kind of object.
+schema-kind-tables = Tables
+schema-kind-views = Views
+schema-kind-materialized-views = Materialized views
+schema-kind-sequences = Sequences
+schema-kind-functions = Functions
+schema-kind-types = Types
+# After a folder's name: how many objects it holds.
+schema-folder-count = { $count }
+# After a folder's name, when more objects remain to load: how many are loaded so far.
+schema-folder-count-more = { $count }+
+# A row in the tree while its objects load, and in the details panel while they load.
+schema-loading = Loading…
+# A row in the tree, and the details panel, when loading failed. $message is the reason.
+schema-load-failed = Couldn't load: { $message }. Press Enter to try again.
+# The reason loading failed when the connection was lost.
+schema-load-connection-lost = the connection was lost
+# The last row of a folder when more objects remain. Enter loads the next page.
+schema-load-more = Load more
+# Shown when the database has no schemas the user can see.
+schema-empty = No schemas
+# Above the tree while typing filters it. $filter is what was typed.
+schema-filter = Filter: { $filter } (Esc clears)
+# Shown when no loaded object matches the filter.
+schema-filter-no-match = No loaded object contains "{ $filter }". Open its folder first, or use "Go to object".
+
+# What kind of object is shown, above its name in the details and beside it in "Go to object".
+schema-object-table = table
+schema-object-partitioned-table = partitioned table
+schema-object-partition = partition
+schema-object-foreign-table = foreign table
+schema-object-view = view
+schema-object-materialized-view = materialized view
+schema-object-sequence = sequence
+schema-object-function = function
+schema-object-procedure = procedure
+schema-object-aggregate = aggregate function
+schema-object-window-function = window function
+schema-object-base-type = base type
+schema-object-composite-type = composite type
+schema-object-domain = domain
+schema-object-enum = enum
+schema-object-range-type = range type
+schema-object-pseudo-type = pseudo-type
+# Beside a materialized view that holds no data yet (never refreshed).
+schema-object-not-populated = not populated
+
+# Accessible name of the panel with the selected object's details.
+schema-details-label = Details
+# The details panel when nothing is selected.
+schema-details-none = Select a table, view or other object to see its details.
+schema-details-summary = Summary
+schema-details-columns = Columns
+# Primary key, foreign keys, unique, check and exclusion constraints.
+schema-details-keys = Keys and constraints
+schema-details-indexes = Indexes
+# The SQL that creates the object.
+schema-details-ddl = DDL
+schema-column-not-null = not null
+# $default is the default value's SQL expression.
+schema-column-default = default { $default }
+# $expression is the SQL expression a generated column is computed from.
+schema-column-generated = generated from { $expression }
+schema-column-identity = identity
+# Beside a column that is part of the primary key.
+schema-column-primary-key = primary key
+schema-constraint-primary-key = primary key
+schema-constraint-foreign-key = foreign key
+schema-constraint-unique = unique
+schema-constraint-check = check
+schema-constraint-exclusion = exclusion
+# A constraint added with NOT VALID, which existing rows may break.
+schema-constraint-not-validated = not validated
+schema-ddl-unsupported-partitioned = DDL for partitioned tables isn't generated yet.
+schema-ddl-unsupported-partition = DDL for partitions isn't generated yet.
+schema-ddl-unsupported-foreign = DDL for foreign tables isn't generated yet.
+schema-ddl-unsupported-inheriting = DDL for tables that inherit from another table isn't generated yet.
+schema-ddl-unsupported-typed = DDL for tables of a composite type isn't generated yet.
+schema-ddl-not-for-kind = DDL for this kind of object isn't generated yet.
+# The planner's estimate of a table's row count.
+schema-summary-rows = Estimated rows
+schema-summary-rows-value = { NUMBER($rows, maximumFractionDigits: 0) }
+schema-summary-arguments = Arguments
+schema-summary-returns = Returns
+schema-summary-language = Language
+schema-summary-values = Values
+schema-summary-base-type = Base type
+schema-summary-subtype = Subtype
+schema-summary-data-type = Data type
+
+## Go to object: finds an object by name in every open connection
+
+# Placeholder of the search field.
+go-to-placeholder = Type a table, view or function name
+# Accessible name of the search field.
+go-to-label = Search database objects
+# Shown when no object matches what was typed.
+go-to-no-match = No matching objects
+# Under the list while objects still load. $count is how many are searchable so far.
+go-to-loading = Loading objects… { $count } so far
+# Under the list once everything is loaded. $count is how many objects are searchable.
+go-to-count = { $count ->
+    [one] { $count } object
+   *[other] { $count } objects
+}
+
+## Transactions: shown in the status bar for the active tab's connection, and the warning before
+## an open transaction is closed. $name holds a connection's name; $detail is PostgreSQL's
+## message, never translated.
+
+# Each statement is saved as soon as it runs.
+transaction-auto-commit = Auto-commit
+# Changes wait for Commit.
+transaction-manual-commit = Manual commit
+# A transaction is open but has not changed anything yet.
+transaction-open = transaction open
+# A transaction is open and has changed data that is not saved until Commit.
+transaction-uncommitted = uncommitted changes
+# A statement in the open transaction failed: nothing more runs until it is rolled back.
+transaction-failed = transaction failed, roll back
+transaction-committing = committing…
+transaction-rolling-back = rolling back…
+# The buttons next to the transaction state in the status bar.
+transaction-commit = Commit
+transaction-rollback = Roll back
+transaction-commit-failed = The commit failed: { $detail }
+transaction-rollback-failed = The rollback failed: { $detail }
+# Commit was asked for while the transaction failed: PostgreSQL would only roll it back.
+transaction-commit-refused-failed = The transaction failed, so it can't be committed. Roll it back.
+
+# The warning before closing or disconnecting a connection with an open transaction.
+transaction-close-title = "{ $name }" has an open transaction
+transaction-close-changes-title = "{ $name }" has uncommitted changes
+# When its last tab closes. Confirming rolls the transaction back.
+transaction-close-tab-description = Closing the last tab rolls the transaction back, and its changes are lost. To keep them, cancel and commit first.
+transaction-close-tab-confirm = Roll back and close
+# When it is disconnected or reconnected. Confirming rolls the transaction back.
+transaction-disconnect-description = Disconnecting rolls the transaction back, and its changes are lost. To keep them, cancel and commit first.
+transaction-disconnect-confirm = Roll back and disconnect
+# When the window closes. Confirming rolls the transaction back.
+transaction-close-window-description = Closing the window rolls the transaction back, and its changes are lost. To keep them, cancel and commit first.
+transaction-close-window-confirm = Roll back and close
+
+## Safety: the checks before statements run. $name holds a connection's name; $statement is the
+## statement's number in what runs, from 1. Object and table names come from the SQL and are
+## never translated.
+
+# The confirmation before destructive statements run on a protected connection.
+safety-confirm-title = Run destructive statements on "{ $name }"?
+safety-confirm-run = Run them
+# $object is the kind of object in SQL, such as "table" or "schema", as written in the statement.
+safety-drop = Statement { $statement } drops { $object } { $names }.
+safety-truncate = Statement { $statement } empties { $tables }.
+safety-delete-all = Statement { $statement } deletes every row of { $table }: it has no WHERE.
+safety-update-all = Statement { $statement } updates every row of { $table }: it has no WHERE.
+safety-drop-columns = Statement { $statement } drops column { $columns } of { $table }.
+# Shown instead of running statements that would make a read-only connection writable.
+safety-read-only-refused = "{ $name }" is read-only: statement { $statement } would make it writable, so nothing ran.
+
+## Query history and saved queries. $connection holds a connection's name.
+
+# Commands.
+command-search-queries = Search query history and saved queries
+command-show-query-history = Show query history
+command-show-saved-queries = Show saved queries
+command-clear-query-history = Clear query history
+command-save-query = Save query
+command-open-query-in-new-editor = Open in new editor
+command-delete-query = Delete
+command-save-entry-as-query = Save as query
+command-edit-saved-query = Rename and tag
+# The button that puts the selected query into the editor worked in last.
+queries-insert = Insert into editor
+# Shown in place of a connection's name when the connection was deleted.
+queries-deleted-connection = Deleted connection
+
+# "Search queries", the palette-style dialog over saved queries and the history.
+search-queries-placeholder = Search saved queries and history
+search-queries-label = Search queries
+search-queries-no-match = No saved query or history entry matches
+# The second line of a saved query's row. $tags (String) - its tags, each with a leading #, or nothing;
+# $text (String) - the start of its text.
+search-saved-note = { $tags } { $text }
+
+# The query history tab.
+history-title = Query history
+history-search-placeholder = Search the history: every word you type, in any order
+history-search-label = Search the query history
+history-empty = No statement in the history matches
+# $reason (String) - why the history database could not be opened.
+history-unavailable = The query history is not available: { $reason }
+# How many entries are listed. $count (Number) - the number.
+history-count = { $count ->
+    [one] 1 statement
+   *[other] { $count } statements
+}
+# When more entries match than are listed. $count (Number) - how many are listed.
+history-more = The latest { $count } matching statements. Narrow the search to see older ones.
+# The second line of an entry's row. $time (String) - when it ran; $duration (String) - how long
+# it took; $outcome (String) - its row count or status.
+history-entry-note = { $connection } · { $time } · { $duration } · { $outcome }
+# $rows (Number) - rows returned or changed.
+history-rows = { $rows ->
+    [one] 1 row
+   *[other] { $rows } rows
+}
+history-status-succeeded = Succeeded
+history-status-failed = Failed
+history-status-canceled = Canceled
+# The filters' choices and names.
+history-status-any = All statuses
+history-connection-any = All connections
+history-period-any = Any time
+history-period-day = Last 24 hours
+history-period-week = Last 7 days
+history-period-month = Last 30 days
+history-filter-connection = Connection
+history-filter-status = Status
+history-filter-period = Period
+# The labels of the selected entry's details.
+history-detail-connection = Connection
+history-detail-time = Ran at
+history-detail-duration = Duration
+history-detail-status = Status
+history-detail-rows = Rows
+history-detail-error = Error
+# The button that clears the history: of the connection the filter shows, or all of it.
+history-clear-connection = Clear history of { $connection }
+history-clear-all = Clear all history
+# The confirmation before the history is cleared.
+history-clear-connection-prompt = Clear the query history of "{ $connection }"?
+history-clear-all-prompt = Clear the whole query history?
+history-clear-detail = The statements are removed from this computer. Saved queries are kept.
+history-clear-confirm = Clear history
+
+# The saved queries tab.
+saved-title = Saved queries
+saved-search-placeholder = Search saved queries by name, tag or text
+saved-search-label = Search saved queries
+saved-empty = No saved query matches. Save one from an editor with "Save query".
+saved-no-connection = Any connection
+saved-no-tags = None
+saved-detail-updated = Last changed
+
+# The dialog that names and tags a query.
+save-query-title = Save query
+edit-query-title = Rename and tag query
+save-query-name = Name
+save-query-name-placeholder = What the query is for
+save-query-name-missing = Give the query a name.
+save-query-tags = Tags
+save-query-tags-placeholder = Separated by commas or spaces, such as report, finance
+save-query-save = Save
+save-query-cancel = Cancel
