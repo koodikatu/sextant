@@ -1,6 +1,7 @@
 //! The SQL editor's hot path on a 10,000-line script: highlighting after an edit, and a
 //! keystroke from input to the next drawn frame. The budget for the second is 16 ms
-//! (`docs/development-rules.md`). Run with `cargo bench -p sextant-ui --bench editor`.
+//! (`docs/development-rules.md`). Run with
+//! `cargo bench -p sextant-ui --features bench --bench editor`.
 
 #![allow(missing_docs, clippy::unwrap_used, clippy::expect_used)]
 

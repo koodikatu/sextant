@@ -56,7 +56,7 @@ function body.
 
 - Highlighting is right for PostgreSQL's literals and comments, verified against real servers,
   with no C toolchain or grammar files to ship.
-- Typing re-lexes a few tokens. Measured with `cargo bench -p sextant-ui --bench editor` on a
+- Typing re-lexes a few tokens. Measured with `cargo bench -p sextant-ui --features bench --bench editor` on a
   10,000-line script: a keystroke to the next frame takes about 3.4 ms, re-highlighting after a
   typed letter about 0.06 ms, the worst-case edit (a quote that changes the rest of the script)
   about 1.2 ms, and lexing the whole script when it is opened about 3 ms.
