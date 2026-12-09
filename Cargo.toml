@@ -42,11 +42,12 @@ thiserror = "2"
 tokio = { version = "1", features = ["rt"] }
 tokio-postgres = "0.7"
 
-# TLS for PostgreSQL connections (`sextant-pg`). rustls with the `ring` provider: pure Rust plus
-# ring's assembly, no OpenSSL or CMake needed on any platform.
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+# TLS for PostgreSQL connections (`sextant-pg`). rustls with the aws-lc-rs provider, for
+# post-quantum key exchange (ADR 0012). AWS-LC is built from source with the C compiler; no
+# OpenSSL, CMake, NASM or bindgen needed on the supported platforms.
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12", "logging"] }
 rustls-native-certs = "0.8"
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12", "logging"] }
 
 # PostgreSQL in containers for integration tests (`sextant-pg`'s `test-support` feature and
 # `cargo xtask`). Works with Docker and Podman.
@@ -64,7 +65,7 @@ insta = "1"
 # Benchmarks for hot paths (docs/development-rules.md §4). No plots or parallel statistics.
 criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
 # Test certificates for the TLS-enabled PostgreSQL test server (`sextant-pg`'s `test-support`).
-rcgen = { version = "0.14", default-features = false, features = ["ring", "pem", "crypto"] }
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem", "crypto"] }
 tempfile = "3"
 
 [workspace.lints.rust]
