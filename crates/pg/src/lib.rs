@@ -36,6 +36,7 @@
 //! # }
 //! ```
 
+pub mod complete;
 pub mod connect;
 mod error;
 mod execute;
