@@ -40,8 +40,11 @@
 //! The shared server has no TLS. Tests of TLS start a server of their own with
 //! [`TestServer::start_tls`]: it has TLS, a certificate authority made up for the test, and
 //! roles that only connect with TLS, only without it, or only with a client certificate.
+//! [`TlsRelay`] puts a man in the middle in front of such a server.
 
+use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -49,14 +52,20 @@ use rcgen::{
     BasicConstraints, CertificateParams, CertificateRevocationListParams, DnType, IsCa, Issuer,
     KeyIdMethod, KeyPair, KeyUsagePurpose, RevocationReason, RevokedCertParams, SerialNumber,
 };
+use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
+use sextant_core::connection::{SslMode, TlsSettings};
 use sextant_core::secret::Secret;
 use testcontainers_modules::postgres::Postgres;
 use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use testcontainers_modules::testcontainers::{
     ContainerAsync, ContainerRequest, CopyTargetOptions, ImageExt, TestcontainersError,
 };
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::task::JoinHandle;
 use tokio_postgres::config::Host;
 use tokio_postgres::{Client, Config, NoTls};
+use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 use crate::ConnectParams;
 
@@ -122,6 +131,9 @@ pub enum Error {
     /// The test certificates could not be made or written.
     #[error("cannot create the TLS test certificates: {0}")]
     Certificates(String),
+    /// The [`TlsRelay`] could not be started.
+    #[error("cannot start the TLS relay: {0}")]
+    Relay(String),
 }
 
 /// The PostgreSQL major version to test against: [`VERSION_VAR`] if it is set and not empty,
@@ -209,6 +221,14 @@ impl TestServer {
     /// setting and the server does not start.
     pub async fn start_tls_post_quantum_only(major: u32) -> Result<TlsTestServer, Error> {
         Self::start_tls_with(major, POST_QUANTUM_ONLY_CONF).await
+    }
+
+    /// Starts PostgreSQL `major` with TLS, like [`TestServer::start_tls`], but with a TLS
+    /// handshake Sextant can't complete: the server accepts `SSLRequest`, then speaks only
+    /// TLS 1.2 with a CBC cipher suite, which rustls doesn't implement. Works with every
+    /// supported version.
+    pub async fn start_tls_without_common_cipher(major: u32) -> Result<TlsTestServer, Error> {
+        Self::start_tls_with(major, NO_COMMON_CIPHER_CONF).await
     }
 
     /// Starts PostgreSQL `major` with TLS and `extra_conf` appended to `postgresql.conf`.
@@ -299,6 +319,14 @@ pub const POST_QUANTUM_MIN_VERSION: u32 = 18;
 /// The server settings of [`TestServer::start_tls_post_quantum_only`].
 const POST_QUANTUM_ONLY_CONF: &str = "ssl_groups = 'X25519MLKEM768'\n";
 
+/// The server settings of [`TestServer::start_tls_without_common_cipher`]: TLS 1.2 only, so
+/// `ssl_ciphers` decides, and a single cipher suite that OpenSSL offers and rustls never does.
+const NO_COMMON_CIPHER_CONF: &str = "\
+ssl_min_protocol_version = 'TLSv1.2'
+ssl_max_protocol_version = 'TLSv1.2'
+ssl_ciphers = 'ECDHE-ECDSA-AES256-SHA'
+";
+
 /// Runs as the `postgres` user once the database cluster exists, before the server starts for
 /// good: installs the certificates where the server accepts them (owned by `postgres`, mode
 /// 0600), turns TLS on with `extra_conf` and creates the test roles.
@@ -346,6 +374,145 @@ impl TlsTestServer {
     pub fn certificates(&self) -> &TestCertificates {
         &self.certificates
     }
+}
+
+/// A man in the middle for a [`TlsTestServer`]: it answers TLS connections with a certificate
+/// of its own (self-signed, for [`TLS_SERVER_NAME`]) and relays everything to the server over
+/// a TLS session of its own.
+///
+/// A client that does not check the server's certificate can't tell the difference, unless it
+/// binds its login to the TLS session: the server then sees a channel binding for the relay's
+/// certificate instead of its own, and refuses the login. Stops when dropped.
+pub struct TlsRelay {
+    port: u16,
+    task: JoinHandle<()>,
+}
+
+/// PostgreSQL's SSLRequest message: length 8, code 80877103.
+const SSL_REQUEST: [u8; 8] = [0, 0, 0, 8, 0x04, 0xd2, 0x16, 0x2f];
+
+impl TlsRelay {
+    /// Starts relaying to `server` on a port of its own, on the current Tokio runtime.
+    pub async fn start(server: &TlsTestServer) -> Result<Self, Error> {
+        let config = server.server().config();
+        let host = match config.get_hosts().first() {
+            Some(Host::Tcp(host)) => host.clone(),
+            _ => return Err(Error::Relay("the server has no TCP host".to_owned())),
+        };
+        let upstream = (
+            host,
+            config
+                .get_ports()
+                .first()
+                .copied()
+                .unwrap_or(CONTAINER_PORT),
+        );
+
+        // The client side of the relay checks nothing, like `sslmode=require`.
+        let settings = TlsSettings {
+            mode: SslMode::Require,
+            ..TlsSettings::default()
+        };
+        let attempts = crate::tls::plan(&settings, TLS_SERVER_NAME, None)
+            .map_err(|err| Error::Relay(err.to_string()))?;
+        let client_config = attempts
+            .first()
+            .and_then(crate::tls::Attempt::client_config)
+            .ok_or_else(|| Error::Relay("no TLS setup to relay with".to_owned()))?
+            .clone();
+
+        let fail = |err: rcgen::Error| Error::Certificates(err.to_string());
+        let relay_key = KeyPair::generate().map_err(fail)?;
+        let relay_cert = CertificateParams::new(vec![TLS_SERVER_NAME.to_owned()])
+            .map_err(fail)?
+            .self_signed(&relay_key)
+            .map_err(fail)?;
+        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(relay_key.serialize_der()));
+        let server_config =
+            rustls::ServerConfig::builder_with_provider(client_config.crypto_provider().clone())
+                .with_safe_default_protocol_versions()
+                .and_then(|builder| {
+                    builder
+                        .with_no_client_auth()
+                        .with_single_cert(vec![relay_cert.der().clone()], key)
+                })
+                .map_err(|err| Error::Relay(err.to_string()))?;
+
+        let listener = TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .map_err(|err| Error::Relay(err.to_string()))?;
+        let port = listener
+            .local_addr()
+            .map_err(|err| Error::Relay(err.to_string()))?
+            .port();
+        let acceptor = TlsAcceptor::from(Arc::new(server_config));
+        let connector = TlsConnector::from(client_config);
+        let task = tokio::spawn(async move {
+            while let Ok((client, _)) = listener.accept().await {
+                let relay = relay(
+                    client,
+                    upstream.clone(),
+                    acceptor.clone(),
+                    connector.clone(),
+                );
+                // A failed relay only fails the connection it carried, which the test sees.
+                tokio::spawn(async move { drop(relay.await) });
+            }
+        });
+        Ok(Self { port, task })
+    }
+
+    /// Parameters for `db` through the relay, with `sslmode=require`: the relay's certificate
+    /// is not checked.
+    pub fn connect_params(&self, db: &TestDatabase) -> ConnectParams {
+        let mut params = db.connect_params();
+        params.host = "127.0.0.1".to_owned();
+        params.port = self.port;
+        params.tls.mode = SslMode::Require;
+        params
+    }
+}
+
+impl Drop for TlsRelay {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// Relays one connection: TLS with the client, TLS with the server, and the bytes in between.
+async fn relay(
+    mut client: TcpStream,
+    upstream: (String, u16),
+    acceptor: TlsAcceptor,
+    connector: TlsConnector,
+) -> io::Result<()> {
+    let mut request = [0; 8];
+    client.read_exact(&mut request).await?;
+    if request != SSL_REQUEST {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "not an SSLRequest",
+        ));
+    }
+    client.write_all(b"S").await?;
+    let mut client = acceptor.accept(client).await?;
+
+    let mut server = TcpStream::connect(upstream).await?;
+    server.write_all(&SSL_REQUEST).await?;
+    let mut answer = [0; 1];
+    server.read_exact(&mut answer).await?;
+    if &answer != b"S" {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "the server refused TLS",
+        ));
+    }
+    let name = ServerName::try_from(TLS_SERVER_NAME)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
+    let mut server = connector.connect(name, server).await?;
+
+    tokio::io::copy_bidirectional(&mut client, &mut server).await?;
+    Ok(())
 }
 
 /// Certificate files made up for a TLS test server, in a temporary directory that is removed
@@ -572,6 +739,16 @@ mod tests {
         assert!(
             post_quantum.contains("ssl_ca_file = 'ca.crt'\nssl_groups = 'X25519MLKEM768'\nCONF\n"),
             "{post_quantum}"
+        );
+
+        let no_common_cipher = tls_init_script(NO_COMMON_CIPHER_CONF);
+        assert!(
+            no_common_cipher.contains(
+                "ssl_ca_file = 'ca.crt'\nssl_min_protocol_version = 'TLSv1.2'\n\
+                 ssl_max_protocol_version = 'TLSv1.2'\nssl_ciphers = 'ECDHE-ECDSA-AES256-SHA'\n\
+                 CONF\n"
+            ),
+            "{no_common_cipher}"
         );
     }
 

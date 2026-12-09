@@ -24,12 +24,14 @@ could stop the next statement instead of the one the user meant.
   library, and the same behaviour on macOS and Linux. The crypto provider was *ring*; ADR 0012
   replaces it with aws-lc-rs for post-quantum key exchange.
 - **libpq's `sslmode` semantics, implemented in `sextant-pg`:** `allow` tries without TLS and
-  falls back to TLS when the server refuses; `prefer` does the reverse; `require` checks the
-  server like `verify-ca` when a root certificate is given; `verify-ca` checks the chain but not
-  the host name; `verify-full` checks both. Root certificate, revocation list and client
-  certificate default to libpq's files in `~/.postgresql` when they exist; `sslrootcert=system`
-  trusts the operating system's authorities. Files named explicitly must exist. Unix sockets
-  never use TLS.
+  falls back to TLS when the server refuses; `prefer` does the reverse, and also goes on
+  without TLS when the TLS handshake fails, as libpq does in every supported version (a
+  downgrade, but `prefer` never protects against an active attacker, and the session reports
+  that it is not encrypted); `require` checks the server like `verify-ca` when a root
+  certificate is given; `verify-ca` checks the chain but not the host name; `verify-full`
+  checks both. Root certificate, revocation list and client certificate default to libpq's
+  files in `~/.postgresql` when they exist; `sslrootcert=system` trusts the operating system's
+  authorities. Files named explicitly must exist. Unix sockets never use TLS.
 - **The connector records whether a TLS session was made**, so every session reports its
   `Encryption`: none, or TLS with no, CA or full verification. The UI shows this.
 - **Each connection has two sessions**: the user's and a metadata session. The metadata session
@@ -57,8 +59,14 @@ could stop the next statement instead of the one the user meant.
 
 - TLS behaves the same everywhere and needs no system libraries. Post-quantum key exchange
   came with ADR 0012.
-- SCRAM channel binding (`SCRAM-SHA-256-PLUS`) is not offered yet, so `channel_binding=require`
-  is refused. A follow-up issue tracks it.
+- SCRAM password logins over TLS are bound to the TLS session (`SCRAM-SHA-256-PLUS` with
+  `tls-server-end-point`), so a man in the middle can't relay them even when the server's
+  certificate is not checked. The certificate hash is computed with `sha2`, not by the TLS crypto
+  provider, so it does not depend on the provider and SHA-512 is available. `channel_binding`
+  takes libpq's `disable`, `prefer` (the default) and `require`; with `require`, a connection
+  that can't be bound fails with `ConnectError::ChannelBinding`. Certificates signed with
+  Ed25519 or Ed448 have no hash for channel binding (RFC 5929), so logins to such servers are not
+  bound.
 - Statements on one session queue behind each other. Running statements in parallel needs more
   sessions, never pipelining on one.
 - Tests of TLS start their own TLS-enabled container with a certificate authority made up per

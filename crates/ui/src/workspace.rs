@@ -24,8 +24,8 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::{
-    IconName, ResizablePanelEvent, ResizableState, Sizable as _, h_flex, h_resizable,
-    resizable_panel, v_flex, v_resizable,
+    IconName, ResizablePanelEvent, ResizableState, Sizable as _, WindowExt as _, h_flex,
+    h_resizable, resizable_panel, v_flex, v_resizable,
 };
 use gpui_kit::{
     Action, AnyElement, AnyView, App, AppContext as _, Context, Div, ElementId, Entity, EntityId,
@@ -33,13 +33,20 @@ use gpui_kit::{
     Stateful, Subscription, Task, TestSupportExt as _, WeakEntity, Window, actions, div,
     prelude::*,
 };
+use std::collections::HashMap;
+
 use sextant_core::APP_NAME;
+use sextant_core::connection::ProfileId;
 
 pub use area::Area;
 pub use resize_mode::{RESIZE_MODE_TIMEOUT, ResizeModeKey};
 pub use tabs::TabSet;
 
 use crate::commands::{self, CommandSpec};
+use crate::connections::{
+    self, ConnectionFailure, ConnectionList, ConnectionManager, ConnectionTab, ManagerEvent,
+    SessionState,
+};
 use crate::palette::CommandPalette;
 use crate::settings::{self, OpenSettings, SettingsView};
 use crate::sql_editor::{NewSqlEditor, OpenSqlFile};
@@ -87,7 +94,7 @@ actions!(
         ResizePanels,
         /// Close the main window.
         CloseWindow,
-        /// Start creating a connection. Handled by the connection manager.
+        /// Open the form for a new connection.
         NewConnection,
         /// Open the command palette, which lists every command that applies where focus is.
         OpenCommandPalette,
@@ -184,10 +191,10 @@ pub(crate) fn init(cx: &mut App) {
                 crate::t!(cx, "command-close-window")
             }))
             .default_keys(&["secondary-shift-w"]),
-            // No default shortcut yet: the connection manager decides when it handles it.
             command(CommandSpec::new(NewConnection, |cx| {
                 crate::t!(cx, "command-new-connection")
-            })),
+            }))
+            .default_keys(&["secondary-shift-n"]),
         ],
     );
 }
@@ -222,6 +229,12 @@ pub trait TabItem: Render + Focusable {
     {
         Task::ready(true)
     }
+
+    /// The saved connection the tab works on, if any. Its environment marks the tab, and the
+    /// status bar shows it while the tab is active.
+    fn connection(&self, _cx: &App) -> Option<ProfileId> {
+        None
+    }
 }
 
 /// Saves a tab's changes; resolves to whether they were saved.
@@ -237,6 +250,7 @@ struct OpenTab {
     save: SaveTab,
     /// Draws the tab bar again when the tab's title or unsaved state changes.
     _observation: Subscription,
+    connection: ConnectionOf,
 }
 
 /// What to do once the user agreed to lose unsaved changes.
@@ -247,6 +261,9 @@ pub enum AfterDiscard {
     /// Quit the application.
     Quit,
 }
+
+/// Reads the saved connection a tab works on.
+type ConnectionOf = Box<dyn Fn(&App) -> Option<ProfileId>>;
 
 /// The root view of the main window: sidebar, tabs and results panel.
 pub struct Workspace {
@@ -275,6 +292,10 @@ pub struct Workspace {
     /// The sizes the panels start with: the ones saved in the settings.
     initial_sidebar_width: Pixels,
     initial_results_height: Pixels,
+    /// The saved connections, in the sidebar.
+    connection_list: Entity<ConnectionList>,
+    /// The tab of each opened connection, while it is open.
+    connection_tabs: HashMap<ProfileId, WeakEntity<ConnectionTab>>,
     _subscriptions: Vec<Subscription>,
     _resize_mode_keys: Subscription,
 }
@@ -321,6 +342,7 @@ impl Workspace {
         });
         let sidebar_split = cx.new(|_| ResizableState::default());
         let results_split = cx.new(|_| ResizableState::default());
+        let manager = connections::manager(cx);
         // A size the user leaves, by dragging or from the keyboard, is saved in the settings; a
         // size changed in the settings is applied here.
         let subscriptions = vec![
@@ -334,6 +356,8 @@ impl Workspace {
             cx.observe_global_in::<settings::ActiveSettings>(window, |this, window, cx| {
                 this.apply_panel_sizes(window, cx)
             }),
+            cx.subscribe_in(&manager, window, Self::on_connection_event),
+            cx.observe(&manager, |_, _, cx| cx.notify()),
         ];
         let saved = settings::get(cx);
         let this = Self {
@@ -352,6 +376,8 @@ impl Workspace {
             settings_view: None,
             initial_sidebar_width: panel_pixels(saved.sidebar_width),
             initial_results_height: panel_pixels(saved.results_height),
+            connection_list: cx.new(|cx| ConnectionList::new(window, cx)),
+            connection_tabs: HashMap::new(),
             _subscriptions: subscriptions,
             _resize_mode_keys: resize_mode_keys,
         };
@@ -439,6 +465,9 @@ impl Workspace {
         }
         let target = match (area, self.tabs.active()) {
             (Area::Editor, Some(tab)) => (tab.focus_handle)(cx),
+            (Area::Sidebar, _) if self.shows_connection_list(cx) => {
+                self.connection_list.focus_handle(cx)
+            }
             _ => self.area_focus(area).clone(),
         };
         target.focus(window, cx);
@@ -678,6 +707,7 @@ impl Workspace {
                 let dirty_item = item.clone();
                 let save_item = item.downgrade();
                 let observation = cx.observe(&item, |_, _, cx| cx.notify());
+                let connection_item = item.clone();
                 self.tabs.open(OpenTab {
                     id,
                     view: item.into(),
@@ -690,6 +720,7 @@ impl Workspace {
                             .unwrap_or_else(|_| Task::ready(false))
                     }),
                     _observation: observation,
+                    connection: Box::new(move |cx| connection_item.read(cx).connection(cx)),
                 });
             }
         }
@@ -872,6 +903,122 @@ pub fn of_window(window: &Window, cx: &App) -> Option<Entity<Workspace>> {
         .ok()
 }
 
+impl Workspace {
+    /// The connection list in the sidebar.
+    pub fn connection_list(&self) -> &Entity<ConnectionList> {
+        &self.connection_list
+    }
+
+    /// Whether the sidebar shows the connection list, rather than the empty state that offers
+    /// to create the first connection.
+    fn shows_connection_list(&self, cx: &App) -> bool {
+        let manager = connections::manager(cx);
+        let manager = manager.read(cx);
+        !manager.profiles().is_empty() || manager.is_loading() || manager.load_failure().is_some()
+    }
+
+    /// The saved connection of the active tab, if it works on one.
+    pub fn active_connection(&self, cx: &App) -> Option<ProfileId> {
+        self.tabs.active().and_then(|tab| (tab.connection)(cx))
+    }
+
+    /// The tab of the connection `id`, while it is open.
+    pub fn connection_tab(&self, id: &ProfileId) -> Option<Entity<ConnectionTab>> {
+        self.connection_tabs.get(id).and_then(WeakEntity::upgrade)
+    }
+
+    /// Opens the tab of the connection `id`, or activates it if it is open.
+    pub fn open_connection_tab(
+        &mut self,
+        id: ProfileId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let tab = match self.connection_tab(&id) {
+            Some(tab) => tab,
+            None => {
+                let tab = cx.new(|cx| ConnectionTab::new(id.clone(), cx));
+                self.connection_tabs.insert(id, tab.downgrade());
+                tab
+            }
+        };
+        self.open_tab(tab, window, cx);
+    }
+
+    fn on_connection_event(
+        &mut self,
+        manager: &Entity<ConnectionManager>,
+        event: &ManagerEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let here =
+            |origin: &Option<gpui_kit::AnyWindowHandle>| *origin == Some(window.window_handle());
+        match event {
+            ManagerEvent::Opened { id, origin } if here(origin) => {
+                self.open_connection_tab(id.clone(), window, cx);
+            }
+            ManagerEvent::PasswordNeeded { id, origin } if here(origin) => {
+                connections::open_password_prompt(id.clone(), window, cx);
+            }
+            ManagerEvent::Failed { id, origin } if here(origin) => {
+                let manager = manager.read(cx);
+                let (Some(profile), Some(SessionState::Failed(failure))) =
+                    (manager.profile(id).cloned(), manager.state(id).cloned())
+                else {
+                    return;
+                };
+                show_connection_failure(&profile, &failure, window, cx);
+            }
+            ManagerEvent::Deleted(id) => {
+                if let Some(tab) = self.connection_tabs.remove(id).and_then(|t| t.upgrade()) {
+                    let entity = tab.entity_id();
+                    if let Some(index) = self.tabs.position(|open| open.id == entity) {
+                        self.close_tab(index, window, cx);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Shows why a connection failed to open, as an error notification.
+fn show_connection_failure(
+    profile: &sextant_core::connection::ConnectionProfile,
+    failure: &ConnectionFailure,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    if failure.is_canceled() {
+        return;
+    }
+    let mut lines: Vec<SharedString> = failure.fix(profile, cx).into_iter().collect();
+    lines.extend(failure.details(cx));
+    let label: SharedString = lines
+        .iter()
+        .map(SharedString::as_ref)
+        .collect::<Vec<_>>()
+        .join("\n")
+        .into();
+    let note = gpui_kit::component::notification::Notification::new()
+        .with_type(gpui_kit::component::notification::NotificationType::Error)
+        .title(failure.title(profile, cx))
+        .autohide(false)
+        .content(move |_, _, _| {
+            v_flex()
+                .id("connection-failure")
+                .role(Role::Group)
+                .aria_label(label.clone())
+                .test_support()
+                .gap(scale::SPACE_XS)
+                .text_sm()
+                .children(lines.iter().map(|line| div().child(line.clone())))
+                .into_any_element()
+        });
+    window.push_notification(note, cx);
+}
+
 impl Focusable for Workspace {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus_handle.clone()
@@ -963,6 +1110,9 @@ impl Render for Workspace {
             .on_action(cx.listener(|_, _: &OpenSqlFile, window, cx| {
                 crate::sql_editor::open_files(window, cx)
             }))
+            .on_action(|_: &NewConnection, window, cx| {
+                connections::open_editor(None, window, cx);
+            })
             .on_action(
                 cx.listener(|this, _: &OpenSettings, window, cx| this.open_settings(window, cx)),
             )
@@ -973,23 +1123,28 @@ impl Render for Workspace {
             }))
             .relative()
             .size_full()
+            .flex()
+            .flex_col()
             .p(scale::SPACE_XXS)
             .bg(tokens.surface_canvas)
             .text_color(tokens.text_primary)
             .text_size(scale::TEXT_UI)
             .child(
-                h_resizable("workspace-sidebar-split")
-                    .with_state(&self.sidebar_split)
-                    .child(
-                        resizable_panel()
-                            .size(self.initial_sidebar_width)
-                            .size_range(scale::SIZE_SIDEBAR_MIN..scale::SIZE_SIDEBAR_MAX)
-                            .visible(self.sidebar_visible)
-                            .p(scale::SPACE_XXS)
-                            .child(self.render_sidebar(focused == Some(Area::Sidebar), cx)),
-                    )
-                    .child(resizable_panel().child(editor_and_results)),
+                div().flex_1().min_h_0().child(
+                    h_resizable("workspace-sidebar-split")
+                        .with_state(&self.sidebar_split)
+                        .child(
+                            resizable_panel()
+                                .size(self.initial_sidebar_width)
+                                .size_range(scale::SIZE_SIDEBAR_MIN..scale::SIZE_SIDEBAR_MAX)
+                                .visible(self.sidebar_visible)
+                                .p(scale::SPACE_XXS)
+                                .child(self.render_sidebar(focused == Some(Area::Sidebar), cx)),
+                        )
+                        .child(resizable_panel().child(editor_and_results)),
+                ),
             )
+            .child(self.render_status_bar(cx))
             .when(self.resize_mode_active(), |workspace| {
                 workspace.child(self.render_resize_hint(cx))
             })
@@ -999,24 +1154,46 @@ impl Render for Workspace {
 impl Workspace {
     fn render_sidebar(&self, focused: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = *cx.tokens();
+        let content: AnyElement = if self.shows_connection_list(cx) {
+            div()
+                .flex_1()
+                .min_h_0()
+                .child(self.connection_list.clone())
+                .into_any_element()
+        } else {
+            v_flex()
+                .flex_1()
+                .gap(scale::SPACE_SM)
+                .p(scale::SPACE_MD)
+                .text_color(tokens.text_muted)
+                .child(crate::t!(cx, "workspace-sidebar-empty"))
+                .child(action_button(
+                    "workspace-sidebar-new-connection",
+                    crate::t!(cx, "workspace-new-connection"),
+                    &NewConnection,
+                    &self.sidebar_focus,
+                ))
+                .into_any_element()
+        };
         pane("workspace-sidebar", &self.sidebar_focus, cx)
             .aria_label(crate::t!(cx, "workspace-sidebar-title"))
             .bg(tokens.surface_chrome)
-            .child(pane_header(crate::t!(cx, "workspace-sidebar-title"), cx))
             .child(
-                v_flex()
-                    .flex_1()
-                    .gap(scale::SPACE_SM)
-                    .p(scale::SPACE_MD)
-                    .text_color(tokens.text_muted)
-                    .child(crate::t!(cx, "workspace-sidebar-empty"))
-                    .child(action_button(
-                        "workspace-sidebar-new-connection",
-                        crate::t!(cx, "workspace-new-connection"),
-                        &NewConnection,
-                        &self.sidebar_focus,
-                    )),
+                pane_header(crate::t!(cx, "workspace-sidebar-title"), cx).child(
+                    div().flex_1().flex().justify_end().child(
+                        Button::new("workspace-sidebar-add-connection")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Plus)
+                            .tooltip(crate::t!(cx, "workspace-new-connection"))
+                            .tab_stop(false)
+                            .on_click(|_, window, cx| {
+                                window.dispatch_action(Box::new(NewConnection), cx)
+                            }),
+                    ),
+                ),
             )
+            .child(content)
             .children(focus_ring(focused, cx))
     }
 
@@ -1048,8 +1225,23 @@ impl Workspace {
 
     fn render_tab_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = *cx.tokens();
+        let manager = connections::manager(cx);
         let tabs = self.tabs.iter().map(|tab| {
             let id = tab.id;
+            let profile = (tab.connection)(cx)
+                .and_then(|connection| manager.read(cx).profile(&connection).cloned());
+            let marker = profile.map(|profile| {
+                let scope = format!("workspace-tab-{}", id.as_u64());
+                h_flex()
+                    .gap(scale::SPACE_XS)
+                    .child(
+                        div()
+                            .size(scale::SPACE_SM)
+                            .rounded(scale::RADIUS_SM)
+                            .bg(connections::marker_color(&profile, &tokens)),
+                    )
+                    .children(connections::connection_tags(&scope, &profile, &tokens, cx))
+            });
             // A dot marks unsaved changes: a shape, not only a color, with a name for assistive
             // technology.
             let unsaved = (tab.dirty)(cx).then(|| {
@@ -1065,24 +1257,29 @@ impl Workspace {
                     .rounded_full()
                     .bg(tokens.text_muted)
             });
-            Tab::new().label((tab.title)(cx)).suffix(
-                h_flex().gap(scale::SPACE_XS).children(unsaved).child(
-                    Button::new(ElementId::NamedInteger(
-                        "workspace-tab-close".into(),
-                        id.as_u64(),
-                    ))
-                    .ghost()
-                    .xsmall()
-                    .icon(IconName::Close)
-                    .tooltip(crate::t!(cx, "workspace-tab-close"))
-                    .tab_stop(false)
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        if let Some(index) = this.tabs.position(|tab| tab.id == id) {
-                            this.close_tab(index, window, cx);
-                        }
-                    })),
-                ),
-            )
+            Tab::new()
+                .label((tab.title)(cx))
+                .when_some(marker, |tab, marker| tab.prefix(marker))
+                .suffix(
+                    h_flex().gap(scale::SPACE_XS).children(unsaved).child(
+                        Button::new(ElementId::NamedInteger(
+                            "workspace-tab-close".into(),
+                            id.as_u64(),
+                        ))
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::Close)
+                        .tooltip(crate::t!(cx, "workspace-tab-close"))
+                        .tab_stop(false)
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                if let Some(index) = this.tabs.position(|tab| tab.id == id) {
+                                    this.close_tab(index, window, cx);
+                                }
+                            },
+                        )),
+                    ),
+                )
         });
         TabBar::new("workspace-tabs")
             .children(tabs)
@@ -1171,6 +1368,105 @@ impl Workspace {
 }
 
 impl Workspace {
+    /// The status bar at the bottom of the window: the active tab's connection, with its
+    /// environment, read-only mark and encryption. A production connection fills the bar with
+    /// the production color.
+    fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let tokens = *cx.tokens();
+        let manager = connections::manager(cx);
+        let manager = manager.read(cx);
+        let active = self
+            .active_connection(cx)
+            .and_then(|id| manager.profile(&id).cloned().map(|profile| (id, profile)));
+        let bar = h_flex()
+            .id("workspace-status-bar")
+            .test_support()
+            .role(Role::Status)
+            .flex_none()
+            .h(scale::SIZE_STATUSBAR)
+            .mt(scale::SPACE_XXS)
+            .px(scale::SPACE_MD)
+            .gap(scale::SPACE_SM)
+            .rounded(scale::RADIUS_SM)
+            .text_xs();
+        let Some((id, profile)) = active else {
+            let text = crate::t!(cx, "workspace-status-no-connection");
+            return bar
+                .aria_label(text.clone())
+                .bg(tokens.surface_chrome)
+                .text_color(tokens.text_muted)
+                .child(text);
+        };
+        let production = connections::is_production(&profile);
+        let state = match manager.state(&id) {
+            Some(SessionState::Open(connection)) => {
+                if connection.encryption().is_encrypted() {
+                    crate::t!(cx, "workspace-status-connected")
+                } else {
+                    crate::t!(cx, "workspace-status-unencrypted")
+                }
+            }
+            Some(SessionState::Connecting) => crate::t!(cx, "connection-state-connecting"),
+            Some(SessionState::Failed(_) | SessionState::Lost(_)) => {
+                crate::t!(cx, "connection-state-failed")
+            }
+            None => crate::t!(cx, "connection-tab-closed"),
+        };
+        let mut words = vec![profile.name.clone()];
+        if let Some(environment) = profile.environment {
+            words.push(connections::environment_name(environment, cx).to_string());
+        }
+        if profile.read_only {
+            words.push(crate::t!(cx, "connection-tag-read-only").to_string());
+        }
+        words.push(state.to_string());
+        let label = words.join(", ");
+        let bar = if production {
+            bar.bg(tokens.env_prod)
+                .text_color(tokens.status_danger_contrast)
+        } else {
+            bar.bg(tokens.surface_chrome).text_color(tokens.text_muted)
+        };
+        let marker = if production {
+            tokens.status_danger_contrast
+        } else {
+            connections::marker_color(&profile, &tokens)
+        };
+        let tag_color = if production {
+            tokens.status_danger_contrast
+        } else {
+            tokens.text_muted
+        };
+        bar.aria_label(label)
+            .child(
+                div()
+                    .size(scale::SPACE_SM)
+                    .rounded(scale::RADIUS_SM)
+                    .bg(marker),
+            )
+            .child(div().truncate().child(profile.name.clone()))
+            .children(profile.environment.map(|environment| {
+                connections::tag(
+                    "workspace-status-environment",
+                    connections::environment_tag(environment, cx),
+                    if production {
+                        tokens.status_danger_contrast
+                    } else {
+                        connections::environment_color(environment, &tokens)
+                    },
+                )
+            }))
+            .when(profile.read_only, |bar| {
+                bar.child(connections::tag(
+                    "workspace-status-read-only",
+                    crate::t!(cx, "connection-tag-read-only"),
+                    tag_color,
+                ))
+            })
+            .child(div().flex_1())
+            .child(state)
+    }
+
     /// The hint shown while resize mode is on, centered at the bottom of the window: which keys
     /// resize what, and how to finish.
     fn render_resize_hint(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1264,7 +1560,7 @@ fn focus_ring(focused: bool, cx: &App) -> Option<impl IntoElement> {
 }
 
 /// The title row at the top of the sidebar and the results panel.
-fn pane_header(title: SharedString, cx: &App) -> impl IntoElement {
+fn pane_header(title: SharedString, cx: &App) -> Div {
     let tokens = *cx.tokens();
     h_flex()
         .flex_none()
@@ -1314,9 +1610,6 @@ pub(crate) fn main_window_title(cx: &App) -> SharedString {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::Cell;
-    use std::rc::Rc;
-
     use gpui_kit::test::TestWindowExt as _;
     use gpui_kit::{AnyWindowHandle, KeyBinding, TestAppContext, px};
 
@@ -1773,21 +2066,25 @@ mod tests {
     #[gpui_kit::test]
     async fn the_empty_state_buttons_dispatch_their_actions(cx: &mut TestAppContext) {
         let ws = Harness::open(cx).await;
-        let new_connection = Rc::new(Cell::new(0));
-        cx.update(|cx| {
-            let count = new_connection.clone();
-            cx.on_action(move |_: &NewConnection, _| count.set(count.get() + 1));
-        });
-
         for id in [
             "workspace-empty-new-connection",
             "workspace-sidebar-new-connection",
+            "workspace-sidebar-add-connection",
         ] {
             cx.update_window(ws.window, |_, window, cx| window.click(id, cx))
                 .unwrap();
+            ws.render(cx);
+            assert!(
+                ws.read(cx, |_, window, _| window
+                    .try_find("connection-editor")
+                    .is_some()),
+                "{id} opens the connection form"
+            );
+            ws.press(cx, "escape");
+            assert!(ws.read(cx, |_, window, _| {
+                window.try_find("connection-editor").is_none()
+            }));
         }
-        cx.run_until_parked();
-        assert_eq!(new_connection.get(), 2);
 
         assert!(ws.read(cx, |workspace, _, _| workspace.command_palette().is_none()));
         cx.update_window(ws.window, |_, window, cx| {

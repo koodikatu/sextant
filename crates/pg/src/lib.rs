@@ -51,12 +51,12 @@ pub mod value;
 #[cfg(feature = "test-support")]
 pub mod test_support;
 
-pub use connect::{ConfigError, ConnectParams};
-pub use error::{ConnectError, LostReason, Notice, QueryError, ServerError};
+pub use connect::{ChannelBinding, ConfigError, ConnectParams};
+pub use error::{ConnectError, ConnectProblem, LostReason, Notice, QueryError, ServerError};
 pub use execute::{Completion, Event, Execution, Failure, Outcome};
 pub use introspect::Introspector;
 pub use operation::{CancelHandle, Operation};
 pub use runtime::Runtime;
 pub use session::{Connection, Health, Session, SessionKind, TextRow};
-pub use tls::{Encryption, TlsError, Verification};
+pub use tls::{ChannelBindingProblem, Encryption, TlsError, Verification};
 pub use value::{Decoder, Format, RowDecoder, resolve_time_zone};

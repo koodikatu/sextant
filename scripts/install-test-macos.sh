@@ -43,6 +43,11 @@ for file in Sextant.icns LICENSE-MIT LICENSE-APACHE THIRD_PARTY_LICENSES.md; do
   fi
   echo "ok Contents/Resources/$file"
 done
+# The bundled fonts' license (SIL OFL 1.1) is part of the third-party notices.
+if ! grep -q "SIL OPEN FONT LICENSE Version 1.1" "$app/Contents/Resources/THIRD_PARTY_LICENSES.md"; then
+  echo "THIRD_PARTY_LICENSES.md lacks the bundled fonts' license" >&2
+  exit 1
+fi
 
 echo "--- sextant --version"
 version=$(plutil -extract CFBundleShortVersionString raw "$plist")

@@ -41,6 +41,9 @@ serde_json = "1"
 thiserror = "2"
 tokio = { version = "1", features = ["rt"] }
 tokio-postgres = "0.7"
+# Hashes for SCRAM channel binding (`sextant-pg`), independent of the TLS crypto provider. Already
+# in the tree through tokio-postgres.
+sha2 = "0.11"
 
 # TLS for PostgreSQL connections (`sextant-pg`). rustls with the aws-lc-rs provider, for
 # post-quantum key exchange (ADR 0012). AWS-LC is built from source with the C compiler; no
@@ -67,6 +70,9 @@ criterion = { version = "0.8", default-features = false, features = ["cargo_benc
 # Test certificates for the TLS-enabled PostgreSQL test server (`sextant-pg`'s `test-support`).
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem", "crypto"] }
 tempfile = "3"
+
+# Reads the bundled fonts' tables in tests. Already in the tree through gpui's font stack.
+skrifa = "0.44"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

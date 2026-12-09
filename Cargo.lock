@@ -7491,6 +7491,7 @@ dependencies = [
  "serde_json",
  "sextant-core",
  "sextant-pg",
+ "sha2 0.11.3",
  "tempfile",
  "testcontainers-modules",
  "thiserror 2.0.21",
@@ -7533,8 +7534,10 @@ dependencies = [
  "sextant-core",
  "sextant-pg",
  "sextant-store",
+ "skrifa 0.44.0",
  "sys-locale",
  "tempfile",
+ "tokio",
  "tracing",
  "unic-langid",
 ]
