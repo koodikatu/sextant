@@ -21,6 +21,7 @@ use sextant_store::profiles::PROFILES_FILE;
 use tokio::sync::mpsc;
 
 use super::*;
+use crate::results::tests::editing::{FakeEdits, table_columns, table_people};
 use crate::sql_editor::SqlEditor;
 use crate::workspace::Workspace;
 
@@ -70,6 +71,8 @@ struct Scripted {
     readiness: RefCell<Readiness>,
     connects: Cell<usize>,
     runs: RefCell<Vec<ScriptedRun>>,
+    /// Where changes to the results go; `None` keeps them read-only.
+    edits: RefCell<Option<Rc<dyn EditBackend>>>,
 }
 
 impl Scripted {
@@ -78,6 +81,7 @@ impl Scripted {
             readiness: RefCell::new(Readiness::Open),
             connects: Cell::new(0),
             runs: RefCell::default(),
+            edits: RefCell::default(),
         })
     }
 
@@ -131,7 +135,7 @@ impl ScriptExecutor for Scripted {
         Some(Started {
             events: Box::new(ScriptedEvents { receiver, canceled }),
             time_zone: TimeZone::UTC,
-            edits: None,
+            edits: self.edits.borrow().clone(),
         })
     }
 }
@@ -1094,4 +1098,196 @@ async fn read_only_connections_refuse_to_be_made_writable(cx: &mut TestAppContex
     app.press(cx, "secondary-enter");
     assert_eq!(app.executor.scripts(), [["SELECT 1"]]);
     assert!(editor.read_with(cx, |editor, _| editor.run_notice().is_none()));
+}
+
+impl Harness {
+    /// Runs a query of `public.people` in a new editor, with results that can be edited, and
+    /// changes the first row's name to `Ann` in the grid without applying it. Focus is back in
+    /// the editor.
+    fn edited_results(&self, cx: &mut TestAppContext) -> Entity<SqlEditor> {
+        *self.executor.edits.borrow_mut() = Some(Rc::new(FakeEdits::new()));
+        let editor = self.editor(cx, "SELECT * FROM people|");
+        self.press(cx, "secondary-enter");
+        self.send(
+            cx,
+            [
+                Event::Started { statement: 0 },
+                Event::Columns {
+                    statement: 0,
+                    columns: table_columns(),
+                },
+                Event::Rows {
+                    statement: 0,
+                    rows: table_people(1, 3),
+                },
+                Event::Finished {
+                    statement: 0,
+                    result: Ok(Completion {
+                        rows: 3,
+                        rows_affected: 3,
+                        duration: Duration::from_millis(5),
+                    }),
+                },
+                Event::Ended(Outcome::Completed),
+            ],
+        );
+        self.press(cx, "secondary-3 right f2");
+        cx.simulate_input(self.window, "Ann");
+        self.press(cx, "enter");
+        assert_eq!(self.staged(cx), 1);
+        self.press(cx, "secondary-2");
+        editor
+    }
+
+    fn panel(&self, cx: &mut TestAppContext) -> Entity<ResultsPanel> {
+        self.workspace
+            .read_with(cx, |workspace, _| workspace.results().clone())
+    }
+
+    /// How many rows of the results have changes that were not applied.
+    fn staged(&self, cx: &mut TestAppContext) -> usize {
+        self.panel(cx)
+            .read_with(cx, |panel, cx| panel.staged_changes(cx))
+    }
+
+    /// The name of the first row, as the results show it.
+    fn first_name(&self, cx: &mut TestAppContext) -> Option<String> {
+        self.panel(cx)
+            .read_with(cx, |panel, cx| {
+                panel.read_active(cx, |grid| {
+                    grid.cell_text(crate::results::Cell::new(0, 1), cx)
+                        .map(|(text, _)| text.to_string())
+                })
+            })
+            .flatten()
+    }
+
+    fn has_focus(&self, cx: &mut TestAppContext, editor: &Entity<SqlEditor>) -> bool {
+        let focus = editor.read_with(cx, |editor, cx| editor.focus_handle(cx));
+        cx.update_window(self.window, |_, window, cx| {
+            focus.contains_focused(window, cx)
+        })
+        .unwrap()
+    }
+
+    /// Whether a dialog is open, once a closing one has had time to leave.
+    fn has_dialog(&self, cx: &mut TestAppContext) -> bool {
+        cx.executor().advance_clock(Duration::from_secs(1));
+        self.render(cx);
+        cx.update_window(self.window, |_, window, cx| window.has_active_dialog(cx))
+            .unwrap()
+    }
+}
+
+#[gpui_kit::test]
+async fn running_over_changes_not_applied_asks_before_discarding_them(cx: &mut TestAppContext) {
+    let app = Harness::open(cx).await;
+    let editor = app.edited_results(cx);
+
+    // Canceling runs nothing, and keeps the results with their change.
+    app.press(cx, "secondary-enter");
+    assert_eq!(
+        cx.pending_prompt(),
+        Some((
+            "A row in the results has a change that was not applied.".to_owned(),
+            "New results replace the ones shown, and these changes will be lost. To keep them, \
+             review and apply them first."
+                .to_owned()
+        ))
+    );
+    cx.simulate_prompt_answer("Cancel");
+    app.render(cx);
+    assert_eq!(app.executor.scripts().len(), 1);
+    assert_eq!(app.staged(cx), 1);
+    assert_eq!(app.first_name(cx).as_deref(), Some("Ann"));
+    assert_eq!(
+        editor.read_with(cx, |editor, _| editor.run_notice().cloned()),
+        Some(RunNotice::ChangesKept)
+    );
+    assert_eq!(
+        app.label(cx, "sql-editor-run-status").as_deref(),
+        Some(
+            "Nothing ran: the results have changes that were not applied. Apply or discard \
+             them first."
+        )
+    );
+    assert!(!editor.read_with(cx, |editor, _| editor.is_running()));
+    assert!(app.has_focus(cx, &editor), "the editor has the focus back");
+
+    // Reviewing opens the review of the change, showing the results panel if it was hidden,
+    // and runs nothing.
+    app.press(cx, "secondary-j");
+    assert!(
+        !app.workspace
+            .read_with(cx, |workspace, _| workspace.results_visible())
+    );
+    app.press(cx, "secondary-enter");
+    cx.simulate_prompt_answer("Review changes");
+    app.render(cx);
+    assert!(app.has_dialog(cx), "the review is open");
+    assert!(app.shows(cx, "results-review"));
+    assert!(
+        app.workspace
+            .read_with(cx, |workspace, _| workspace.results_visible())
+    );
+    assert_eq!(app.executor.scripts().len(), 1);
+    app.press(cx, "escape");
+    assert!(!app.has_dialog(cx));
+    assert_eq!(app.staged(cx), 1);
+
+    // Discarding the change runs the query in place of the results.
+    app.press(cx, "secondary-2");
+    app.press(cx, "secondary-enter");
+    cx.simulate_prompt_answer("Discard changes");
+    app.render(cx);
+    assert_eq!(app.executor.scripts().len(), 2);
+    assert_eq!(app.staged(cx), 0);
+    assert_eq!(
+        app.panel(cx).read_with(cx, |panel, _| panel.result_count()),
+        0
+    );
+    assert!(editor.read_with(cx, |editor, _| editor.is_running()));
+    assert!(editor.read_with(cx, |editor, _| editor.run_notice().is_none()));
+    assert!(app.has_focus(cx, &editor));
+}
+
+#[gpui_kit::test]
+async fn results_without_changes_are_replaced_without_asking(cx: &mut TestAppContext) {
+    let app = Harness::open(cx).await;
+    app.edited_results(cx);
+    // Discarding the change in the grid leaves nothing to lose.
+    app.press(cx, "secondary-3 alt-shift-z");
+    assert_eq!(app.staged(cx), 0);
+    app.press(cx, "secondary-2 secondary-enter");
+    assert!(!cx.has_pending_prompt());
+    assert_eq!(app.executor.scripts().len(), 2);
+    assert_eq!(
+        app.panel(cx).read_with(cx, |panel, _| panel.result_count()),
+        0
+    );
+}
+
+#[gpui_kit::test]
+async fn closing_the_editor_keeps_its_results_and_their_changes(cx: &mut TestAppContext) {
+    let app = Harness::open(cx).await;
+    app.edited_results(cx);
+    let workspace = app.workspace.clone();
+    cx.update_window(app.window, |_, window, cx| {
+        workspace.update(cx, |workspace, cx| {
+            let last = workspace.tab_count() - 1;
+            workspace.discard_tab(last, window, cx);
+        });
+    })
+    .unwrap();
+    app.render(cx);
+    assert!(!cx.has_pending_prompt());
+    assert_eq!(
+        workspace.read_with(cx, |workspace, _| workspace.tab_count()),
+        0
+    );
+    // The results stay, and their change can still be reviewed and applied.
+    assert_eq!(app.staged(cx), 1);
+    assert_eq!(app.first_name(cx).as_deref(), Some("Ann"));
+    app.press(cx, "secondary-3 secondary-s");
+    assert!(app.has_dialog(cx), "the review is open");
 }

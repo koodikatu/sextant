@@ -273,6 +273,18 @@ pub enum AfterDiscard {
     Quit,
 }
 
+/// What to do with results whose row changes were not applied, when new results would replace
+/// them ([`Workspace::ask_before_replacing_results`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReplaceResults {
+    /// Show the new results. There were no changes, or the user chose to lose them.
+    Replace,
+    /// Keep the results: the user reviews the changes, whose review is open.
+    Review,
+    /// Keep the results and their changes.
+    Keep,
+}
+
 /// Reads the saved connection a tab works on.
 type ConnectionOf = Box<dyn Fn(&App) -> Option<ProfileId>>;
 
@@ -478,6 +490,57 @@ impl Workspace {
         });
         cx.notify();
         self.results.downgrade()
+    }
+
+    /// Calls `then` with [`ReplaceResults::Replace`] if the results panel may show new
+    /// results: when no row in the results it shows has changes that were not applied.
+    /// Otherwise asks first, and calls `then` with the answer: replace them and lose the
+    /// changes, review the changes (which opens their review in the results panel), or keep
+    /// them. Enter reviews, Escape keeps them.
+    ///
+    /// `then` never runs before this returns, so the caller may update what `then` updates.
+    pub fn ask_before_replacing_results(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        then: impl FnOnce(ReplaceResults, &mut Window, &mut App) + 'static,
+    ) {
+        let staged = self.results.read(cx).staged_changes(cx);
+        if staged == 0 {
+            window.defer(cx, move |window, cx| {
+                then(ReplaceResults::Replace, window, cx)
+            });
+            return;
+        }
+        let answers = [
+            PromptButton::ok(crate::t!(cx, "workspace-replace-results-review")),
+            PromptButton::new(crate::t!(cx, "workspace-replace-results-discard")),
+            PromptButton::cancel(crate::t!(cx, "workspace-prompt-cancel")),
+        ];
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            &crate::t!(cx, "workspace-replace-results-prompt", count = staged),
+            Some(&crate::t!(cx, "workspace-replace-results-detail")),
+            &answers,
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            let answer = match answer.await {
+                Ok(0) => ReplaceResults::Review,
+                Ok(1) => ReplaceResults::Replace,
+                _ => ReplaceResults::Keep,
+            };
+            if answer == ReplaceResults::Review {
+                this.update_in(cx, |this, window, cx| {
+                    this.focus_area(Area::Results, window, cx);
+                    this.results
+                        .update(cx, |panel, cx| panel.review_staged_changes(window, cx));
+                })
+                .ok();
+            }
+            cx.update(|window, cx| then(answer, window, cx)).ok();
+        })
+        .detach();
     }
 
     /// The command palette, while it is open or closing.
@@ -1172,9 +1235,38 @@ impl Workspace {
     }
 
     /// Shows the rows of a table or view of the connection `profile`: runs `sql` on the
-    /// connection's SQL session, in the results panel, and moves the focus there. Does nothing
-    /// if the connection has closed in the meantime.
+    /// connection's SQL session, in the results panel, and moves the focus there. When the
+    /// results shown have row changes that were not applied, asks first
+    /// ([`Workspace::ask_before_replacing_results`]). Does nothing if the connection has closed
+    /// in the meantime.
     pub fn open_data(
+        &mut self,
+        profile: &ProfileId,
+        sql: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if connections::manager(cx)
+            .read(cx)
+            .connection(profile)
+            .is_none()
+        {
+            return;
+        }
+        let this = cx.weak_entity();
+        let profile = profile.clone();
+        let sql = sql.to_owned();
+        self.ask_before_replacing_results(window, cx, move |answer, window, cx| {
+            if answer == ReplaceResults::Replace {
+                this.update(cx, |this, cx| this.show_data(&profile, &sql, window, cx))
+                    .ok();
+            }
+        });
+    }
+
+    /// Runs `sql` on the SQL session of `profile` in the results panel, in place of what it
+    /// shows, and moves the focus there.
+    fn show_data(
         &mut self,
         profile: &ProfileId,
         sql: &str,

@@ -38,11 +38,12 @@ struct State {
     canceled: bool,
 }
 
+/// Shared with the editor's run tests, which need results that can be edited.
 #[derive(Clone)]
-struct FakeEdits(Rc<RefCell<State>>);
+pub(crate) struct FakeEdits(Rc<RefCell<State>>);
 
 impl FakeEdits {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         FakeEdits(Rc::new(RefCell::new(State {
             profile: ConnectionProfile::new("Shop", "db.example"),
             session: Some(SessionStatus {
@@ -158,7 +159,7 @@ impl EditBackend for FakeEdits {
 }
 
 /// The columns of `people`, read straight from the table, then a computed one.
-fn table_columns() -> Arc<[Column]> {
+pub(crate) fn table_columns() -> Arc<[Column]> {
     let from_table = |name: &str, type_name: &str, position: i16| Column {
         name: name.into(),
         type_oid: 0,
@@ -174,7 +175,7 @@ fn table_columns() -> Arc<[Column]> {
     .into()
 }
 
-fn table_people(first: i32, count: i32) -> Vec<Row> {
+pub(crate) fn table_people(first: i32, count: i32) -> Vec<Row> {
     people(first, count)
         .into_iter()
         .map(|mut row| {
@@ -621,5 +622,67 @@ async fn results_that_cant_be_edited_say_why(cx: &mut TestAppContext) {
     assert_eq!(
         reason(&ws, cx).as_deref(),
         Some("These results were not run on a connection that can save changes.")
+    );
+}
+
+#[gpui_kit::test]
+async fn changes_not_applied_are_counted_and_reviewed_across_results(cx: &mut TestAppContext) {
+    let ws = Harness::open(cx).await;
+    let edits = FakeEdits::new();
+    // Two results of the same table: the script's first statement is already sent.
+    let script = ws.show_table(cx, Some(&edits), table_columns(), 2);
+    script.send(Event::Finished {
+        statement: 0,
+        result: done(2, 2),
+    });
+    script.send(Event::Started { statement: 1 });
+    script.send(Event::Columns {
+        statement: 1,
+        columns: table_columns(),
+    });
+    script.send(Event::Rows {
+        statement: 1,
+        rows: table_people(1, 3),
+    });
+    script.send(Event::Finished {
+        statement: 1,
+        result: done(3, 3),
+    });
+    script.send(Event::Ended(Outcome::Completed));
+    ws.render(cx);
+    assert_eq!(ws.panel(cx, |panel, _| panel.result_count()), 2);
+    assert_eq!(ws.panel(cx, |panel, cx| panel.staged_changes(cx)), 0);
+
+    // Nothing to review: nothing opens.
+    let panel = ws.panel.clone();
+    let review_staged = |cx: &mut TestAppContext| {
+        cx.update_window(ws.window, |_, window, cx| {
+            panel.update(cx, |panel, cx| panel.review_staged_changes(window, cx))
+        })
+        .unwrap();
+        ws.render(cx);
+    };
+    review_staged(cx);
+    assert!(!ws.has_dialog(cx));
+
+    // A change in the second result, and two in the first, count three rows.
+    ws.press(cx, "alt-pagedown");
+    assert_eq!(ws.panel(cx, |panel, _| panel.active_result()), Some(1));
+    ws.press(cx, "right f2");
+    ws.type_text(cx, "Ann");
+    ws.press(cx, "enter");
+    ws.press(cx, "alt-pageup");
+    ws.press(cx, "delete down delete");
+    assert_eq!(ws.panel(cx, |panel, cx| panel.staged_changes(cx)), 3);
+
+    // Once the first result's changes are discarded, the review shows the second one's.
+    ws.press(cx, "alt-shift-z");
+    assert_eq!(ws.panel(cx, |panel, cx| panel.staged_changes(cx)), 1);
+    review_staged(cx);
+    assert_eq!(ws.panel(cx, |panel, _| panel.active_result()), Some(1));
+    assert!(ws.has_dialog(cx));
+    assert_eq!(
+        ws.label(cx, "results-review-summary").as_deref(),
+        Some("1 row updated, 0 rows inserted, 0 rows deleted")
     );
 }

@@ -41,6 +41,18 @@ workspace-discard-detail = Your changes will be lost. To keep them, cancel and s
 workspace-discard-close-window = Close without saving
 # The answer that quits and loses the changes.
 workspace-discard-quit = Quit without saving
+# Asked before new results replace results whose row changes were not applied: running a
+# query, or opening a table's data.
+# Variables:
+#   $count (Number) - how many rows have changes that were not applied.
+workspace-replace-results-prompt = { $count ->
+    [one] A row in the results has a change that was not applied.
+   *[other] { $count } rows in the results have changes that were not applied.
+}
+workspace-replace-results-detail = New results replace the ones shown, and these changes will be lost. To keep them, review and apply them first.
+# The answers to that question: open the review of the changes, or replace the results and lose them.
+workspace-replace-results-review = Review changes
+workspace-replace-results-discard = Discard changes
 
 # The heading of the empty editor area, shown when no tab is open.
 # Variables:
@@ -606,6 +618,7 @@ run-notice-already-running = A query is still running. Cancel it first with Esca
 run-notice-connection-missing = This editor's connection was deleted. Choose another one.
 run-notice-declined = Nothing ran: you chose not to run the destructive statements.
 run-notice-refused = Nothing ran: this connection is read-only.
+run-notice-changes-kept = Nothing ran: the results have changes that were not applied. Apply or discard them first.
 # Variables:
 #   $name (String) - the connection's name.
 run-connection-lost = The connection to { $name } was lost.
