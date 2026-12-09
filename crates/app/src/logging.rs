@@ -375,13 +375,8 @@ mod tests {
     #[test]
     fn connection_attempt_logs_no_password_at_any_level() {
         let password = "correct-horse-battery-staple";
-        let params = ConnectParams {
-            host: "db.test".into(),
-            port: 5432,
-            database: "shop".into(),
-            user: "app".into(),
-            password: Some(Secret::new(password)),
-        };
+        let mut params = ConnectParams::new("db.test", 5432, "shop", "app");
+        params.password = Some(Secret::new(password));
         let uri = ConnectionString::new(format!("postgresql://app:{password}@db.test/shop"));
         let log = capture(Some("trace"), || {
             let span = connection_attempt(&params);
