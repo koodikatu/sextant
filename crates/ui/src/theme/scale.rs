@@ -56,3 +56,5 @@ pub const SIZE_SIDEBAR_MAX: Pixels = px(560.);
 pub const SIZE_RESULTS: Pixels = px(280.);
 /// Lowest the results panel can be dragged.
 pub const SIZE_RESULTS_MIN: Pixels = px(120.);
+/// How far one keyboard resize step moves the divider of the sidebar or the results panel.
+pub const SIZE_RESIZE_STEP: Pixels = px(32.);
