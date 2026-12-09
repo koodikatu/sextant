@@ -2,16 +2,16 @@
 //! operations that run on them.
 
 use std::future::Future;
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError};
 use std::task::Poll;
 use std::time::Duration;
 
 use jiff::tz::TimeZone;
-use tokio::sync::{Mutex, mpsc, oneshot, watch};
-use tokio_postgres::{CancelToken, Client, SimpleQueryMessage, Socket};
+use tokio::sync::{mpsc, oneshot, watch};
+use tokio_postgres::{AsyncMessage, CancelToken, Client, SimpleQueryMessage, Socket};
 
 use crate::connect::{ConnectParams, TargetSession, connection_attempt};
-use crate::error::{ConnectError, LostReason, QueryError};
+use crate::error::{ConnectError, LostReason, Notice, QueryError};
 use crate::operation::{self, CancelRequest, Control, Interruption, Operation};
 use crate::runtime::RuntimeHandle;
 use crate::tls::{self, Attempt, Connector, Encryption, TlsStream};
@@ -131,7 +131,11 @@ struct SessionInner {
     time_zone: watch::Receiver<ZoneSetting>,
     /// Asks the connection task to confirm that it has published everything it read so far.
     settle: mpsc::UnboundedSender<oneshot::Sender<()>>,
-    turn: Mutex<()>,
+    /// Where the connection task sends the server's notices, while someone listens.
+    notices: Arc<NoticeListener>,
+    /// Done when the operation started last has finished: the end of the queue of operations
+    /// waiting for their turn.
+    queue: std::sync::Mutex<Option<oneshot::Receiver<()>>>,
     runtime: RuntimeHandle,
     cancel_timeout: Duration,
 }
@@ -249,34 +253,90 @@ impl Session {
         E: WorkError + 'static,
         T: Send + 'static,
     {
-        let inner = self.inner.clone();
-        let control = Control::for_session(CancelRequest {
-            token: inner.cancel_token.clone(),
-            tls: inner.connector.clone(),
-            runtime: inner.runtime.tokio().clone(),
-            timeout: inner.cancel_timeout,
-        });
+        let control = self.control();
         let task_control = control.clone();
         let session = self.clone();
+        let place = self.queue();
         operation::spawn_controlled(
-            &inner.runtime,
+            &self.inner.runtime,
             control,
-            async move { session.execute(&task_control, work).await },
+            async move { session.perform(&task_control, place, work).await },
             query_interrupted,
         )
     }
 
-    async fn execute<T, E, F, Fut>(&self, control: &Control, work: F) -> Result<T, QueryError>
+    async fn perform<T, E, F, Fut>(
+        &self,
+        control: &Control,
+        place: Place,
+        work: F,
+    ) -> Result<T, QueryError>
     where
         F: FnOnce(Arc<Client>) -> Fut,
         Fut: Future<Output = Result<T, E>>,
         E: WorkError,
     {
-        let turn = tokio::select! {
+        let turn = self.begin(control, place).await?;
+        let result = work(self.inner.client.clone()).await;
+        self.end(control, turn).await;
+        result.map_err(|err| err.into_query_error(control.is_canceled()))
+    }
+
+    /// The control of a new operation on this session, which cancels with a cancel request.
+    pub(crate) fn control(&self) -> Arc<Control> {
+        Control::for_session(CancelRequest {
+            token: self.inner.cancel_token.clone(),
+            tls: self.inner.connector.clone(),
+            runtime: self.inner.runtime.tokio().clone(),
+            timeout: self.inner.cancel_timeout,
+        })
+    }
+
+    /// The runtime the session's work runs on.
+    pub(crate) fn runtime(&self) -> &RuntimeHandle {
+        &self.inner.runtime
+    }
+
+    /// The driver's client, for an operation that has its turn.
+    pub(crate) fn client(&self) -> &Client {
+        &self.inner.client
+    }
+
+    /// A place at the end of the queue of operations, for an operation being started. Taken
+    /// when the operation starts, not when its task first runs, so operations run in the order
+    /// they were started.
+    pub(crate) fn queue(&self) -> Place {
+        let (done, next) = oneshot::channel();
+        let mut queue = self
+            .inner
+            .queue
+            .lock()
+            // An `Option` is always consistent: nothing to repair after a panic.
+            .unwrap_or_else(PoisonError::into_inner);
+        Place {
+            previous: queue.replace(next),
+            done,
+        }
+    }
+
+    /// Waits for the operation's turn and marks it running. Fails if it is canceled first, or
+    /// if the session's connection is gone.
+    pub(crate) async fn begin(&self, control: &Control, place: Place) -> Result<Turn, QueryError> {
+        let Place { mut previous, done } = place;
+        let waited = tokio::select! {
             biased;
-            () = control.canceled() => return Err(QueryError::Canceled),
-            turn = self.inner.turn.lock() => turn,
+            () = control.canceled() => false,
+            () = after(previous.as_mut()) => true,
         };
+        if !waited {
+            // The operations after this one still wait for the ones before it.
+            self.inner.runtime.tokio().spawn(async move {
+                after(previous.as_mut()).await;
+                drop(done);
+            });
+            return Err(QueryError::Canceled);
+        }
+        let turn = Turn { _done: done };
         if !control.start() {
             return Err(QueryError::Canceled);
         }
@@ -284,7 +344,11 @@ impl Session {
             control.finish();
             return Err(QueryError::ConnectionLost);
         }
-        let result = work(self.inner.client.clone()).await;
+        Ok(turn)
+    }
+
+    /// Ends an operation that [`Session::begin`] started, and passes the turn on.
+    pub(crate) async fn end(&self, control: &Control, turn: Turn) {
         self.settled().await;
         if let Some(request) = control.finish() {
             // Hold the turn until the server has the cancel request, so it can't hit the
@@ -292,7 +356,37 @@ impl Session {
             let _ = request.await;
         }
         drop(turn);
-        result.map_err(|err| err.into_query_error(control.is_canceled()))
+    }
+
+    /// Receives the server's notices until the returned listener is dropped. Only one listener
+    /// at a time: the operation that has the turn.
+    pub(crate) fn listen_for_notices(&self) -> Notices {
+        let (sender, receiver) = mpsc::unbounded_channel();
+        *self.inner.notices.lock() = Some(sender);
+        Notices {
+            receiver,
+            listener: self.inner.notices.clone(),
+        }
+    }
+}
+
+/// An operation's place in the queue of a session's operations.
+pub(crate) struct Place {
+    /// Done when the operation before this one has finished; `None` for the first.
+    previous: Option<oneshot::Receiver<()>>,
+    /// Dropped when this operation has finished.
+    done: oneshot::Sender<()>,
+}
+
+/// An operation's turn on its session. Dropping it lets the next operation run.
+pub(crate) struct Turn {
+    _done: oneshot::Sender<()>,
+}
+
+/// Resolves when the operation before has finished: it dropped its end of the channel.
+async fn after(previous: Option<&mut oneshot::Receiver<()>>) {
+    if let Some(previous) = previous {
+        let _ = previous.await;
     }
 }
 
@@ -311,13 +405,51 @@ impl WorkError for tokio_postgres::Error {
 
 impl Session {
     /// Waits until the connection task has published the settings the server reported along
-    /// with the last result, such as a new `TimeZone`. The task does that before it handles
-    /// the request, so a finished operation's changes are always visible.
-    async fn settled(&self) {
+    /// with the last result, such as a new `TimeZone`, and passed on its notices. The task does
+    /// that before it handles the request, so a finished operation's changes are always
+    /// visible.
+    pub(crate) async fn settled(&self) {
         let (done, confirmed) = oneshot::channel();
         if self.inner.settle.send(done).is_ok() {
             let _ = confirmed.await;
         }
+    }
+}
+
+/// Where the connection task sends notices: nowhere unless an operation listens, so notices
+/// never pile up.
+#[derive(Default)]
+struct NoticeListener(std::sync::Mutex<Option<mpsc::UnboundedSender<Notice>>>);
+
+impl NoticeListener {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Option<mpsc::UnboundedSender<Notice>>> {
+        // An `Option` is always consistent: nothing to repair after a panic.
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn send(&self, notice: Notice) {
+        if let Some(sender) = &*self.lock() {
+            let _ = sender.send(notice);
+        }
+    }
+}
+
+/// The notices a session receives while this is alive; see [`Session::listen_for_notices`].
+pub(crate) struct Notices {
+    receiver: mpsc::UnboundedReceiver<Notice>,
+    listener: Arc<NoticeListener>,
+}
+
+impl Notices {
+    /// The next notice that has arrived, without waiting.
+    pub(crate) fn try_next(&mut self) -> Option<Notice> {
+        self.receiver.try_recv().ok()
+    }
+}
+
+impl Drop for Notices {
+    fn drop(&mut self) {
+        *self.listener.lock() = None;
     }
 }
 
@@ -458,11 +590,15 @@ async fn open_once(
         connection.parameter(TIME_ZONE).unwrap_or("UTC"),
     ));
     let (settle, settle_requests) = mpsc::unbounded_channel();
+    let notices = Arc::new(NoticeListener::default());
     runtime.tokio().spawn(drive(
         kind,
         connection,
-        health_sender,
-        time_zone_sender,
+        Published {
+            health: health_sender,
+            time_zone: time_zone_sender,
+            notices: notices.clone(),
+        },
         settle_requests,
         runtime.clone(),
     ));
@@ -477,7 +613,8 @@ async fn open_once(
             health,
             time_zone,
             settle,
-            turn: Mutex::new(()),
+            notices,
+            queue: std::sync::Mutex::new(None),
             runtime: runtime.clone(),
             cancel_timeout: params.connect_timeout.unwrap_or(CANCEL_TIMEOUT),
         }),
@@ -539,18 +676,31 @@ const TIME_ZONE: &str = "TimeZone";
 /// The parameter the server reports its version in when a session starts.
 const SERVER_VERSION: &str = "server_version";
 
+/// What the connection task publishes to the session.
+struct Published {
+    health: watch::Sender<Health>,
+    time_zone: watch::Sender<ZoneSetting>,
+    notices: Arc<NoticeListener>,
+}
+
 /// Drives a session's connection until it ends, then records why. Publishes the session's time
-/// zone whenever the server reports a new one.
+/// zone whenever the server reports a new one, and passes notices to the operation listening
+/// for them.
 ///
-/// Notices are dropped rather than logged: they can contain data (development rules §6).
+/// Notices are never logged: they can contain data (development rules §6). Nobody listening,
+/// they are dropped.
 async fn drive(
     kind: SessionKind,
     mut connection: tokio_postgres::Connection<Socket, TlsStream>,
-    health: watch::Sender<Health>,
-    time_zone: watch::Sender<ZoneSetting>,
+    published: Published,
     mut settle_requests: mpsc::UnboundedReceiver<oneshot::Sender<()>>,
     runtime: RuntimeHandle,
 ) {
+    let Published {
+        health,
+        time_zone,
+        notices,
+    } = published;
     let reason = loop {
         let message = std::future::poll_fn(|cx| {
             let message = connection.poll_message(cx);
@@ -571,7 +721,8 @@ async fn drive(
         })
         .await;
         match message {
-            // Notices and notifications: nothing listens to them yet.
+            Some(Ok(AsyncMessage::Notice(notice))) => notices.send(Notice::from(&notice)),
+            // Notifications (`LISTEN`): nothing listens to them yet.
             Some(Ok(_)) => {}
             Some(Err(err)) => break LostReason::from_driver(&err),
             None => break LostReason::Closed,

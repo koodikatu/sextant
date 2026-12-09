@@ -483,7 +483,7 @@ pub fn show_problems(window: &mut Window, cx: &mut App) {
 
 /// `note` with `title` and one line of text per entry of `lines`. The lines sit in an element
 /// with the id `id`, named after all of them for assistive technology. Stays until dismissed.
-fn notice(
+pub(crate) fn notice(
     note: Notification,
     title: SharedString,
     id: &'static str,
@@ -604,7 +604,7 @@ fn open_keymap_file(cx: &mut App) {
 }
 
 /// Writes `contents` to `path` unless a file is already there. Blocking.
-fn create_if_missing(path: &Path, contents: &str) -> Result<(), String> {
+pub(crate) fn create_if_missing(path: &Path, contents: &str) -> Result<(), String> {
     if path.exists() {
         return Ok(());
     }

@@ -27,6 +27,14 @@ fn main() {
                 Some(path) => sextant_ui::connections::load_with_os_keychain(path, cx).detach(),
                 None => tracing::warn!("no home directory: connections can't be saved"),
             }
+            // The window opens once the settings are read, with the user's theme and layout.
+            let settings_loaded = match sextant_ui::settings::default_path() {
+                Some(path) => Some(sextant_ui::settings::watch(path, cx)),
+                None => {
+                    tracing::warn!("no home directory: using the default settings, unsaved");
+                    None
+                }
+            };
             match sextant_ui::keymap::default_path() {
                 Some(path) => sextant_ui::keymap::watch(path, cx),
                 None => tracing::warn!("no home directory: using the default shortcuts only"),
@@ -39,8 +47,11 @@ fn main() {
             })
             .detach();
 
-            let opened = sextant_ui::open_main_window(cx);
             cx.spawn(async move |cx| {
+                if let Some(loaded) = settings_loaded {
+                    loaded.await;
+                }
+                let opened = cx.update(sextant_ui::open_main_window);
                 if let Err(err) = opened.await {
                     tracing::error!("failed to open the main window: {err:#}");
                     cx.update(|cx| cx.quit());
