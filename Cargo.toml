@@ -34,6 +34,9 @@ ryu = "1"
 # in the tree through gpui-kit. `sextant-core` uses only its types; `sextant-pg` loads the time
 # zone database.
 jiff = { version = "1.1", default-features = false, features = ["std"] }
+# `Stream` and `Sink` helpers for the driver's row streams and `COPY` sinks (`sextant-pg`).
+# Already in the tree through tokio-postgres.
+futures-util = { version = "0.3", default-features = false, features = ["sink"] }
 serde_json = "1"
 thiserror = "2"
 tokio = { version = "1", features = ["rt"] }
