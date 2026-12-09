@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use sextant_core::value::{TimeZone, Value};
 use sextant_pg::sql::Script;
-use sextant_pg::test_support::TestDatabase;
+use sextant_pg::test_support::{HoldingRelay, TestDatabase};
 use sextant_pg::{Connection, Event, Execution, Failure, Outcome, QueryError, Runtime, Session};
 
 /// How long a cancelled statement may take to end. Generous for slow CI machines; the point is
@@ -509,6 +509,43 @@ async fn canceling_stops_the_statement_and_the_rest_of_the_script() {
             "ended Canceled"
         ]
     );
+
+    let events = run(connection.user(), "SELECT 'usable'").await;
+    assert_eq!(rows_of(&events, 0), [["usable"]]);
+}
+
+#[tokio::test]
+async fn canceling_a_script_before_its_statement_reaches_the_server_still_stops_it() {
+    let db = TestDatabase::create().await.unwrap();
+    let relay = HoldingRelay::start(&db).await.unwrap();
+    let runtime = Runtime::new().unwrap();
+    let connection = runtime.connect(relay.connect_params(&db)).await.unwrap();
+
+    // The first cancel request reaches the server while the statement waits in the relay.
+    relay.hold();
+    let mut execution = connection
+        .user()
+        .execute(Script::new("SELECT pg_sleep(60); SELECT 'never'"));
+    until(&mut execution, |e| *e == Event::Started { statement: 0 })
+        .await
+        .unwrap();
+    relay.holds_something().await;
+    execution.cancel();
+    relay.cancel_requests_delivered(1).await;
+    relay.release();
+
+    let rest = tokio::time::timeout(PROMPTLY, events(execution))
+        .await
+        .unwrap();
+    // A later request stops the statement, whether it is still being prepared or already
+    // sleeping, and the rest of the script never runs.
+    let summary = summary(&rest);
+    assert!(
+        summary.contains(&"error 0: Canceled".to_owned()),
+        "{summary:?}"
+    );
+    assert_eq!(summary.last().map(String::as_str), Some("ended Canceled"));
+    assert!(!summary.contains(&"start 1".to_owned()), "{summary:?}");
 
     let events = run(connection.user(), "SELECT 'usable'").await;
     assert_eq!(rows_of(&events, 0), [["usable"]]);

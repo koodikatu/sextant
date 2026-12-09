@@ -40,8 +40,14 @@ could stop the next statement instead of the one the user meant.
 - **Work is an `Operation`**: a task on the runtime whose result comes back through a one-shot
   channel that any executor can await, with one `cancel()`. Connection attempts are cancelled
   by abandoning the task. Statements are cancelled with a cancel request. **A session runs one
-  operation at a time**, and the next one waits until the previous operation's cancel request
-  has been delivered, so a cancel can never hit a later statement.
+  operation at a time**, and the next one waits until the previous operation's cancel requests
+  have been delivered, so a cancel can never hit a later statement.
+- **A cancel request is sent again until the operation ends.** The server ignores a cancel
+  request that arrives while its process waits for a statement, and an operation counts as
+  running from the moment it has its turn, before its statement reaches the server. So the
+  request is repeated after 100 ms, then at doubling intervals up to every 2 s, until the
+  operation finishes. A statement that finishes before any request reaches it keeps its
+  result: it did its work, and the operation reports that.
 - **Typed errors.** `ConnectError` tells apart configuration, missing password,
   authentication, TLS, network, timeout and other server errors; `QueryError` and `LostReason`
   do the same for statements and lost sessions. Logs record only a stable category, never the

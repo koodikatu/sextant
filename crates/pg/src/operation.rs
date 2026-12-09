@@ -6,8 +6,13 @@
 //!
 //! Cancelling a statement that is running on the server sends a real PostgreSQL cancel request.
 //! A cancel request hits whatever the server process is running when it arrives, so a session
-//! runs one operation at a time, and the next one waits until the cancel request of the previous
-//! one has been delivered. A cancel can therefore never stop a later statement by accident.
+//! runs one operation at a time, and the next one waits until the cancel requests of the previous
+//! one have been delivered. A cancel can therefore never stop a later statement by accident.
+//!
+//! A request that arrives before the server process has started the statement does nothing: the
+//! server ignores a cancel request while it waits for a statement. An operation is marked running
+//! before its statement reaches the server, so the request is sent again, at growing intervals,
+//! until the operation ends.
 //!
 //! When the runtime stops, every operation that hasn't finished ends as "runtime stopped" (or
 //! "canceled", if it was canceled first), even when the shutdown made its work fail with another
@@ -98,9 +103,15 @@ impl CancelHandle {
     /// Stops the operation, and returns at once without waiting for it to stop.
     ///
     /// - Still waiting for its turn on the session: it never runs, and ends as canceled.
-    /// - Running a statement: a PostgreSQL cancel request is sent to the server. The statement
-    ///   ends with the server's cancel, and the session stays usable. If it finishes before
-    ///   the request arrives, its result is kept.
+    /// - Running a statement: a PostgreSQL cancel request is sent to the server, and sent again
+    ///   at growing intervals (from 100 ms up to every 2 s) until the operation ends, so the
+    ///   cancel also stops a statement that the server had not started yet when the first
+    ///   request arrived. The statement ends as canceled, and the session stays usable: the next
+    ///   operation on the session runs only once every request sent has been delivered, so no
+    ///   request can stop it.
+    /// - Running a statement that finishes before a request reaches it: its result is kept, as
+    ///   the statement did its work. [`CancelHandle::is_cancel_requested`] still tells that the
+    ///   cancel was asked for.
     /// - Opening a connection: the attempt is abandoned.
     /// - Already finished, or already cancelled: nothing happens.
     pub fn cancel(&self) {
@@ -138,8 +149,8 @@ enum Phase {
 struct State {
     phase: Phase,
     canceled: bool,
-    /// The cancel request on its way to the server, if one was sent.
-    request: Option<JoinHandle<()>>,
+    /// The task that sends cancel requests until the operation finishes, if one was started.
+    requests: Option<JoinHandle<()>>,
 }
 
 /// How an operation is stopped.
@@ -148,6 +159,21 @@ enum Stop {
     Abort(OnceLock<AbortHandle>),
     /// Send a PostgreSQL cancel request for the session's server process.
     Request(CancelRequest),
+}
+
+/// How long to wait before sending the cancel request again, the first time.
+const FIRST_RESEND: Duration = Duration::from_millis(100);
+
+/// The longest wait between two cancel requests for the same operation.
+const LONGEST_RESEND: Duration = Duration::from_secs(2);
+
+/// The waits between the cancel requests of one operation: doubling from [`FIRST_RESEND`] up to
+/// [`LONGEST_RESEND`]. Quick at first, because a request that came too early is lost within a
+/// network round trip; slower later, because every request is a new connection to the server.
+fn resend_delays() -> impl Iterator<Item = Duration> {
+    std::iter::successors(Some(FIRST_RESEND), |delay| {
+        Some(delay.saturating_mul(2).min(LONGEST_RESEND))
+    })
 }
 
 /// What sending a cancel request needs.
@@ -161,7 +187,10 @@ pub(crate) struct CancelRequest {
 
 pub(crate) struct Control {
     state: Mutex<State>,
+    /// Notified when the operation is canceled.
     wake: Notify,
+    /// Notified when the operation finishes.
+    finished: Notify,
     stop: Stop,
 }
 
@@ -171,9 +200,10 @@ impl Control {
             state: Mutex::new(State {
                 phase: Phase::Queued,
                 canceled: false,
-                request: None,
+                requests: None,
             }),
             wake: Notify::new(),
+            finished: Notify::new(),
             stop,
         })
     }
@@ -195,7 +225,7 @@ impl Control {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn cancel(&self) {
+    fn cancel(self: &Arc<Self>) {
         let mut state = self.state();
         if state.canceled || state.phase == Phase::Finished {
             return;
@@ -211,12 +241,7 @@ impl Control {
             Stop::Request(request) => match state.phase {
                 Phase::Queued | Phase::Finished => {}
                 Phase::Running => {
-                    tracing::debug!("sending a cancel request");
-                    state.request = Some(request.runtime.spawn(send_cancel_request(
-                        request.token.clone(),
-                        request.tls.clone(),
-                        request.timeout,
-                    )));
+                    state.requests = Some(request.runtime.spawn(self.clone().send_requests()));
                 }
             },
         }
@@ -261,12 +286,40 @@ impl Control {
         true
     }
 
-    /// Marks the operation as finished, and returns the cancel request still on its way, which
-    /// the session waits for before it runs anything else.
+    /// Marks the operation as finished, and returns the task sending its cancel requests, if
+    /// any. The task stops sending, and ends once the request on its way, if any, has been
+    /// delivered. The session waits for it before it runs anything else.
     pub(crate) fn finish(&self) -> Option<JoinHandle<()>> {
         let mut state = self.state();
         state.phase = Phase::Finished;
-        state.request.take()
+        self.finished.notify_waiters();
+        state.requests.take()
+    }
+
+    /// Sends cancel requests until the operation finishes: the first at once, the next ones
+    /// after [`resend_delays`]. One at a time, so the last one sent is always delivered (or
+    /// given up on) before the task ends.
+    async fn send_requests(self: Arc<Self>) {
+        let Stop::Request(request) = &self.stop else {
+            return;
+        };
+        let mut delays = resend_delays();
+        loop {
+            tracing::debug!("sending a cancel request");
+            send_cancel_request(request.token.clone(), request.tls.clone(), request.timeout).await;
+            let delay = delays.next().unwrap_or(LONGEST_RESEND);
+            let finished = self.finished.notified();
+            let mut finished = std::pin::pin!(finished);
+            // Registered before the check, so finishing in between still ends the wait.
+            finished.as_mut().enable();
+            if self.state().phase == Phase::Finished {
+                return;
+            }
+            tokio::select! {
+                () = finished => return,
+                () = tokio::time::sleep(delay) => {}
+            }
+        }
     }
 }
 
@@ -390,6 +443,12 @@ mod tests {
 
     fn handle(rt: &tokio::runtime::Runtime) -> RuntimeHandle {
         RuntimeHandle::new(rt.handle().clone())
+    }
+
+    #[test]
+    fn cancel_requests_are_resent_quickly_at_first_then_less_often() {
+        let delays: Vec<_> = resend_delays().take(8).map(|d| d.as_millis()).collect();
+        assert_eq!(delays, [100, 200, 400, 800, 1600, 2000, 2000, 2000]);
     }
 
     #[test]
