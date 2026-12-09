@@ -18,6 +18,23 @@
 //! # Ok(())
 //! # }
 //! ```
+//!
+//! Scripts run with [`Session::execute`], which streams what each statement returns as
+//! [`Event`]s:
+//!
+//! ```no_run
+//! # async fn example(connection: sextant_pg::Connection) {
+//! use sextant_pg::Event;
+//! use sextant_pg::sql::Script;
+//!
+//! let mut execution = connection.user().execute(Script::new("SELECT 1; SELECT 2"));
+//! while let Some(event) = execution.next().await {
+//!     if let Event::Rows { statement, rows } = event {
+//!         println!("statement {statement}: {} more rows", rows.len());
+//!     }
+//! }
+//! # }
+//! ```
 
 pub mod connect;
 mod error;

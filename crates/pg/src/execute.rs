@@ -11,7 +11,7 @@
 //! channel, then the execution's event channel, which holds a few batches. When the UI stops
 //! reading, the engine stops reading the driver, the driver stops reading the socket, and the
 //! server waits until there is room. So a result of any size takes a few megabytes at most,
-//! and the first rows are passed on as soon as they arrive. See ADR 0011.
+//! and the first rows are passed on as soon as they arrive. See ADR 0012.
 //!
 //! # Cancelling
 //!
