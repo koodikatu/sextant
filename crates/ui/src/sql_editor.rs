@@ -41,7 +41,6 @@ use gpui_kit::{
     Pixels, Role, SharedString, Subscription, Task, TestSupportExt as _, WeakEntity, Window,
     actions, div, prelude::*, px,
 };
-use jiff::tz::TimeZone;
 use sextant_core::connection::ProfileId;
 use sextant_store::script::{self, Encoding, ReadError, Script};
 
@@ -262,6 +261,8 @@ pub struct SqlEditor {
     runs: running::Runs,
     /// The connection picker, while it is open.
     picker: Option<WeakEntity<ConnectionPicker>>,
+    /// The workspace the editor is open in, whose results panel shows what its scripts return.
+    workspace: Option<WeakEntity<Workspace>>,
     _changes: Subscription,
     _settings: Subscription,
     _connections: Subscription,
@@ -344,6 +345,7 @@ impl SqlEditor {
             executor: Rc::new(ManagerExecutor),
             runs: running::Runs::default(),
             picker: None,
+            workspace: None,
             _changes: changes,
             _settings: settings,
             _connections: connections,
@@ -553,8 +555,8 @@ impl Render for SqlEditor {
             .on_action(cx.listener(|this, _: &RunScript, window, cx| {
                 this.run_script(window, cx);
             }))
-            .on_action(cx.listener(|this, _: &CancelRun, _, cx| {
-                if !this.cancel_run(cx) {
+            .on_action(cx.listener(|this, _: &CancelRun, window, cx| {
+                if !this.cancel_run(window, cx) {
                     cx.propagate();
                 }
             }))
@@ -825,8 +827,8 @@ impl SqlEditor {
                         .xsmall()
                         .ghost()
                         .label(crate::t!(cx, "command-cancel-run"))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.cancel_run(cx);
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.cancel_run(window, cx);
                         })),
                 )
             })
@@ -845,20 +847,6 @@ fn guard_script(
     run: impl FnOnce(&mut Window, &mut App) + 'static,
 ) {
     run(window, cx);
-}
-
-/// Gives a run's events to the results panel, which reads them and shows what the statements
-/// return. Returns the events when there is no results panel to take them; the editor then
-/// reads them itself.
-///
-/// This is the hand-over point to the results grid (#21).
-fn show_results(
-    events: run::Observed,
-    _time_zone: TimeZone,
-    _window: &mut Window,
-    _cx: &mut App,
-) -> Option<run::Observed> {
-    Some(events)
 }
 
 /// The editor font size setting, in pixels.
@@ -893,9 +881,11 @@ pub(crate) fn new_editor(
     cx: &mut Context<Workspace>,
 ) -> Entity<SqlEditor> {
     let connection = workspace.active_connection(cx);
+    let opener = cx.weak_entity();
     let editor = cx.new(|cx| {
         let mut editor = SqlEditor::new(window, cx);
         editor.connection = connection;
+        editor.workspace = Some(opener);
         editor
     });
     workspace.open_tab(editor.clone(), window, cx);
@@ -949,9 +939,11 @@ pub fn open_file(path: PathBuf, window: &mut Window, cx: &mut Context<Workspace>
                     Ok(script) => {
                         remember_directory(&file, cx);
                         let connection = workspace.active_connection(cx);
+                        let opener = cx.weak_entity();
                         let editor = cx.new(|cx| {
                             let mut editor = SqlEditor::for_file(file, script, window, cx);
                             editor.connection = connection;
+                            editor.workspace = Some(opener);
                             editor
                         });
                         workspace.open_tab(editor, window, cx);

@@ -3,21 +3,26 @@
 //!
 //! The editor builds a [`Script`] from its text (the statement splitter decides where
 //! statements are), starts it through a [`ScriptExecutor`], and follows the engine's events in
-//! a [`RunModel`] for its status line. The events go on to the results panel, which shows the
-//! rows (#21); the editor only watches them pass ([`Observed`]).
+//! a [`RunModel`] for its status line. The events go on to the workspace's results panel, which
+//! shows the rows; the editor only watches them pass ([`Observed`]). While the panel holds the
+//! events, cancel goes through the panel, which may have stopped reading at its fetch limit.
 //!
 //! Error positions are offsets into the text as it was when the run started. The editor marks
 //! every statement of the run with a tracked range when it starts, so a later error still lands
 //! on the right place after the user typed elsewhere in the meantime.
 
+use std::cell::Cell;
 use std::ops::Range;
+use std::rc::Rc;
 use std::time::Duration;
 
 use gpui_kit::base::input::{
     RangeDecoration, RangeDecorationCollection, RangeDecorationStyle, Rope, TextDecoration,
     TextDecorationCollection,
 };
-use gpui_kit::{App, Context, HighlightStyle, SharedString, Task, UnderlineStyle, Window};
+use gpui_kit::{
+    App, Context, HighlightStyle, SharedString, Task, UnderlineStyle, WeakEntity, Window,
+};
 use jiff::tz::TimeZone;
 use sextant_core::connection::ProfileId;
 use sextant_pg::Event;
@@ -26,6 +31,7 @@ use sextant_pg::sql::Script;
 use super::SqlEditor;
 use super::run::{Observed, RunModel, ScriptEvents, StatementError, read_to_end};
 use crate::connections::{SessionState, manager};
+use crate::results::ResultsPanel;
 use crate::t;
 use crate::theme::{ActiveTokens as _, scale};
 
@@ -102,7 +108,7 @@ impl ScriptExecutor for ManagerExecutor {
         let connection = manager(cx).read(cx).connection(connection)?;
         let session = connection.user();
         Some(Started {
-            events: Box::new(session.execute(script)),
+            events: Box::new(session.execute(crate::results::with_fetch_size(script, cx))),
             time_zone: session.time_zone(),
         })
     }
@@ -146,11 +152,13 @@ pub(super) struct ActiveRun {
     pub(super) model: RunModel,
     /// Cancels the script.
     cancel: Box<dyn Fn()>,
+    /// The results panel that reads the script's events, and whether it still holds them.
+    shown_in: Option<(WeakEntity<ResultsPanel>, Rc<Cell<bool>>)>,
     /// The editor's text when the run started.
     text: Rope,
     /// Redraws the elapsed time while the script runs.
     _ticker: Option<Task<()>>,
-    /// Reads the events when the results panel doesn't.
+    /// Reads the events when the editor is not in a workspace, so no results panel does.
     _reader: Option<Task<()>>,
 }
 
@@ -233,14 +241,25 @@ impl SqlEditor {
 
     /// Cancels the running script, or the run waiting for its connection. Returns whether there
     /// was one to cancel.
-    pub fn cancel_run(&mut self, cx: &mut Context<Self>) -> bool {
+    pub fn cancel_run(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.runs.pending.take().is_some() {
             cx.notify();
             return true;
         }
         match &mut self.runs.active {
             Some(run) if !run.model.is_ended() => {
-                (run.cancel)();
+                // While the results panel holds the events, it cancels: it may have stopped
+                // reading at its fetch limit, and reads on to the end once canceled.
+                let panel = run
+                    .shown_in
+                    .as_ref()
+                    .filter(|(_, held)| held.get())
+                    .and_then(|(panel, _)| panel.upgrade());
+                let canceled = panel
+                    .is_some_and(|panel| panel.update(cx, |panel, cx| panel.cancel(window, cx)));
+                if !canceled {
+                    (run.cancel)();
+                }
                 run.model.request_cancel();
                 cx.notify();
                 true
@@ -465,14 +484,22 @@ impl SqlEditor {
         let events = Observed::new(started.events, observer, move |rest, observer| {
             foreground.spawn(read_to_end(rest, observer)).detach();
         });
-        let reader = match super::show_results(events, started.time_zone, window, cx) {
-            None => None,
-            Some(events) => {
+        let held = events.held();
+        let workspace = self.workspace.as_ref().and_then(WeakEntity::upgrade);
+        let (shown_in, reader) = match workspace {
+            Some(workspace) => {
+                let panel = workspace.update(cx, |workspace, cx| {
+                    workspace.show_results(events, started.time_zone, window, cx)
+                });
+                (Some((panel, held)), None)
+            }
+            // Not in a workspace: the editor reads the events itself.
+            None => {
                 let events: Box<dyn ScriptEvents> = Box::new(events);
-                Some(
-                    cx.foreground_executor()
-                        .spawn(read_to_end(events, Box::new(|_| {}))),
-                )
+                let reader = cx
+                    .foreground_executor()
+                    .spawn(read_to_end(events, Box::new(|_| {})));
+                (None, Some(reader))
             }
         };
         let ticker = cx.spawn(async move |this, cx| {
@@ -494,6 +521,7 @@ impl SqlEditor {
             id,
             model: RunModel::new(&script, now),
             cancel,
+            shown_in,
             text: self.editor.read(cx).text().clone(),
             _ticker: Some(ticker),
             _reader: reader,

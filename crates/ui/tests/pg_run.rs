@@ -207,6 +207,13 @@ async fn the_statement_at_the_cursor_runs_after_its_connection_opens(cx: &mut Te
     app.render(cx);
     let status = app.status(cx, &editor);
     assert!(status.starts_with("3 rows in "), "{status}");
+    let panel = app
+        .workspace
+        .read_with(cx, |workspace, _| workspace.results().clone());
+    let fetched = panel.read_with(cx, |panel, cx| {
+        panel.read_active(cx, |grid| grid.set().fetched())
+    });
+    assert_eq!(fetched, Some(3), "the rows are in the results grid");
     let state = cx.update(|cx| {
         connections::manager(cx)
             .read(cx)

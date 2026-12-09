@@ -512,6 +512,109 @@ async fn escape_cancels_the_running_query(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+async fn results_show_in_the_results_panel_while_typing_goes_on(cx: &mut TestAppContext) {
+    let app = Harness::open(cx).await;
+    let workspace = app.workspace.clone();
+    cx.update_window(app.window, |_, window, cx| {
+        workspace.update(cx, |workspace, cx| workspace.toggle_results(window, cx));
+    })
+    .unwrap();
+    assert!(!workspace.read_with(cx, |workspace, _| workspace.results_visible()));
+    let editor = app.editor(cx, "SELECT n FROM t|");
+
+    app.press(cx, "secondary-enter");
+    app.send(
+        cx,
+        [
+            Event::Started { statement: 0 },
+            Event::Columns {
+                statement: 0,
+                columns: int_column(),
+            },
+            Event::Rows {
+                statement: 0,
+                rows: vec![vec![Value::Int4(7)]; 2],
+            },
+        ],
+    );
+    let panel = workspace.read_with(cx, |workspace, _| workspace.results().clone());
+    assert!(
+        workspace.read_with(cx, |workspace, _| workspace.results_visible()),
+        "the hidden panel shows"
+    );
+    let fetched = panel.read_with(cx, |panel, cx| {
+        panel.read_active(cx, |grid| grid.set().fetched())
+    });
+    assert_eq!(fetched, Some(2), "the rows reached the grid");
+    assert!(panel.read_with(cx, |panel, _| panel.is_running()));
+    let focused = cx
+        .update_window(app.window, |_, window, cx| {
+            editor.read(cx).focus_handle(cx).is_focused(window)
+        })
+        .unwrap();
+    assert!(focused, "focus stays in the editor");
+
+    app.send(cx, completed(0, 2).into_iter().skip(1));
+    app.send(cx, [Event::Ended(Outcome::Completed)]);
+    assert_eq!(
+        panel.read_with(cx, |panel, _| panel.outcome().cloned()),
+        Some(Outcome::Completed)
+    );
+    let status = app.status(cx, &editor);
+    assert!(status.starts_with("2 rows in "), "{status}");
+}
+
+#[gpui_kit::test]
+async fn escape_in_the_editor_cancels_a_script_paused_at_the_fetch_limit(cx: &mut TestAppContext) {
+    let app = Harness::open(cx).await;
+    let panel = app
+        .workspace
+        .read_with(cx, |workspace, _| workspace.results().clone());
+    panel.update(cx, |panel, _| panel.set_fetch_limit(2));
+    let editor = app.editor(cx, "SELECT n FROM t|");
+    app.press(cx, "secondary-enter");
+    app.send(
+        cx,
+        [
+            Event::Started { statement: 0 },
+            Event::Columns {
+                statement: 0,
+                columns: int_column(),
+            },
+            Event::Rows {
+                statement: 0,
+                rows: vec![vec![Value::Int4(7)]; 3],
+            },
+            Event::Finished {
+                statement: 0,
+                result: Err(Failure {
+                    error: QueryError::Canceled,
+                    position: None,
+                }),
+            },
+            Event::Ended(Outcome::Canceled),
+        ],
+    );
+    assert!(
+        panel.read_with(cx, |panel, _| panel.is_paused()),
+        "the panel stopped reading"
+    );
+    assert!(!editor.read_with(cx, |editor, _| editor.last_run().unwrap().is_ended()));
+
+    app.press(cx, "escape");
+    assert!(app.executor.canceled(), "the cancel reached the script");
+    let status = app.status(cx, &editor);
+    assert!(
+        status.starts_with("Canceled after "),
+        "the panel read on to the end: {status}"
+    );
+    assert_eq!(
+        panel.read_with(cx, |panel, _| panel.outcome().cloned()),
+        Some(Outcome::Canceled)
+    );
+}
+
+#[gpui_kit::test]
 async fn closing_the_editor_cancels_its_running_query(cx: &mut TestAppContext) {
     let app = Harness::open(cx).await;
     app.editor(cx, "SELECT pg_sleep(60)|");

@@ -2,45 +2,24 @@
 //! rows came back, and how the script ended.
 //!
 //! [`RunModel`] is plain state, fed with the query engine's [`Event`]s, so it is tested without
-//! a window or a server. [`ScriptEvents`] is where the events come from: the engine's
-//! [`Execution`], or a scripted source in tests. [`Observed`] lets the results panel read the
-//! events while the editor sees each one pass.
+//! a window or a server. The events come from a [`ScriptEvents`] source: the engine's
+//! [`sextant_pg::Execution`], or a scripted source in tests. [`Observed`] lets the results panel
+//! read the events while the editor sees each one pass.
 
+use std::cell::Cell;
 use std::future::Future;
 use std::ops::Range;
 use std::pin::Pin;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui_kit::{App, SharedString};
 use sextant_core::query::TextPosition;
 use sextant_pg::sql::Script;
-use sextant_pg::{Completion, Event, Execution, Failure, Outcome, QueryError, ServerError};
+use sextant_pg::{Completion, Event, Failure, Outcome, QueryError, ServerError};
 
+pub use crate::results::ScriptEvents;
 use crate::t;
-
-/// The events of a running script, read one at a time, and a way to cancel it.
-///
-/// [`Execution`] is the real source. The trait lets tests feed events they make up, without a
-/// server.
-pub trait ScriptEvents: 'static {
-    /// The next event; `None` after the last.
-    fn next(&mut self) -> Pin<Box<dyn Future<Output = Option<Event>> + '_>>;
-
-    /// A function that cancels the script, usable while [`ScriptEvents::next`] is awaited
-    /// elsewhere.
-    fn canceler(&self) -> Box<dyn Fn()>;
-}
-
-impl ScriptEvents for Execution {
-    fn next(&mut self) -> Pin<Box<dyn Future<Output = Option<Event>> + '_>> {
-        Box::pin(Execution::next(self))
-    }
-
-    fn canceler(&self) -> Box<dyn Fn()> {
-        let handle = self.cancel_handle();
-        Box::new(move || handle.cancel())
-    }
-}
 
 /// Sees each event of a script as it passes.
 pub type Observer = Box<dyn FnMut(&Event)>;
@@ -59,6 +38,8 @@ pub struct Observed {
     /// Reads what is left after the reader dropped the events.
     drain: Option<Drain>,
     ended: bool,
+    /// Whether the reader still holds the events: true until they are dropped.
+    held: Rc<Cell<bool>>,
 }
 
 impl Observed {
@@ -74,7 +55,14 @@ impl Observed {
             observer: Some(Box::new(observer)),
             drain: Some(Box::new(drain)),
             ended: false,
+            held: Rc::new(Cell::new(true)),
         }
+    }
+
+    /// A flag that is true while the reader still holds these events, and turns false when it
+    /// drops them.
+    pub fn held(&self) -> Rc<Cell<bool>> {
+        self.held.clone()
     }
 }
 
@@ -108,6 +96,7 @@ impl ScriptEvents for Observed {
 
 impl Drop for Observed {
     fn drop(&mut self) {
+        self.held.set(false);
         if self.ended {
             return;
         }

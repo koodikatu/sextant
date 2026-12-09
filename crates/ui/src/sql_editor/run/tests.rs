@@ -393,7 +393,10 @@ async fn events_left_when_the_reader_stops_are_still_observed(cx: &mut TestAppCo
         executor.spawn(read_to_end(rest, observer)).detach();
     });
     assert_eq!(observed.next().await, Some(Event::Started { statement: 0 }));
+    let held = observed.held();
+    assert!(held.get(), "the reader holds the events");
     drop(observed);
+    assert!(!held.get(), "the reader let go of them");
     cx.run_until_parked();
     assert_eq!(
         seen.borrow().last(),

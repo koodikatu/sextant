@@ -33,6 +33,7 @@ use gpui_kit::{
     Stateful, Subscription, Task, TestSupportExt as _, WeakEntity, Window, actions, div,
     prelude::*,
 };
+use jiff::tz::TimeZone;
 use std::collections::HashMap;
 
 use sextant_core::APP_NAME;
@@ -48,7 +49,7 @@ use crate::connections::{
     SessionState,
 };
 use crate::palette::CommandPalette;
-use crate::results::ResultsPanel;
+use crate::results::{ResultsPanel, ScriptEvents};
 use crate::settings::{self, OpenSettings, SettingsView};
 use crate::sql_editor::{NewSqlEditor, OpenSqlFile, SqlEditor};
 use crate::theme::{ActiveTokens as _, scale};
@@ -442,6 +443,23 @@ impl Workspace {
     /// The results panel, which shows what a script returns.
     pub fn results(&self) -> &Entity<ResultsPanel> {
         &self.results
+    }
+
+    /// Shows the results of a script in the results panel, in place of what it showed, and
+    /// shows the panel if it is hidden. Focus stays where it is, so typing goes on in the
+    /// editor that ran the script. Returns the panel.
+    pub fn show_results(
+        &mut self,
+        events: impl ScriptEvents,
+        time_zone: TimeZone,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> WeakEntity<ResultsPanel> {
+        self.results_visible = true;
+        self.results
+            .update(cx, |panel, cx| panel.show(events, time_zone, window, cx));
+        cx.notify();
+        self.results.downgrade()
     }
 
     /// The command palette, while it is open or closing.
