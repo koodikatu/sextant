@@ -37,6 +37,8 @@ pub const SIZE_PANE_HEADER: Pixels = px(30.);
 pub const SIZE_STATUSBAR: Pixels = px(24.);
 /// Size of icons.
 pub const SIZE_ICON: Pixels = px(16.);
+/// A status dot, such as the mark of a tab with unsaved changes.
+pub const SIZE_DOT: Pixels = px(8.);
 /// Width of dividers and outlines. The focus ring is twice this.
 pub const SIZE_BORDER: Pixels = px(1.);
 
@@ -67,6 +69,21 @@ pub const SIZE_PALETTE_WIDTH: Pixels = px(560.);
 /// Tallest the command palette's list grows before it scrolls.
 pub const SIZE_PALETTE_LIST: Pixels = px(360.);
 
+/// Narrowest a results grid column can be.
+pub const SIZE_GRID_COLUMN_MIN: Pixels = px(48.);
+/// Widest a results grid column is sized to fit its values, and can be dragged.
+pub const SIZE_GRID_COLUMN_MAX: Pixels = px(480.);
+/// How far one keyboard step widens or narrows a results grid column.
+pub const SIZE_GRID_COLUMN_STEP: Pixels = px(24.);
+/// The width of a character of the data font, used to size grid columns when the font can't
+/// be measured.
+pub const SIZE_GRID_CHAR: Pixels = px(8.);
+/// Width of the filter box in the results panel's header.
+pub const SIZE_RESULTS_FILTER: Pixels = px(200.);
+/// Width of the cell viewer dialog.
+pub const SIZE_VIEWER_WIDTH: Pixels = px(640.);
+/// Height of the text in the cell viewer dialog.
+pub const SIZE_VIEWER_HEIGHT: Pixels = px(360.);
 /// Width of the connection form.
 pub const SIZE_DIALOG_FORM: Pixels = px(600.);
 /// Width of a dialog that asks for one value, such as a password.

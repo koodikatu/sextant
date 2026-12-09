@@ -28,12 +28,41 @@ could stop the next statement instead of the one the user meant.
   without TLS when the TLS handshake fails, as libpq does in every supported version (a
   downgrade, but `prefer` never protects against an active attacker, and the session reports
   that it is not encrypted); `require` checks the server like `verify-ca` when a root
-  certificate is given; `verify-ca` checks the chain but not the host name; `verify-full`
-  checks both. Root certificate, revocation list and client certificate default to libpq's
-  files in `~/.postgresql` when they exist; `sslrootcert=system` trusts the operating system's
+  certificate is available; `verify-ca` checks the chain but not the host name; `verify-full`
+  checks both. With `allow` and `prefer`, a root certificate also makes Sextant check the
+  server like `verify-ca`, as libpq does, but never refuse it (see below). Root certificate,
+  revocation list and client certificate default to libpq's files in `~/.postgresql` when
+  they exist; `sslrootcert=system` trusts the operating system's
   authorities. Files named explicitly must exist. Unix sockets never use TLS.
-- **The connector records whether a TLS session was made**, so every session reports its
-  `Encryption`: none, or TLS with no, CA or full verification. The UI shows this.
+- **A root certificate never weakens `allow` or `prefer`.** libpq decides whether to check the
+  server from the root certificate, not from the `sslmode`: when one is available (named,
+  `system`, or `~/.postgresql/root.crt`), it checks the server like `verify-ca` in every mode,
+  and refuses a certificate the root certificate doesn't trust. Under `prefer` the refused
+  handshake then leads to a session *without* TLS; under `allow` the connection fails. Sextant
+  checks the certificate the same way, and a session whose certificate passes reports CA
+  verification. It deliberately differs on a certificate that fails: the TLS session goes on,
+  and reports that the server was not verified, exactly as without a root certificate.
+  - Matching libpq would trade an encrypted session for a plain-text one. Against an active
+    attacker that changes nothing: `prefer` can always be pushed to plain text by refusing
+    TLS, and an unverified session never claims more than it has. Against a passive
+    eavesdropper it is strictly worse: queries and results become readable, a `password`
+    login sends the password itself, and an `md5` one a hash that can be attacked offline.
+    What usually triggers it is innocent: a default `root.crt` for one set of servers, and
+    the default `prefer` to another server with a self-signed certificate (a local or
+    development server, for example). libpq silently turns those sessions to plain text.
+  - An unverified TLS session also keeps SCRAM channel binding, so a man in the middle still
+    can't relay a SCRAM login. A plain-text session can't be bound.
+  - Under `allow`, the server has already refused the session without TLS, so failing gains
+    nothing either. Treating both modes alike keeps one rule: in `allow` and `prefer`, a root
+    certificate only ever raises the verification a session reports.
+  - Users who want a certificate refused use `verify-ca`, `verify-full`, or `require` with a
+    root certificate, all of which behave as in libpq.
+
+  The certificate is checked after the handshake, with the same verifier as `verify-ca`, so a
+  failed check doesn't cost another connection attempt.
+- **The connector records whether a TLS session was made, and how much of the server it
+  checked**, so every session reports the `Encryption` it actually got: none, or TLS with no,
+  CA or full verification. The UI shows this.
 - **Each connection has two sessions**: the user's and a metadata session. The metadata session
   starts with `default_transaction_read_only=on` (a startup option, not SQL) and its own
   `application_name`, so it can't write and is easy to tell apart in `pg_stat_activity`.

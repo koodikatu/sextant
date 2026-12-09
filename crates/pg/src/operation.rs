@@ -146,8 +146,9 @@ struct State {
 enum Stop {
     /// Abort the task: for work with nothing running on the server, like a connection attempt.
     Abort(OnceLock<AbortHandle>),
-    /// Send a PostgreSQL cancel request for the session's server process.
-    Request(CancelRequest),
+    /// Send a PostgreSQL cancel request for the session's server process. Boxed: it is far
+    /// larger than an abort handle.
+    Request(Box<CancelRequest>),
 }
 
 /// What sending a cancel request needs.
@@ -186,7 +187,7 @@ impl Control {
 
     /// Control for an operation on a session, stopped by a cancel request.
     pub(crate) fn for_session(request: CancelRequest) -> Arc<Self> {
-        Self::new(Stop::Request(request))
+        Self::new(Stop::Request(Box::new(request)))
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
