@@ -20,9 +20,17 @@ unic-langid.workspace = true
 
 [dev-dependencies]
 gpui-kit = { workspace = true, features = ["test-support"] }
+criterion.workspace = true
 fluent-syntax.workspace = true
+futures-util.workspace = true
 proptest.workspace = true
+sextant-pg = { workspace = true, features = ["test-support"] }
 tempfile = "3"
+tokio = { workspace = true, features = ["rt", "net", "time"] }
+
+[[bench]]
+name = "grid"
+harness = false
 
 [lints]
 workspace = true

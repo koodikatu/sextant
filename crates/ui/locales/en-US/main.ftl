@@ -18,8 +18,6 @@ workspace-sidebar-empty = No connections yet.
 workspace-editor-title = Editor
 # The title of the results panel at the bottom. Also its accessible name.
 workspace-results-title = Results
-# Shown in the results panel before any query has run.
-workspace-results-empty = Run a query to see its results here.
 # Tooltip of the small button that closes a tab.
 workspace-tab-close = Close tab
 
@@ -45,6 +43,124 @@ workspace-resize-mode-sidebar = Sidebar
 workspace-resize-mode-results = Results
 # In the resize hint, after the Escape key, which ends resizing.
 workspace-resize-mode-done = Done
+
+## Results panel: the grid of a query's results, at the bottom of the window
+
+# The title in the results panel's header. Also the accessible name of the grid.
+results-title = Results
+results-empty = Run a query to see its results here.
+# The tab of one result when a script returned several.
+# Variables:
+#   $number (Number) - the result's number, counted from 1.
+results-tab = Result { $number }
+# Shown in the grid of a result with no rows.
+results-no-rows = No rows
+# Shown in the grid when the filter matches none of the fetched rows.
+results-no-matching-rows = No rows match the filter
+# Placeholder of the box that filters the fetched rows.
+results-filter-placeholder = Filter rows
+# Button shown when fetching stopped at the fetch limit: fetches more rows.
+results-fetch-more = Fetch more
+# Button shown while a query runs: cancels it.
+results-cancel = Cancel
+# A binary (bytea) value in a cell: its hex digits, then its size.
+# Variables:
+#   $value (String) - the start of the value in hex, such as \x0102…
+#   $bytes (Number) - the size of the value in bytes.
+results-cell-bytes = { $value } ({ $bytes ->
+    [one] 1 byte
+   *[other] { $bytes } bytes
+})
+
+# Status line of the results panel, for the result shown.
+# Variables:
+#   $rows (Number) - how many rows were fetched.
+results-status-streaming = { $rows ->
+    [one] 1 row so far…
+   *[other] { $rows } rows so far…
+}
+results-status-paused = { $rows ->
+    [one] Paused at the fetch limit after 1 row. More rows are waiting.
+   *[other] Paused at the fetch limit after { $rows } rows. More rows are waiting.
+}
+# Variables:
+#   $rows (Number) - how many rows the result has.
+#   $duration (String) - how long the query took, such as "35 ms".
+results-status-complete = { $rows ->
+    [one] 1 row in { $duration }
+   *[other] { $rows } rows in { $duration }
+}
+results-status-canceled-after = { $rows ->
+    [one] Canceled after 1 row
+   *[other] Canceled after { $rows } rows
+}
+results-status-failed-after = { $rows ->
+    [one] Failed after 1 row
+   *[other] Failed after { $rows } rows
+}
+# The status line with a note after it, such as the filter's.
+# Variables:
+#   $status (String) - the status.
+#   $note (String) - the note.
+results-status-with-note = { $status } · { $note }
+# Note while the fetched rows are being sorted or filtered.
+results-status-sorting = Sorting…
+# Note while a filter is on.
+# Variables:
+#   $shown (Number) - how many fetched rows match the filter.
+results-status-matching = { $shown ->
+    [one] 1 matches the filter
+   *[other] { $shown } match the filter
+}
+# Status line while a script runs and has returned no rows yet.
+results-status-running = Running…
+# Status line of a script that was canceled before it returned rows.
+results-status-canceled = Canceled
+# Status line of a script that ended without returning rows.
+results-status-done = Done
+# Status line of a script whose last statement changed rows or returned none.
+# Variables:
+#   $rows (Number) - how many rows the statement changed.
+#   $duration (String) - how long it took, such as "35 ms".
+results-status-statement-done = { $rows ->
+    [one] 1 row affected in { $duration }
+   *[other] { $rows } rows affected in { $duration }
+}
+# Status line of a script that could not go on.
+# Variables:
+#   $reason (String) - why, such as "The connection to the server was lost."
+results-status-interrupted = Stopped: { $reason }
+# Shown under the header when a statement of the script failed.
+# Variables:
+#   $statement (Number) - the statement's number in the script, counted from 1.
+#   $message (String) - the error message, usually PostgreSQL's own.
+results-error-statement = Statement { $statement } failed: { $message }
+results-error-canceled = The query was canceled.
+results-error-connection-lost = The connection to the server was lost.
+results-error-protocol = The server sent an unexpected response.
+results-error-runtime-stopped = Sextant stopped the connection.
+# A duration below a second.
+# Variables:
+#   $ms (Number) - milliseconds.
+results-duration-ms = { $ms } ms
+# A duration of a second or more.
+# Variables:
+#   $seconds (String) - seconds with one decimal, such as "1.5".
+results-duration-s = { $seconds } s
+
+# The title of the cell viewer, which shows one value in full.
+# Variables:
+#   $column (String) - the column's name.
+#   $type (String) - the column's type, such as "jsonb".
+results-viewer-title = { $column } ({ $type })
+# Shown in the cell viewer for a NULL value.
+results-viewer-null = NULL: no value
+# Shown in the cell viewer under a value too long to show whole.
+# Variables:
+#   $chars (Number) - how many characters are shown.
+results-viewer-truncated = Showing the first { $chars } characters. Copy value copies all of it.
+# Button in the cell viewer that copies the whole value.
+results-viewer-copy = Copy value
 
 ## Commands: the names of actions in the command palette and in the keymap file
 
@@ -132,3 +248,42 @@ keymap-file-header =
     "secondary" is Command on macOS and Control elsewhere. Join modifiers and a key with "-",
     such as "ctrl-shift-p". Separate keystrokes that are pressed one after another with a space,
     such as "ctrl-k ctrl-s". An empty list removes every shortcut of the action.
+command-results-move-up = Results: move up
+command-results-move-down = Results: move down
+command-results-move-left = Results: move left
+command-results-move-right = Results: move right
+command-results-move-page-up = Results: move one page up
+command-results-move-page-down = Results: move one page down
+command-results-move-to-row-start = Results: move to the first column
+command-results-move-to-row-end = Results: move to the last column
+command-results-move-to-top = Results: move to the first row
+command-results-move-to-bottom = Results: move to the last row
+command-results-select-up = Results: extend the selection up
+command-results-select-down = Results: extend the selection down
+command-results-select-left = Results: extend the selection left
+command-results-select-right = Results: extend the selection right
+command-results-select-page-up = Results: extend the selection one page up
+command-results-select-page-down = Results: extend the selection one page down
+command-results-select-to-row-start = Results: extend the selection to the first column
+command-results-select-to-row-end = Results: extend the selection to the last column
+command-results-select-to-top = Results: extend the selection to the first row
+command-results-select-to-bottom = Results: extend the selection to the last row
+command-results-select-rows = Results: select whole rows
+command-results-select-all = Results: select all
+command-results-copy = Results: copy
+command-results-copy-with-headers = Results: copy with column names
+command-results-copy-as-csv = Results: copy as CSV
+command-results-copy-as-json = Results: copy as JSON
+command-results-copy-as-sql-values = Results: copy as SQL values
+command-results-open-cell-viewer = Results: show the whole value
+command-results-sort-by-column = Results: sort by this column
+command-results-filter-rows = Results: filter rows
+command-results-widen-column = Results: widen the column
+command-results-narrow-column = Results: narrow the column
+command-results-fit-column = Results: fit the column to its values
+command-results-next-result = Results: next result
+command-results-previous-result = Results: previous result
+# Fetches more rows of a result that stopped at the fetch limit.
+command-results-fetch-more = Results: fetch more rows
+# Cancels the running query with a cancel request to the server.
+command-results-cancel-query = Results: cancel the query

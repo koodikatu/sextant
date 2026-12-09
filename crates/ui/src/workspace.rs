@@ -40,6 +40,7 @@ pub use tabs::TabSet;
 
 use crate::commands::{self, CommandSpec};
 use crate::palette::CommandPalette;
+use crate::results::ResultsPanel;
 use crate::theme::{ActiveTokens as _, scale};
 
 /// The key context of the workspace. Its bindings apply wherever focus is in the main window.
@@ -223,6 +224,8 @@ pub struct Workspace {
     /// The editor area itself: focused when it shows the empty state.
     editor_focus: FocusHandle,
     results_focus: FocusHandle,
+    /// The results of the last script run, in the results panel.
+    results: Entity<ResultsPanel>,
     sidebar_visible: bool,
     results_visible: bool,
     tabs: TabSet<OpenTab>,
@@ -276,6 +279,7 @@ impl Workspace {
             sidebar_focus: cx.focus_handle(),
             editor_focus: cx.focus_handle(),
             results_focus: cx.focus_handle(),
+            results: cx.new(|cx| ResultsPanel::new(window, cx)),
             sidebar_visible: true,
             results_visible: true,
             tabs: TabSet::new(),
@@ -340,6 +344,11 @@ impl Workspace {
         self.results_split.read(cx).sizes().get(1).copied()
     }
 
+    /// The results panel, which shows what a script returns.
+    pub fn results(&self) -> &Entity<ResultsPanel> {
+        &self.results
+    }
+
     /// The command palette, while it is open or closing.
     pub fn command_palette(&self) -> Option<Entity<CommandPalette>> {
         self.palette.as_ref().and_then(WeakEntity::upgrade)
@@ -370,6 +379,7 @@ impl Workspace {
         }
         let target = match (area, self.tabs.active()) {
             (Area::Editor, Some(tab)) => (tab.focus_handle)(cx),
+            (Area::Results, _) => self.results.focus_handle(cx),
             _ => self.area_focus(area).clone(),
         };
         target.focus(window, cx);
@@ -835,14 +845,8 @@ impl Workspace {
         pane("workspace-results", &self.results_focus, cx)
             .aria_label(crate::t!(cx, "workspace-results-title"))
             .bg(tokens.surface_pane)
-            .child(pane_header(crate::t!(cx, "workspace-results-title"), cx))
-            .child(
-                div()
-                    .flex_1()
-                    .p(scale::SPACE_MD)
-                    .text_color(tokens.text_muted)
-                    .child(crate::t!(cx, "workspace-results-empty")),
-            )
+            .overflow_hidden()
+            .child(self.results.clone())
             .children(focus_ring(focused, cx))
     }
 }
@@ -940,7 +944,7 @@ fn focus_ring(focused: bool, cx: &App) -> Option<impl IntoElement> {
     })
 }
 
-/// The title row at the top of the sidebar and the results panel.
+/// The title row at the top of the sidebar.
 fn pane_header(title: SharedString, cx: &App) -> impl IntoElement {
     let tokens = *cx.tokens();
     h_flex()

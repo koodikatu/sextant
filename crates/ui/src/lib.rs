@@ -6,6 +6,7 @@ pub mod commands;
 pub mod i18n;
 pub mod keymap;
 pub mod palette;
+pub mod results;
 pub mod theme;
 pub mod workspace;
 
@@ -41,6 +42,7 @@ pub fn init(cx: &mut App) {
                 .default_keys(&["secondary-q"]),
         ],
     );
+    results::init(cx);
     workspace::init(cx);
     keymap::init(cx);
 }
