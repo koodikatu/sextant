@@ -123,16 +123,32 @@ async fn names_are_quoted_exactly_as_the_server_quotes_them() {
         .await
         .unwrap();
     assert!(rows.len() > 400);
+    let version: i32 = client
+        .query_one("SELECT current_setting('server_version_num')::int", &[])
+        .await
+        .unwrap()
+        .get(0);
     for row in rows {
         let word: String = row.get(0);
         let category: String = row.get(1);
         let quoted: String = row.get(2);
+        // Names are quoted when any supported server needs it, so on an older server a few
+        // key words that it has as unreserved are quoted too.
+        let newer = complete::RESERVED_SINCE_17.contains(&word.as_str());
         assert_eq!(
             complete::is_quoted_keyword(&word),
-            category != "U",
+            category != "U" || newer,
             "category of {word}"
         );
-        assert_eq!(complete::quote_identifier(&word), quoted, "quoting {word}");
+        if newer && version >= 170_000 {
+            assert_ne!(category, "U", "{word} is reserved since 17");
+        }
+        if category == "U" && newer {
+            assert_eq!(quoted, word, "{word} needs no quotes on this server");
+            assert_eq!(complete::quote_identifier(&word), format!("\"{word}\""));
+        } else {
+            assert_eq!(complete::quote_identifier(&word), quoted, "quoting {word}");
+        }
     }
     for name in [
         "orders",

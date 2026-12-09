@@ -25,7 +25,9 @@ use sextant_core::schema::{
 pub use context::{
     Cte, CursorContext, Position, RelationClause, RelationName, RelationRef, analyze,
 };
-pub use ident::{identifier_name, is_quoted_keyword, parse_search_path, quote_identifier};
+pub use ident::{
+    RESERVED_SINCE_17, identifier_name, is_quoted_keyword, parse_search_path, quote_identifier,
+};
 
 /// The schema PostgreSQL searches first, whether or not the search path lists it.
 pub const SYSTEM_SCHEMA: &str = "pg_catalog";

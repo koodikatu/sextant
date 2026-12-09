@@ -7,8 +7,10 @@ use crate::lexer::TokenKind;
 
 /// The key words that can't always stand as a bare identifier: every category but unreserved
 /// (reserved, type or function name, and column name key words), in byte order. The union of
-/// every supported major version; their categories haven't changed between them. The
-/// `pg_complete` integration test checks it against `pg_get_keywords()` of each server.
+/// every supported major version, so that a name is quoted when any of them needs it: a script
+/// can run on any server, and quoting a name that doesn't need it changes nothing. Older
+/// versions need fewer: [`RESERVED_SINCE_17`] are unreserved in 16 and not key words in 15. The
+/// `pg_complete` integration test checks the list against `pg_get_keywords()` of each server.
 const QUOTED_KEYWORDS: &[&str] = &[
     "all",
     "analyse",
@@ -176,8 +178,21 @@ const QUOTED_KEYWORDS: &[&str] = &[
     "xmltable",
 ];
 
-/// Whether `word` is a key word that a name must be quoted to be: any key word that isn't
-/// unreserved, in any letter case.
+/// The key words of [`QUOTED_KEYWORDS`] that PostgreSQL 16 still has as unreserved. They became
+/// column name key words in 17, with SQL/JSON's functions and `MERGE ... RETURNING`.
+pub const RESERVED_SINCE_17: &[&str] = &[
+    "json",
+    "json_exists",
+    "json_query",
+    "json_scalar",
+    "json_serialize",
+    "json_table",
+    "json_value",
+    "merge_action",
+];
+
+/// Whether `word` is a key word that a name must be quoted to be on some supported server: any
+/// key word that isn't unreserved there, in any letter case.
 pub fn is_quoted_keyword(word: &str) -> bool {
     if word.is_empty() || !word.is_ascii() {
         return false;
@@ -291,6 +306,14 @@ pub fn parse_search_path(setting: &str, user: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_keywords_reserved_since_17_are_quoted() {
+        for word in RESERVED_SINCE_17 {
+            assert!(is_quoted_keyword(word), "{word}");
+            assert_eq!(quote_identifier(word), format!("\"{word}\""));
+        }
+    }
 
     #[test]
     fn the_keyword_list_is_sorted_and_lowercase() {

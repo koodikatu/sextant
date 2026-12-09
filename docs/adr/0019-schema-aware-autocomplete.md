@@ -28,8 +28,12 @@ the schema model they come from lives; and how the editor shows them.
     statement.
   - `complete` ranks suggestions from a `SchemaIndex` with a fuzzy matcher: exact and prefix
     matches first, then word starts, then substrings, then scattered letters that start at a
-    word start. Quoting follows `quote_ident()`, checked against the server in an integration
-    test.
+    word start.
+  - Names are quoted as `quote_ident()` quotes them on the newest supported server. A key word
+    that any supported version reserves is quoted, even where an older version doesn't need
+    it: a script can run on any server, and needless quotes change nothing. On 16, that adds
+    quotes to `json` and seven other SQL/JSON and `MERGE` words. An integration test checks
+    this against every supported server.
   - It reports what the index lacks: the columns of a table in scope, or the objects of a
     schema that was named. The caller loads those and asks again.
 - **The UI keeps one `SchemaCache` per saved connection** (`crates/ui/src/sql_editor/completion.rs`),
