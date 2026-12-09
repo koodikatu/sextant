@@ -23,8 +23,8 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::{
-    IconName, ResizableState, Sizable as _, h_flex, h_resizable, resizable_panel, v_flex,
-    v_resizable,
+    IconName, ResizablePanelEvent, ResizableState, Sizable as _, h_flex, h_resizable,
+    resizable_panel, v_flex, v_resizable,
 };
 use gpui_kit::{
     Action, AnyElement, AnyView, App, AppContext as _, Context, Div, ElementId, Entity, EntityId,
@@ -38,6 +38,7 @@ pub use tabs::TabSet;
 
 use crate::commands::{self, CommandSpec};
 use crate::palette::CommandPalette;
+use crate::settings::{self, OpenSettings, SettingsView};
 use crate::theme::{ActiveTokens as _, scale};
 
 /// The key context of the workspace. Its bindings apply wherever focus is in the main window.
@@ -223,7 +224,12 @@ pub struct Workspace {
     results_split: Entity<ResizableState>,
     /// The command palette opened last; it is gone once the palette has closed.
     palette: Option<WeakEntity<CommandPalette>>,
-    _focus_lost: Subscription,
+    /// The settings view, while its tab is open.
+    settings_view: Option<WeakEntity<SettingsView>>,
+    /// The sizes the panels start with: the ones saved in the settings.
+    initial_sidebar_width: Pixels,
+    initial_results_height: Pixels,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl Workspace {
@@ -239,6 +245,23 @@ impl Workspace {
                 .unwrap_or_else(|| this.editor_focus.clone());
             target.focus(window, cx);
         });
+        let sidebar_split = cx.new(|_| ResizableState::default());
+        let results_split = cx.new(|_| ResizableState::default());
+        // A size the user leaves, by dragging or from the keyboard, is saved in the settings; a
+        // size changed in the settings is applied here.
+        let subscriptions = vec![
+            focus_lost,
+            cx.subscribe(&sidebar_split, |this, _, _: &ResizablePanelEvent, cx| {
+                this.save_panel_size(Area::Sidebar, cx)
+            }),
+            cx.subscribe(&results_split, |this, _, _: &ResizablePanelEvent, cx| {
+                this.save_panel_size(Area::Results, cx)
+            }),
+            cx.observe_global_in::<settings::ActiveSettings>(window, |this, window, cx| {
+                this.apply_panel_sizes(window, cx)
+            }),
+        ];
+        let saved = settings::get(cx);
         let this = Self {
             title,
             focus_handle: cx.focus_handle(),
@@ -248,10 +271,13 @@ impl Workspace {
             sidebar_visible: true,
             results_visible: true,
             tabs: TabSet::new(),
-            sidebar_split: cx.new(|_| ResizableState::default()),
-            results_split: cx.new(|_| ResizableState::default()),
+            sidebar_split,
+            results_split,
             palette: None,
-            _focus_lost: focus_lost,
+            settings_view: None,
+            initial_sidebar_width: panel_pixels(saved.sidebar_width),
+            initial_results_height: panel_pixels(saved.results_height),
+            _subscriptions: subscriptions,
         };
         this.editor_focus.focus(window, cx);
         this
@@ -415,6 +441,81 @@ impl Workspace {
         cx.notify();
     }
 
+    /// The split that holds `area`'s panel, and the panel's index in it. `None` for the editor,
+    /// which takes what the panels leave.
+    fn panel_split(&self, area: Area) -> Option<(&Entity<ResizableState>, usize)> {
+        match area {
+            Area::Sidebar => Some((&self.sidebar_split, 0)),
+            Area::Results => Some((&self.results_split, 1)),
+            Area::Editor => None,
+        }
+    }
+
+    /// Saves the size `area`'s panel has now in the settings, so it opens at this size next
+    /// time. A hidden panel's size isn't saved: it isn't the one the user sees.
+    fn save_panel_size(&mut self, area: Area, cx: &mut Context<Self>) {
+        if !self.is_visible(area) {
+            return;
+        }
+        let Some((split, index)) = self.panel_split(area) else {
+            return;
+        };
+        let Some(size) = split.read(cx).sizes().get(index).copied() else {
+            return;
+        };
+        let size = settings_size(size);
+        settings::update(cx, |settings| match area {
+            Area::Sidebar => settings.sidebar_width = size,
+            Area::Results => settings.results_height = size,
+            Area::Editor => {}
+        });
+    }
+
+    /// Gives the panels the sizes in the settings, when those changed elsewhere: in the settings
+    /// view or the file. A hidden panel keeps its size until it is resized again.
+    fn apply_panel_sizes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let saved = settings::get(cx);
+        for (area, size) in [
+            (Area::Sidebar, saved.sidebar_width),
+            (Area::Results, saved.results_height),
+        ] {
+            if !self.is_visible(area) {
+                continue;
+            }
+            let Some((split, index)) = self.panel_split(area) else {
+                continue;
+            };
+            let Some(current) = split.read(cx).sizes().get(index).copied() else {
+                continue;
+            };
+            if settings_size(current) != size {
+                let split = split.clone();
+                split.update(cx, |split, cx| {
+                    split.resize_panel(index, panel_pixels(size), window, cx)
+                });
+                cx.notify();
+            }
+        }
+    }
+
+    /// Opens the settings view in a tab, or activates its tab if it is already open.
+    pub fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let view = match self.settings_view.as_ref().and_then(WeakEntity::upgrade) {
+            Some(view) => view,
+            None => {
+                let view = cx.new(|cx| SettingsView::new(window, cx));
+                self.settings_view = Some(view.downgrade());
+                view
+            }
+        };
+        self.open_tab(view, window, cx);
+    }
+
+    /// The settings view, while its tab is open.
+    pub fn settings_view(&self) -> Option<Entity<SettingsView>> {
+        self.settings_view.as_ref().and_then(WeakEntity::upgrade)
+    }
+
     /// Opens `item` in a tab right after the active one, activates it and focuses it. An item
     /// that is already open is activated instead of opened twice.
     pub fn open_tab<T: TabItem>(
@@ -502,7 +603,7 @@ impl Render for Workspace {
             )
             .child(
                 resizable_panel()
-                    .size(scale::SIZE_RESULTS)
+                    .size(self.initial_results_height)
                     .size_range(scale::SIZE_RESULTS_MIN..Pixels::MAX)
                     .visible(self.results_visible)
                     .p(scale::SPACE_XXS)
@@ -564,6 +665,9 @@ impl Render for Workspace {
                 this.resize_panel(Area::Results, PanelResize::Reset, window, cx)
             }))
             .on_action(|_: &CloseWindow, window, _| window.remove_window())
+            .on_action(
+                cx.listener(|this, _: &OpenSettings, window, cx| this.open_settings(window, cx)),
+            )
             .on_action(cx.listener(|this, _: &OpenCommandPalette, window, cx| {
                 this.palette = crate::palette::open(window, cx).map(|palette| palette.downgrade());
             }))
@@ -577,7 +681,7 @@ impl Render for Workspace {
                     .with_state(&self.sidebar_split)
                     .child(
                         resizable_panel()
-                            .size(scale::SIZE_SIDEBAR)
+                            .size(self.initial_sidebar_width)
                             .size_range(scale::SIZE_SIDEBAR_MIN..scale::SIZE_SIDEBAR_MAX)
                             .visible(self.sidebar_visible)
                             .p(scale::SPACE_XXS)
@@ -808,6 +912,19 @@ fn action_button(
         .on_click(move |_, window, cx| {
             focus_handle.dispatch_action(action.as_ref(), window, cx);
         })
+}
+
+/// A panel size from the settings, in pixels.
+fn panel_pixels(size: u32) -> Pixels {
+    gpui_kit::px(size as f32)
+}
+
+/// A panel's size as the settings keep it: whole pixels, within the range the file accepts.
+fn settings_size(size: Pixels) -> u32 {
+    let range = sextant_store::settings::PANEL_SIZE_RANGE;
+    let pixels = f32::from(size).round();
+    // Clamped first, so the conversion can't overflow; whole numbers convert exactly.
+    pixels.clamp(*range.start() as f32, *range.end() as f32) as u32
 }
 
 /// The main window's title: the product name, through the message catalog.

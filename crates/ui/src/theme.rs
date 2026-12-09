@@ -13,6 +13,7 @@ use std::rc::Rc;
 
 use gpui_kit::component::{ActiveTheme as _, Theme, ThemeConfig, ThemeMode};
 use gpui_kit::{App, Global, SharedString, Window, WindowAppearance};
+use sextant_store::settings::ThemeChoice;
 
 pub use color::Color;
 pub use palette::{Appearance, Hues, Palette};
@@ -58,8 +59,8 @@ pub(crate) fn init(cx: &mut App) {
     Theme::change(mode, None, cx);
 }
 
-/// Shows the theme matching the window's appearance, and keeps following it when the system
-/// switches between light and dark.
+/// Shows the theme the settings choose, and keeps following the window's appearance when the
+/// system switches between light and dark while the settings say to follow it.
 pub(crate) fn follow_system(window: &mut Window, cx: &mut App) {
     apply_appearance(window.appearance(), cx);
     window
@@ -67,8 +68,31 @@ pub(crate) fn follow_system(window: &mut Window, cx: &mut App) {
         .detach();
 }
 
+/// Shows the theme the settings choose now: after the theme setting changed.
+pub(crate) fn refresh(cx: &mut App) {
+    for window in cx.windows() {
+        window
+            .update(cx, |_, window, cx| {
+                apply_appearance(window.appearance(), cx)
+            })
+            .ok();
+    }
+}
+
+/// The theme to show for the theme setting `choice` when the system appearance is `appearance`.
+pub fn mode_for(choice: ThemeChoice, appearance: WindowAppearance) -> ThemeMode {
+    match choice {
+        ThemeChoice::System => appearance.into(),
+        ThemeChoice::Light => ThemeMode::Light,
+        ThemeChoice::Dark => ThemeMode::Dark,
+    }
+}
+
 fn apply_appearance(appearance: WindowAppearance, cx: &mut App) {
-    Theme::change(appearance, None, cx);
+    let mode = mode_for(crate::settings::get(cx).theme, appearance);
+    if Theme::global(cx).mode != mode {
+        Theme::change(mode, None, cx);
+    }
 }
 
 /// Expresses the tokens as a gpui-kit theme, so its components use the same colors.
