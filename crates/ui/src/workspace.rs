@@ -49,7 +49,7 @@ use crate::connections::{
 };
 use crate::palette::CommandPalette;
 use crate::settings::{self, OpenSettings, SettingsView};
-use crate::sql_editor::{NewSqlEditor, OpenSqlFile};
+use crate::sql_editor::{NewSqlEditor, OpenSqlFile, SqlEditor};
 use crate::theme::{ActiveTokens as _, scale};
 
 /// The key context of the workspace. Its bindings apply wherever focus is in the main window.
@@ -955,8 +955,15 @@ impl Workspace {
         let here =
             |origin: &Option<gpui_kit::AnyWindowHandle>| *origin == Some(window.window_handle());
         match event {
+            // An editor that runs a statement opens its connection itself, and keeps focus:
+            // the connection's tab doesn't open over it.
             ManagerEvent::Opened { id, origin } if here(origin) => {
-                self.open_connection_tab(id.clone(), window, cx);
+                let waiting = self
+                    .tabs_of::<SqlEditor>()
+                    .any(|editor| editor.read(cx).is_waiting_for(id));
+                if !waiting {
+                    self.open_connection_tab(id.clone(), window, cx);
+                }
             }
             ManagerEvent::PasswordNeeded { id, origin } if here(origin) => {
                 connections::open_password_prompt(id.clone(), window, cx);

@@ -75,8 +75,24 @@ impl Script {
         Script::build(text, start..end)
     }
 
+    /// The statement the cursor at byte `offset` of `text` is on, as a script of that one
+    /// statement, or `None` when no statement is near the cursor. See [`statement_at`] for
+    /// which statement that is. Offsets still refer to all of `text`, so the statement's
+    /// range and error positions map to the editor directly.
+    pub fn statement_at(text: impl Into<Box<str>>, offset: usize) -> Option<Script> {
+        let text = text.into();
+        let all = split(&text, 0..text.len());
+        let index = statement_at(&text, &all, offset)?;
+        let statement = all.into_iter().nth(index)?;
+        Some(Script::from_parts(text, vec![statement]))
+    }
+
     fn build(text: Box<str>, range: Range<usize>) -> Script {
         let statements = split(&text, range);
+        Script::from_parts(text, statements)
+    }
+
+    fn from_parts(text: Box<str>, statements: Vec<Statement>) -> Script {
         let lines = LineIndex::new(&text);
         Script {
             inner: Arc::new(ScriptInner {
@@ -132,6 +148,74 @@ impl Script {
     fn slice(&self, range: Range<usize>) -> &str {
         self.inner.text.get(range).unwrap_or_default()
     }
+}
+
+/// Which of `statements`, split from `text`, the cursor at byte `offset` is on: the index of the
+/// statement to run when the user runs "the statement at the cursor".
+///
+/// - A cursor anywhere from a statement's first character to the `;` that ends it is on that
+///   statement. For `COPY ... FROM STDIN`, its data lines count too.
+/// - A cursor between two statements is on the one whose line it shares: after `SELECT 1;` on
+///   the same line, that statement; before `SELECT 2` on the same line, that one.
+/// - Otherwise, a cursor on the line right after a statement is on that statement (the usual
+///   place after typing a statement and pressing Enter), and a cursor on the line right
+///   before one is on the next statement (a comment line above it, say).
+/// - Anywhere else, such as on a blank line between two blank lines, the cursor is on no
+///   statement: guessing could run the wrong one.
+///
+/// `offset` is clamped to the text.
+pub fn statement_at(text: &str, statements: &[Statement], offset: usize) -> Option<usize> {
+    let offset = floor_char_boundary(text, offset.min(text.len()));
+    // The first statement that ends at or after the cursor.
+    let next = statements.partition_point(|statement| statement.range.end < offset);
+    if let Some(statement) = statements.get(next)
+        && statement.range.start <= offset
+    {
+        return Some(next);
+    }
+    let previous = next.checked_sub(1);
+    let previous_end = previous.map(|index| extent_end(text, &statements[index]));
+    if let (Some(index), Some(end)) = (previous, previous_end)
+        && offset <= end
+    {
+        return Some(index);
+    }
+    let before = previous.zip(previous_end).map(|(index, end)| {
+        let gap = &text[end..offset];
+        (index, line_breaks(gap))
+    });
+    let after = statements.get(next).map(|statement| {
+        let gap = &text[offset..statement.range.start];
+        (next, line_breaks(gap))
+    });
+    [0, 1].into_iter().find_map(|distance| {
+        [before, after]
+            .into_iter()
+            .flatten()
+            .find(|&(_, breaks)| breaks == distance)
+            .map(|(index, _)| index)
+    })
+}
+
+/// Where a statement ends for the cursor: after the `;` that ends it, if one follows after
+/// white space, and after its data for `COPY ... FROM STDIN`.
+fn extent_end(text: &str, statement: &Statement) -> usize {
+    let end = match &statement.kind {
+        StatementKind::CopyFromStdin { data } => data.end.max(statement.range.end),
+        StatementKind::Sql | StatementKind::CopyToStdout => statement.range.end,
+    };
+    let rest = &text[end..];
+    let trimmed = rest.trim_start_matches([' ', '\t']);
+    if trimmed.starts_with(';') {
+        end + (rest.len() - trimmed.len()) + 1
+    } else {
+        end
+    }
+}
+
+/// How many line breaks `text` has.
+fn line_breaks(text: &str) -> usize {
+    text.bytes().filter(|&byte| byte == b'\n').count()
 }
 
 fn floor_char_boundary(text: &str, mut offset: usize) -> usize {
