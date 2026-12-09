@@ -1,5 +1,6 @@
 //! Exact decimal numbers: PostgreSQL's `numeric`.
 
+use std::cmp::Ordering;
 use std::fmt;
 use std::str::FromStr;
 
@@ -65,6 +66,83 @@ impl Numeric {
     pub fn is_nan(&self) -> bool {
         matches!(self.0, Repr::NaN)
     }
+
+    /// Orders numbers by value, as PostgreSQL does: `-Infinity` first, then the finite numbers
+    /// (where `1.5` and `1.50` are equal), then `Infinity`, then `NaN`, which equals itself.
+    pub fn total_cmp(&self, other: &Numeric) -> Ordering {
+        fn rank(repr: &Repr) -> u8 {
+            match repr {
+                Repr::NegInfinity => 0,
+                Repr::Finite(_) => 1,
+                Repr::Infinity => 2,
+                Repr::NaN => 3,
+            }
+        }
+        match (&self.0, &other.0) {
+            (Repr::Finite(a), Repr::Finite(b)) => compare_finite(a, b),
+            (a, b) => rank(a).cmp(&rank(b)),
+        }
+    }
+}
+
+/// Compares two canonical finite numbers by value.
+fn compare_finite(a: &str, b: &str) -> Ordering {
+    let (a_negative, a) = split_sign(a);
+    let (b_negative, b) = split_sign(b);
+    let a_zero = is_zero(a);
+    let b_zero = is_zero(b);
+    // Signs first; zero has none.
+    let sign = |negative: bool, zero: bool| {
+        if zero {
+            0
+        } else if negative {
+            -1
+        } else {
+            1
+        }
+    };
+    match sign(a_negative, a_zero).cmp(&sign(b_negative, b_zero)) {
+        Ordering::Equal if a_zero => Ordering::Equal,
+        Ordering::Equal => {
+            let magnitude = compare_magnitude(a, b);
+            if a_negative {
+                magnitude.reverse()
+            } else {
+                magnitude
+            }
+        }
+        unequal => unequal,
+    }
+}
+
+fn split_sign(text: &str) -> (bool, &str) {
+    match text.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, text),
+    }
+}
+
+fn is_zero(digits: &str) -> bool {
+    digits.bytes().all(|b| b == b'0' || b == b'.')
+}
+
+/// Compares two unsigned canonical numbers: the integer parts by length then digits (they have
+/// no leading zeros), then the fractions digit by digit, where missing digits are zeros.
+fn compare_magnitude(a: &str, b: &str) -> Ordering {
+    let (a_int, a_frac) = a.split_once('.').unwrap_or((a, ""));
+    let (b_int, b_frac) = b.split_once('.').unwrap_or((b, ""));
+    a_int
+        .len()
+        .cmp(&b_int.len())
+        .then_with(|| a_int.cmp(b_int))
+        .then_with(|| {
+            let width = a_frac.len().max(b_frac.len());
+            let digit = |frac: &str, i: usize| frac.as_bytes().get(i).copied().unwrap_or(b'0');
+            (0..width)
+                .map(|i| digit(a_frac, i).cmp(&digit(b_frac, i)))
+                .find(|order| order.is_ne())
+                .unwrap_or(Ordering::Equal)
+        })
 }
 
 impl fmt::Display for Numeric {
@@ -170,6 +248,50 @@ fn is_canonical(text: &str) -> bool {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    fn number(text: &str) -> Numeric {
+        text.parse().unwrap()
+    }
+
+    #[test]
+    fn numbers_order_by_value_with_postgres_special_values() {
+        let ordered = [
+            "-Infinity",
+            "-100",
+            "-2.5",
+            "-2.25",
+            "-1",
+            "-0.001",
+            "0",
+            "0.001",
+            "0.5",
+            "1",
+            "1.05",
+            "2",
+            "10",
+            "123456789012345678901234567890",
+            "Infinity",
+            "NaN",
+        ];
+        for (i, a) in ordered.iter().enumerate() {
+            for (j, b) in ordered.iter().enumerate() {
+                assert_eq!(number(a).total_cmp(&number(b)), i.cmp(&j), "{a} vs {b}");
+            }
+        }
+        assert_eq!(number("1.50").total_cmp(&number("1.5")), Ordering::Equal);
+        assert_eq!(number("0.00").total_cmp(&number("0")), Ordering::Equal);
+        assert_eq!(number("-0.10").total_cmp(&number("-0.1")), Ordering::Equal);
+    }
+
+    proptest! {
+        #[test]
+        fn order_matches_floats_for_small_numbers(a in -1_000_000i64..1_000_000, b in -1_000_000i64..1_000_000, scale in 0u32..4) {
+            let divisor = 10f64.powi(scale as i32);
+            let text = |n: i64| format!("{:.*}", scale as usize, n as f64 / divisor);
+            let expected = (a as f64 / divisor).partial_cmp(&(b as f64 / divisor)).unwrap();
+            prop_assert_eq!(number(&text(a)).total_cmp(&number(&text(b))), expected);
+        }
+    }
 
     fn parse(text: &str) -> Option<String> {
         text.parse::<Numeric>().ok().map(|n| n.as_str().to_owned())
