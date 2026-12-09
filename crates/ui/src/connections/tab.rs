@@ -15,6 +15,7 @@ use super::manager::{ConnectionManager, SessionState, manager};
 use super::{Disconnect, connection_tags, is_production, marker_color, production_band};
 use crate::t;
 use crate::theme::{ActiveTokens as _, scale};
+use crate::transactions::{self, Closing};
 use crate::workspace::TabItem;
 
 /// The tab of one connection.
@@ -43,19 +44,36 @@ impl ConnectionTab {
         &self.id
     }
 
+    /// Opens the connection again. An open transaction is rolled back, after a warning.
     fn reconnect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let id = self.id.clone();
-        let origin = Some(window.window_handle());
-        self.manager.update(cx, |manager, cx| {
-            manager.disconnect(&id, cx);
-            manager.open(id, None, origin, cx).detach();
-        });
+        let manager = self.manager.clone();
+        transactions::confirm_closing(
+            &self.id.clone(),
+            Closing::Connection,
+            window,
+            cx,
+            move |window, cx| {
+                let origin = Some(window.window_handle());
+                manager.update(cx, |manager, cx| {
+                    manager.disconnect(&id, cx);
+                    manager.open(id, None, origin, cx).detach();
+                });
+            },
+        );
     }
 
-    fn disconnect(&mut self, cx: &mut Context<Self>) {
+    /// Closes the connection. An open transaction is rolled back, after a warning.
+    fn disconnect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let id = self.id.clone();
-        self.manager
-            .update(cx, |manager, cx| manager.disconnect(&id, cx));
+        let manager = self.manager.clone();
+        transactions::confirm_closing(
+            &self.id.clone(),
+            Closing::Connection,
+            window,
+            cx,
+            move |_, cx| manager.update(cx, |manager, cx| manager.disconnect(&id, cx)),
+        );
     }
 }
 
@@ -167,7 +185,7 @@ impl Render for ConnectionTab {
             .id("connection-tab")
             .test_support()
             .track_focus(&self.focus_handle)
-            .on_action(cx.listener(|this, _: &Disconnect, _, cx| this.disconnect(cx)))
+            .on_action(cx.listener(|this, _: &Disconnect, window, cx| this.disconnect(window, cx)))
             .size_full()
             .child(banner)
             .child(
@@ -215,9 +233,9 @@ impl Render for ConnectionTab {
                                         .small()
                                         .ghost()
                                         .label(t!(cx, "command-disconnect"))
-                                        .on_click(
-                                            cx.listener(|this, _, _, cx| this.disconnect(cx)),
-                                        ),
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.disconnect(window, cx)
+                                        })),
                                 )
                             }),
                     ),

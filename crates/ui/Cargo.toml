@@ -21,6 +21,7 @@ unic-langid.workspace = true
 [dev-dependencies]
 gpui-kit = { workspace = true, features = ["test-support"] }
 fluent-syntax.workspace = true
+insta.workspace = true
 proptest.workspace = true
 skrifa.workspace = true
 tempfile = "3"

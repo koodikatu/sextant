@@ -598,11 +598,19 @@ async fn cancels_a_load_waiting_for_the_metadata_session() {
     let fixture = Fixture::new(SHOP).await.unwrap();
     let introspector = fixture.introspector();
     let shop = schema_named(&introspector, "shop").await.unwrap();
+    let metadata_pid = value(fixture.connection.metadata(), "SELECT pg_backend_pid()")
+        .await
+        .unwrap();
 
     let busy = fixture
         .connection
         .metadata()
         .query_text("SELECT pg_sleep(60)");
+    // A cancel request that reaches the server before the statement starts is ignored: wait
+    // until the server runs it.
+    wait_for_activity(&fixture.admin, &metadata_pid, "wait_event = 'PgSleep'")
+        .await
+        .unwrap();
     let loading = introspector.tables(shop.id.oid, PageRequest::default());
     let started = Instant::now();
     loading.cancel();

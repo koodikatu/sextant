@@ -25,6 +25,7 @@ use tokio::task::{AbortHandle, JoinHandle};
 use tokio_postgres::CancelToken;
 
 use crate::runtime::RuntimeHandle;
+use crate::socket::{Address, Target};
 use crate::tls::Connector;
 
 /// Why an operation ended without a result of its own.
@@ -147,13 +148,18 @@ enum Stop {
     /// Abort the task: for work with nothing running on the server, like a connection attempt.
     Abort(OnceLock<AbortHandle>),
     /// Send a PostgreSQL cancel request for the session's server process.
-    Request(CancelRequest),
+    Request(Box<CancelRequest>),
 }
 
 /// What sending a cancel request needs.
+#[derive(Clone)]
 pub(crate) struct CancelRequest {
     pub(crate) token: CancelToken,
     pub(crate) tls: Connector,
+    /// The server, for the TLS handshake and the keepalive settings.
+    pub(crate) target: Target,
+    /// The address the session reached, where the request goes too.
+    pub(crate) address: Address,
     pub(crate) runtime: Handle,
     /// How long delivering the request may take.
     pub(crate) timeout: Duration,
@@ -186,7 +192,7 @@ impl Control {
 
     /// Control for an operation on a session, stopped by a cancel request.
     pub(crate) fn for_session(request: CancelRequest) -> Arc<Self> {
-        Self::new(Stop::Request(request))
+        Self::new(Stop::Request(Box::new(request)))
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -212,11 +218,11 @@ impl Control {
                 Phase::Queued | Phase::Finished => {}
                 Phase::Running => {
                     tracing::debug!("sending a cancel request");
-                    state.request = Some(request.runtime.spawn(send_cancel_request(
-                        request.token.clone(),
-                        request.tls.clone(),
-                        request.timeout,
-                    )));
+                    state.request = Some(
+                        request
+                            .runtime
+                            .spawn(send_cancel_request(CancelRequest::clone(request))),
+                    );
                 }
             },
         }
@@ -270,13 +276,30 @@ impl Control {
     }
 }
 
-async fn send_cancel_request(token: CancelToken, tls: Connector, timeout: Duration) {
-    match tokio::time::timeout(timeout, token.cancel_query(tls)).await {
+async fn send_cancel_request(request: CancelRequest) {
+    let CancelRequest {
+        token,
+        tls,
+        target,
+        address,
+        timeout,
+        ..
+    } = request;
+    let delivery = async {
+        let socket = target
+            .connect_to(&address)
+            .await
+            .map_err(|err| crate::ConnectError::Network(err).category())?;
+        token
+            .cancel_query_raw(socket, tls.handshake(&target.host))
+            .await
+            .map_err(|err| crate::ConnectError::from_driver(err).category())
+    };
+    match tokio::time::timeout(timeout, delivery).await {
         Ok(Ok(())) => tracing::debug!("cancel request delivered"),
-        Ok(Err(err)) => tracing::warn!(
-            error = crate::ConnectError::from_driver(err).category(),
-            "could not send a cancel request"
-        ),
+        Ok(Err(category)) => {
+            tracing::warn!(error = category, "could not send a cancel request");
+        }
         Err(_) => tracing::warn!("the cancel request timed out"),
     }
 }

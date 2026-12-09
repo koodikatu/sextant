@@ -2,21 +2,25 @@
 //! operations that run on them.
 
 use std::future::Future;
+use std::pin::Pin;
 use std::sync::{Arc, PoisonError};
 use std::task::Poll;
 use std::time::Duration;
 
 use jiff::tz::TimeZone;
 use sextant_core::connection::SslMode;
+use sextant_core::transaction::TransactionState;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio_postgres::config::SslMode as PgSslMode;
-use tokio_postgres::{AsyncMessage, CancelToken, Client, SimpleQueryMessage, Socket};
+use tokio_postgres::{AsyncMessage, CancelToken, Client, SimpleQueryMessage};
 
 use crate::connect::{ChannelBinding, ConnectParams, TargetSession, connection_attempt};
 use crate::error::{ConnectError, LostReason, Notice, QueryError};
 use crate::operation::{self, CancelRequest, Control, Interruption, Operation};
 use crate::runtime::RuntimeHandle;
+use crate::socket::{Address, Socket, Target};
 use crate::tls::{self, Attempt, ChannelBindingProblem, Connector, Encryption, TlsStream};
+use crate::wire::{self, Observer, Ready};
 
 /// How long delivering a cancel request may take when the connection has no timeout.
 const CANCEL_TIMEOUT: Duration = crate::connect::DEFAULT_CONNECT_TIMEOUT;
@@ -105,6 +109,26 @@ impl Connection {
         }
     }
 
+    /// Whether the user's open transaction has changed anything yet: `Some(true)` once it has
+    /// written (and so been given a transaction ID), `Some(false)` while it has only read, and
+    /// `None` when the server doesn't say. Also `Some(false)` when no transaction is open.
+    ///
+    /// Asked on the metadata session, from `pg_stat_activity`, so nothing runs on the user's
+    /// session and its transaction is left alone (development rules §3, §6).
+    pub fn uncommitted_changes(&self) -> Operation<Option<bool>, QueryError> {
+        let process_id = i32::try_from(self.user.process_id()).unwrap_or(0);
+        self.metadata.run(move |client| async move {
+            let row = client
+                .query_opt(
+                    "SELECT backend_xid IS NOT NULL FROM pg_catalog.pg_stat_activity \
+                     WHERE pid = $1",
+                    &[&process_id],
+                )
+                .await?;
+            Ok::<_, tokio_postgres::Error>(row.and_then(|row| row.get::<_, Option<bool>>(0)))
+        })
+    }
+
     /// Opens a new connection with the same parameters, for when the user asks to reconnect.
     /// This connection is left as it is.
     pub fn reconnect(&self) -> Operation<Connection, ConnectError> {
@@ -129,8 +153,16 @@ struct SessionInner {
     encryption: Encryption,
     /// The server's version, as it reported it when the session started.
     server_version: String,
+    /// The server and the address the session reached, for cancel requests.
+    target: Target,
+    address: Address,
     health: watch::Receiver<Health>,
     time_zone: watch::Receiver<ZoneSetting>,
+    /// `default_transaction_read_only`, as the server last reported it.
+    read_only: watch::Receiver<bool>,
+    /// What the server said when it was last ready for a query, and its process ID.
+    published: Arc<wire::Published>,
+    ready: watch::Receiver<Ready>,
     /// Asks the connection task to confirm that it has published everything it read so far.
     settle: mpsc::UnboundedSender<oneshot::Sender<()>>,
     /// Where the connection task sends the server's notices, while someone listens.
@@ -196,6 +228,47 @@ impl Session {
     /// setting's name, UTC; the UTC offset is always shown, so values stay unambiguous.
     pub fn time_zone(&self) -> TimeZone {
         self.inner.time_zone.borrow().zone.clone()
+    }
+
+    /// Whether a transaction block is open, as the server said when it was last ready for a
+    /// query (its `ReadyForQuery` status). Once an operation has finished, this includes what it
+    /// did, also when it failed.
+    pub fn transaction(&self) -> TransactionState {
+        self.inner.ready.borrow().state
+    }
+
+    /// Watches [`Session::transaction`]: see [`TransactionWatch`].
+    pub fn watch_transaction(&self) -> TransactionWatch {
+        let mut ready = self.inner.ready.clone();
+        ready.mark_unchanged();
+        TransactionWatch {
+            ready,
+            lost: Box::pin(self.lost()),
+        }
+    }
+
+    /// The server process's ID (`pg_backend_pid()`), as the server sent it when the session
+    /// started. No SQL is run for it.
+    pub fn process_id(&self) -> u32 {
+        self.inner.published.process_id()
+    }
+
+    /// Whether every transaction on the session is read-only by default: the
+    /// `default_transaction_read_only` setting, as the server last reported it. Read-only
+    /// connections and the metadata session start with it on.
+    pub fn is_read_only(&self) -> bool {
+        *self.inner.read_only.borrow()
+    }
+
+    /// Commits the open transaction block. With no block open, the server warns and does
+    /// nothing; in a failed block, `COMMIT` rolls back, as in `psql`.
+    pub fn commit(&self) -> Operation<(), QueryError> {
+        self.run(|client| async move { client.batch_execute("COMMIT").await })
+    }
+
+    /// Rolls back the open transaction block.
+    pub fn rollback(&self) -> Operation<(), QueryError> {
+        self.run(|client| async move { client.batch_execute("ROLLBACK").await })
     }
 
     /// Resolves when the session's connection is lost. Any executor can await it.
@@ -289,6 +362,8 @@ impl Session {
         Control::for_session(CancelRequest {
             token: self.inner.cancel_token.clone(),
             tls: self.inner.connector.clone(),
+            target: self.inner.target.clone(),
+            address: self.inner.address.clone(),
             runtime: self.inner.runtime.tokio().clone(),
             timeout: self.inner.cancel_timeout,
         })
@@ -351,6 +426,7 @@ impl Session {
 
     /// Ends an operation that [`Session::begin`] started, and passes the turn on.
     pub(crate) async fn end(&self, control: &Control, turn: Turn) {
+        self.answered().await;
         self.settled().await;
         if let Some(request) = control.finish() {
             // Hold the turn until the server has the cancel request, so it can't hit the
@@ -369,6 +445,37 @@ impl Session {
             receiver,
             listener: self.inner.notices.clone(),
         }
+    }
+}
+
+/// Tells when the server reports a session's transaction state. Created by
+/// [`Session::watch_transaction`].
+pub struct TransactionWatch {
+    ready: watch::Receiver<Ready>,
+    lost: Pin<Box<dyn Future<Output = LostReason> + Send>>,
+}
+
+impl TransactionWatch {
+    /// Waits until the server is ready for a query again, which it is after every statement,
+    /// and returns the transaction state it reported, changed or not. `None` once the session
+    /// is lost: its transaction is gone with it. Any executor can await it.
+    pub async fn next(&mut self) -> Option<TransactionState> {
+        tokio::select! {
+            biased;
+            _ = &mut self.lost => None,
+            changed = self.ready.changed() => {
+                changed.ok()?;
+                Some(self.ready.borrow_and_update().state)
+            }
+        }
+    }
+}
+
+impl std::fmt::Debug for TransactionWatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TransactionWatch")
+            .field("state", &self.ready.borrow().state)
+            .finish_non_exhaustive()
     }
 }
 
@@ -406,6 +513,17 @@ impl WorkError for tokio_postgres::Error {
 }
 
 impl Session {
+    /// Waits until the server has answered everything sent to it with a `ReadyForQuery`, so
+    /// [`Session::transaction`] includes what the operation did, or until the connection is
+    /// gone.
+    pub(crate) async fn answered(&self) {
+        tokio::select! {
+            biased;
+            () = self.inner.published.answered() => {}
+            _ = self.lost() => {}
+        }
+    }
+
     /// Waits until the connection task has published the settings the server reported along
     /// with the last result, such as a new `TimeZone`, and passed on its notices. The task does
     /// that before it handles the request, so a finished operation's changes are always
@@ -612,19 +730,42 @@ async fn open_once(
     connector: Connector,
 ) -> Result<Session, ConnectError> {
     let config = driver_config(kind, params, user, attempt.mode);
-    let connecting = config.connect(connector.clone());
-    let (client, connection) = match params.connect_timeout {
+    let target = Target {
+        host: params.host.clone(),
+        port: params.port,
+        keepalives: params.keepalives,
+    };
+    let published = wire::Published::new();
+    let connecting = async {
+        let (socket, address) = target.connect().await.map_err(ConnectError::Network)?;
+        // Unless TLS is off, the driver asks for it first, and the server answers with one
+        // byte that is not a message.
+        let socket = socket.observed(Observer::new(
+            published.clone(),
+            attempt.mode != PgSslMode::Disable,
+        ));
+        let (client, connection) = config
+            .connect_raw(socket, connector.handshake(&params.host))
+            .await
+            .map_err(|err| match ConnectError::from_driver(err) {
+                ConnectError::ChannelBinding(_) => {
+                    ConnectError::ChannelBinding(connector.binding_problem())
+                }
+                other => other,
+            })?;
+        Ok::<_, ConnectError>((client, connection, address))
+    };
+    let (client, connection, address) = match params.connect_timeout {
         Some(timeout) => tokio::time::timeout(timeout, connecting)
             .await
             .map_err(|_| ConnectError::Timeout(timeout))?,
         None => connecting.await,
-    }
-    .map_err(|err| match ConnectError::from_driver(err) {
-        ConnectError::ChannelBinding(_) => {
-            ConnectError::ChannelBinding(connector.binding_problem())
-        }
-        other => other,
-    })?;
+    }?;
+    check_target_session(
+        params.target_session,
+        &connection,
+        forces_read_only(kind, params),
+    )?;
     let encryption = if connector.was_used() {
         Encryption::Tls(attempt.verification)
     } else {
@@ -638,6 +779,8 @@ async fn open_once(
     let (time_zone_sender, time_zone) = watch::channel(ZoneSetting::new(
         connection.parameter(TIME_ZONE).unwrap_or("UTC"),
     ));
+    let (read_only_sender, read_only) =
+        watch::channel(connection.parameter(READ_ONLY) == Some("on"));
     let (settle, settle_requests) = mpsc::unbounded_channel();
     let notices = Arc::new(NoticeListener::default());
     runtime.tokio().spawn(drive(
@@ -646,11 +789,13 @@ async fn open_once(
         Published {
             health: health_sender,
             time_zone: time_zone_sender,
+            read_only: read_only_sender,
             notices: notices.clone(),
         },
         settle_requests,
         runtime.clone(),
     ));
+    let ready = published.subscribe();
     Ok(Session {
         inner: Arc::new(SessionInner {
             kind,
@@ -659,8 +804,13 @@ async fn open_once(
             connector,
             encryption,
             server_version,
+            target,
+            address,
             health,
             time_zone,
+            read_only,
+            published,
+            ready,
             settle,
             notices,
             queue: std::sync::Mutex::new(None),
@@ -670,6 +820,37 @@ async fn open_once(
     })
 }
 
+/// Whether Sextant starts the session with `default_transaction_read_only` on: the metadata
+/// session always, the user's session on read-only connections.
+fn forces_read_only(kind: SessionKind, params: &ConnectParams) -> bool {
+    kind == SessionKind::Metadata || params.read_only
+}
+
+/// Checks libpq's `target_session_attrs` with what the server reported when the session
+/// started (`in_hot_standby` and `default_transaction_read_only`, which every supported
+/// version reports), as libpq does since PostgreSQL 14, so no SQL runs for it. When Sextant made
+/// the session read-only itself, only a standby refuses writes.
+fn check_target_session(
+    target: TargetSession,
+    connection: &tokio_postgres::Connection<Socket, TlsStream>,
+    forced_read_only: bool,
+) -> Result<(), ConnectError> {
+    let on = |name: &str| connection.parameter(name) == Some("on");
+    let standby = on(HOT_STANDBY);
+    let read_only = on(READ_ONLY);
+    let refusal = match target {
+        TargetSession::ReadWrite if standby || (read_only && !forced_read_only) => {
+            "database does not allow writes"
+        }
+        TargetSession::ReadOnly if !standby && !read_only => "database is not read only",
+        _ => return Ok(()),
+    };
+    Err(ConnectError::Network(std::io::Error::new(
+        std::io::ErrorKind::PermissionDenied,
+        refusal,
+    )))
+}
+
 /// The tokio-postgres configuration for one session.
 fn driver_config(
     kind: SessionKind,
@@ -677,25 +858,16 @@ fn driver_config(
     user: &str,
     ssl_mode: tokio_postgres::config::SslMode,
 ) -> tokio_postgres::Config {
+    // Sextant opens the socket itself (ADR 0015): host, port, keepalives and
+    // `target_session_attrs` are handled in `open_once`, not by the driver.
     let mut config = tokio_postgres::Config::new();
     config
-        .host(&params.host)
-        .port(params.port)
         .user(user)
         .ssl_mode(ssl_mode)
         .channel_binding(match params.channel_binding {
             ChannelBinding::Disable => tokio_postgres::config::ChannelBinding::Disable,
             ChannelBinding::Prefer => tokio_postgres::config::ChannelBinding::Prefer,
             ChannelBinding::Require => tokio_postgres::config::ChannelBinding::Require,
-        })
-        .keepalives(params.keepalives.enabled)
-        .keepalives_idle(params.keepalives.idle)
-        .keepalives_interval(params.keepalives.interval)
-        .keepalives_retries(params.keepalives.retries)
-        .target_session_attrs(match params.target_session {
-            TargetSession::Any => tokio_postgres::config::TargetSessionAttrs::Any,
-            TargetSession::ReadWrite => tokio_postgres::config::TargetSessionAttrs::ReadWrite,
-            TargetSession::ReadOnly => tokio_postgres::config::TargetSessionAttrs::ReadOnly,
         });
     if !params.database.is_empty() {
         config.dbname(&params.database);
@@ -704,22 +876,24 @@ fn driver_config(
         config.password(password.expose());
     }
     let name = params.effective_application_name();
-    let options = params.server_options.as_deref().map(str::trim);
     match kind {
-        SessionKind::User => {
-            config.application_name(name);
-            if let Some(options) = options.filter(|o| !o.is_empty()) {
-                config.options(options);
-            }
-        }
-        SessionKind::Metadata => {
-            config.application_name(format!("{name} (metadata)"));
-            let read_only = "-c default_transaction_read_only=on";
-            match options.filter(|o| !o.is_empty()) {
-                Some(options) => config.options(format!("{options} {read_only}")),
-                None => config.options(read_only),
-            };
-        }
+        SessionKind::User => config.application_name(name),
+        SessionKind::Metadata => config.application_name(format!("{name} (metadata)")),
+    };
+    let mut options: Vec<&str> = params
+        .server_options
+        .as_deref()
+        .map(str::trim)
+        .filter(|options| !options.is_empty())
+        .into_iter()
+        .collect();
+    // Last, so the user's own options can't turn it off. On the user's session of a read-only
+    // connection, the server refuses writes, not just the UI (development rules §2).
+    if forces_read_only(kind, params) {
+        options.push("-c default_transaction_read_only=on");
+    }
+    if !options.is_empty() {
+        config.options(options.join(" "));
     }
     config
 }
@@ -729,11 +903,17 @@ fn driver_config(
 const TIME_ZONE: &str = "TimeZone";
 /// The parameter the server reports its version in when a session starts.
 const SERVER_VERSION: &str = "server_version";
+/// The setting that makes transactions read-only by default, which the server reports whenever
+/// it changes.
+const READ_ONLY: &str = "default_transaction_read_only";
+/// Whether the server is a standby, which the server reports.
+const HOT_STANDBY: &str = "in_hot_standby";
 
 /// What the connection task publishes to the session.
 struct Published {
     health: watch::Sender<Health>,
     time_zone: watch::Sender<ZoneSetting>,
+    read_only: watch::Sender<bool>,
     notices: Arc<NoticeListener>,
 }
 
@@ -753,6 +933,7 @@ async fn drive(
     let Published {
         health,
         time_zone,
+        read_only,
         notices,
     } = published;
     let reason = loop {
@@ -767,6 +948,8 @@ async fn drive(
                     changed
                 });
             }
+            let on = connection.parameter(READ_ONLY) == Some("on");
+            read_only.send_if_modified(|current| std::mem::replace(current, on) != on);
             // Everything read so far is published: confirm to operations that wait for it.
             while let Poll::Ready(Some(done)) = settle_requests.poll_recv(cx) {
                 let _ = done.send(());
@@ -814,7 +997,6 @@ mod tests {
     fn the_user_session_gets_the_users_settings() {
         let mut params = params();
         params.server_options = Some(" -c search_path=app ".into());
-        params.target_session = TargetSession::ReadWrite;
         params.channel_binding = ChannelBinding::Require;
         let config = driver_config(SessionKind::User, &params, "app", PgSslMode::Require);
         assert_eq!(
@@ -823,17 +1005,28 @@ mod tests {
         );
         assert_eq!(config.get_user(), Some("app"));
         assert_eq!(config.get_dbname(), Some("shop"));
-        assert_eq!(config.get_ports(), &[5433]);
         assert_eq!(config.get_password(), Some(&b"pw"[..]));
         assert_eq!(config.get_ssl_mode(), PgSslMode::Require);
         assert_eq!(config.get_application_name(), Some(sextant_core::APP_NAME));
         assert_eq!(config.get_options(), Some("-c search_path=app"));
+        // Sextant opens the socket itself: the driver gets no host.
+        assert!(config.get_hosts().is_empty());
+
+        // A read-only connection's user session is read-only on the server, whatever the
+        // user's own options say.
+        params.read_only = true;
+        params.server_options = Some("-c default_transaction_read_only=off".into());
+        let config = driver_config(SessionKind::User, &params, "app", PgSslMode::Require);
         assert_eq!(
-            config.get_target_session_attrs(),
-            tokio_postgres::config::TargetSessionAttrs::ReadWrite
+            config.get_options(),
+            Some("-c default_transaction_read_only=off -c default_transaction_read_only=on")
         );
-        assert!(config.get_keepalives());
-        assert_eq!(config.get_keepalives_idle(), Duration::from_secs(60));
+        params.server_options = None;
+        let config = driver_config(SessionKind::User, &params, "app", PgSslMode::Require);
+        assert_eq!(
+            config.get_options(),
+            Some("-c default_transaction_read_only=on")
+        );
     }
 
     #[test]
@@ -856,7 +1049,6 @@ mod tests {
         );
 
         params.server_options = Some("-c search_path=app".into());
-        params.target_session = TargetSession::ReadOnly;
         params.channel_binding = ChannelBinding::Disable;
         let config = driver_config(SessionKind::Metadata, &params, "app", PgSslMode::Disable);
         assert_eq!(
@@ -866,10 +1058,6 @@ mod tests {
         assert_eq!(
             config.get_options(),
             Some("-c search_path=app -c default_transaction_read_only=on")
-        );
-        assert_eq!(
-            config.get_target_session_attrs(),
-            tokio_postgres::config::TargetSessionAttrs::ReadOnly
         );
     }
 

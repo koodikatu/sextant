@@ -8,8 +8,10 @@ pub mod fonts;
 pub mod i18n;
 pub mod keymap;
 pub mod palette;
+pub mod safety;
 pub mod settings;
 pub mod theme;
+pub mod transactions;
 pub mod workspace;
 
 use gpui_kit::{
@@ -51,6 +53,7 @@ pub fn init(cx: &mut App) {
     );
     workspace::init(cx);
     connections::init(cx);
+    transactions::init(cx);
     keymap::init(cx);
 }
 

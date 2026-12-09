@@ -95,6 +95,13 @@ command-follow-system-theme = Follow the system theme
 command-use-light-theme = Use the light theme
 # Always shows the dark theme, whatever the operating system's appearance.
 command-use-dark-theme = Use the dark theme
+# Commits the open transaction of the active tab's connection.
+command-commit = Commit
+# Rolls back the open transaction of the active tab's connection: its changes are undone.
+command-rollback = Roll back
+# Turns auto-commit on or off for the active tab's connection. With auto-commit on, each
+# statement is saved as soon as it runs; with it off, changes wait for Commit.
+command-toggle-auto-commit = Turn auto-commit on or off
 
 ## Status bar: the line at the bottom of the window that shows the active tab's connection
 
@@ -443,3 +450,56 @@ settings-file-header =
     A line that starts with "#" shows a setting at its default value. To change a setting,
     remove the "#" in front of it and edit the value. You can also change settings in the app:
     run "Open settings" from the command palette.
+
+## Transactions: shown in the status bar for the active tab's connection, and the warning before
+## an open transaction is closed. $name holds a connection's name; $detail is PostgreSQL's
+## message, never translated.
+
+# Each statement is saved as soon as it runs.
+transaction-auto-commit = Auto-commit
+# Changes wait for Commit.
+transaction-manual-commit = Manual commit
+# A transaction is open but has not changed anything yet.
+transaction-open = transaction open
+# A transaction is open and has changed data that is not saved until Commit.
+transaction-uncommitted = uncommitted changes
+# A statement in the open transaction failed: nothing more runs until it is rolled back.
+transaction-failed = transaction failed, roll back
+transaction-committing = committing…
+transaction-rolling-back = rolling back…
+# The buttons next to the transaction state in the status bar.
+transaction-commit = Commit
+transaction-rollback = Roll back
+transaction-commit-failed = The commit failed: { $detail }
+transaction-rollback-failed = The rollback failed: { $detail }
+# Commit was asked for while the transaction failed: PostgreSQL would only roll it back.
+transaction-commit-refused-failed = The transaction failed, so it can't be committed. Roll it back.
+
+# The warning before closing or disconnecting a connection with an open transaction.
+transaction-close-title = "{ $name }" has an open transaction
+transaction-close-changes-title = "{ $name }" has uncommitted changes
+# When its last tab closes. Confirming rolls the transaction back.
+transaction-close-tab-description = Closing the last tab rolls the transaction back, and its changes are lost. To keep them, cancel and commit first.
+transaction-close-tab-confirm = Roll back and close
+# When it is disconnected or reconnected. Confirming rolls the transaction back.
+transaction-disconnect-description = Disconnecting rolls the transaction back, and its changes are lost. To keep them, cancel and commit first.
+transaction-disconnect-confirm = Roll back and disconnect
+# When the window closes. Confirming rolls the transaction back.
+transaction-close-window-description = Closing the window rolls the transaction back, and its changes are lost. To keep them, cancel and commit first.
+transaction-close-window-confirm = Roll back and close
+
+## Safety: the checks before statements run. $name holds a connection's name; $statement is the
+## statement's number in what runs, from 1. Object and table names come from the SQL and are
+## never translated.
+
+# The confirmation before destructive statements run on a protected connection.
+safety-confirm-title = Run destructive statements on "{ $name }"?
+safety-confirm-run = Run them
+# $object is the kind of object in SQL, such as "table" or "schema", as written in the statement.
+safety-drop = Statement { $statement } drops { $object } { $names }.
+safety-truncate = Statement { $statement } empties { $tables }.
+safety-delete-all = Statement { $statement } deletes every row of { $table }: it has no WHERE.
+safety-update-all = Statement { $statement } updates every row of { $table }: it has no WHERE.
+safety-drop-columns = Statement { $statement } drops column { $columns } of { $table }.
+# Shown instead of running statements that would make a read-only connection writable.
+safety-read-only-refused = "{ $name }" is read-only: statement { $statement } would make it writable, so nothing ran.
