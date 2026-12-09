@@ -4,7 +4,7 @@
 //! |---|---|---|
 //! | `disable` | without TLS | – |
 //! | `allow` | without TLS; with TLS if the server refuses that | not checked |
-//! | `prefer` | TLS if the server offers it; without TLS if the server refuses the TLS session | not checked |
+//! | `prefer` | TLS if the server offers it; without TLS if the TLS handshake fails or the server refuses the TLS session | not checked |
 //! | `require` | TLS | not checked, unless a root certificate is set (then as `verify-ca`) |
 //! | `verify-ca` | TLS | signed by a trusted authority |
 //! | `verify-full` | TLS | signed by a trusted authority and issued for the host name |
