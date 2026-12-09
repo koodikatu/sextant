@@ -72,12 +72,12 @@ impl Harness {
 
     /// Runs `sql` on the user's session and shows it in the panel.
     fn run(&self, cx: &mut TestAppContext, sql: &str) {
-        let session = self.connection.user();
-        let execution = session.execute(Script::new(sql));
-        let time_zone = session.time_zone();
+        let session = self.connection.user().clone();
         let panel = self.panel.clone();
         cx.update_window(self.window, |_, window, cx| {
-            panel.update(cx, |panel, cx| panel.show(execution, time_zone, window, cx));
+            panel.update(cx, |panel, cx| {
+                panel.run(&session, Script::new(sql), window, cx);
+            });
         })
         .unwrap();
     }
@@ -130,6 +130,8 @@ async fn a_huge_result_pauses_at_the_fetch_limit_and_fetches_more_on_request(
 ) {
     let ws = Harness::open(cx).await;
     ws.panel.update(cx, |panel, _| panel.set_fetch_limit(2500));
+    // Small batches: the limit falls inside one, and the rest of it is held back.
+    cx.update(|cx| sextant_ui::settings::update(cx, |settings| settings.fetch_size = 300));
     // Far more rows than the limit: streaming them all would take minutes.
     ws.run(
         cx,

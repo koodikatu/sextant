@@ -18,7 +18,8 @@ use gpui_kit::{
 use sextant_core::query::Column;
 use sextant_core::results::CopyFormat;
 use sextant_core::value::TimeZone;
-use sextant_pg::{Completion, Event, Failure, Outcome, QueryError};
+use sextant_pg::sql::Script;
+use sextant_pg::{Completion, Event, Failure, Outcome, QueryError, Session};
 
 use super::grid::ResultGrid;
 use super::selection::{Cell, Motion};
@@ -32,6 +33,7 @@ use super::{
     SelectPageUp, SelectRight, SelectRows, SelectToBottom, SelectToRowEnd, SelectToRowStart,
     SelectToTop, SelectUp, SortByColumn, WidenColumn, viewer,
 };
+use crate::settings;
 use crate::theme::{ActiveTokens as _, scale};
 
 /// How many rows a result holds before fetching pauses, and how many more each "fetch more"
@@ -116,6 +118,19 @@ impl ResultsPanel {
     /// Sets how many rows a result holds before fetching pauses, for the next script.
     pub fn set_fetch_limit(&mut self, limit: usize) {
         self.fetch_limit = limit.max(1);
+    }
+
+    /// Runs `script` on `session` and shows its results as they arrive, in place of what was
+    /// shown. Rows come in batches of the result fetch size setting in effect now.
+    pub fn run(
+        &mut self,
+        session: &Session,
+        script: Script,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let execution = session.execute(with_fetch_size(script, cx));
+        self.show(execution, session.time_zone(), window, cx);
     }
 
     /// Shows the results of a script as they arrive, in place of what was shown. A script
@@ -660,6 +675,12 @@ impl ResultsPanel {
             _ => None,
         }
     }
+}
+
+/// `script`, fetching rows in batches of the result fetch size setting (`results.fetch_size`).
+pub fn with_fetch_size(script: Script, cx: &App) -> Script {
+    let rows = usize::try_from(settings::get(cx).fetch_size).unwrap_or(usize::MAX);
+    script.with_batch_rows(rows)
 }
 
 /// Scrolls the table so the cursor, which moved from `before` to `after`, is in view.

@@ -887,3 +887,18 @@ async fn the_command_palette_lists_the_grid_commands_while_it_has_focus(cx: &mut
         Some("1\tperson 1\n2\tperson 2")
     );
 }
+
+#[gpui_kit::test]
+async fn scripts_fetch_rows_in_batches_of_the_fetch_size_setting(cx: &mut TestAppContext) {
+    let _ws = Harness::open(cx).await;
+    let batch = |cx: &mut TestAppContext| {
+        cx.update(|cx| with_fetch_size(sextant_pg::sql::Script::new("SELECT 1"), cx).batch_rows())
+    };
+    assert_eq!(batch(cx), 1000, "the default");
+    cx.update(|cx| crate::settings::update(cx, |settings| settings.fetch_size = 250));
+    assert_eq!(
+        batch(cx),
+        250,
+        "a script started after the change uses the new size"
+    );
+}
