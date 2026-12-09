@@ -120,6 +120,17 @@ Check it with `podman ps`, then run `cargo xtask test --pg-only`. If a test repo
 start a PostgreSQL container, the container runtime is not running or `DOCKER_HOST` points to the
 wrong socket.
 
+## Benchmarks
+
+Hot paths have [criterion](https://github.com/bheisler/criterion.rs) benchmarks in a crate's
+`benches/` directory, for example row decoding and cell rendering:
+
+```sh
+cargo bench -p sextant-pg --bench decode
+```
+
+Run them before and after a change to a hot path, and put the numbers in the PR.
+
 ## Making a change
 
 1. Create a branch: `feat/…`, `fix/…`, `refactor/…`, `docs/…` or `chore/…`.
