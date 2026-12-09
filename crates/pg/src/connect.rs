@@ -73,6 +73,22 @@ pub enum TargetSession {
     ReadOnly,
 }
 
+/// Whether a SCRAM password login is bound to the TLS session it runs on (libpq's
+/// `channel_binding`), so a man in the middle can't relay it to the server.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ChannelBinding {
+    /// Never bind the login to the session.
+    Disable,
+    /// Bind the login when the session is encrypted and the server offers it
+    /// (`SCRAM-SHA-256-PLUS`). libpq's default.
+    #[default]
+    Prefer,
+    /// Only log in with channel binding: a connection without TLS, or a server that logs in
+    /// without `SCRAM-SHA-256-PLUS`, fails with
+    /// [`ConnectError::ChannelBinding`](crate::ConnectError::ChannelBinding).
+    Require,
+}
+
 /// TCP keepalive settings, which let the operating system notice a server that disappeared
 /// without closing the connection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -134,6 +150,8 @@ pub struct ConnectParams {
     pub keepalives: Keepalives,
     /// Which kind of server the connection must end up on.
     pub target_session: TargetSession,
+    /// Whether the password login is bound to the TLS session.
+    pub channel_binding: ChannelBinding,
 }
 
 impl ConnectParams {
@@ -159,6 +177,7 @@ impl ConnectParams {
             server_options: None,
             keepalives: Keepalives::default(),
             target_session: TargetSession::Any,
+            channel_binding: ChannelBinding::Prefer,
         }
     }
 
@@ -255,11 +274,13 @@ fn apply_options(
                     return Err(invalid());
                 }
             }
-            // SCRAM channel binding isn't offered yet, so `require` could never be met.
             "channel_binding" => {
-                if !matches!(value.trim(), "disable" | "prefer") {
-                    return Err(invalid());
-                }
+                params.channel_binding = match value.trim() {
+                    "disable" => ChannelBinding::Disable,
+                    "prefer" => ChannelBinding::Prefer,
+                    "require" => ChannelBinding::Require,
+                    _ => return Err(invalid()),
+                };
             }
             _ => return Err(ConfigError::UnsupportedOption(name.clone())),
         }
@@ -448,6 +469,7 @@ mod tests {
             }
         );
         assert_eq!(params.target_session, TargetSession::ReadWrite);
+        assert_eq!(params.channel_binding, ChannelBinding::Prefer);
 
         let params =
             from_options(&[("target_session_attrs", "read-only"), ("keepalives", "1")]).unwrap();
@@ -456,6 +478,22 @@ mod tests {
         let params = from_options(&[("target_session_attrs", "any"), ("options", "  ")]).unwrap();
         assert_eq!(params.target_session, TargetSession::Any);
         assert_eq!(params.server_options, None);
+    }
+
+    #[test]
+    fn channel_binding_takes_libpqs_values() {
+        assert_eq!(
+            from_options(&[]).unwrap().channel_binding,
+            ChannelBinding::Prefer
+        );
+        for (value, expected) in [
+            ("disable", ChannelBinding::Disable),
+            ("prefer", ChannelBinding::Prefer),
+            (" require ", ChannelBinding::Require),
+        ] {
+            let params = from_options(&[("channel_binding", value)]).unwrap();
+            assert_eq!(params.channel_binding, expected, "{value}");
+        }
     }
 
     #[test]
@@ -494,7 +532,7 @@ mod tests {
             ("keepalives_count", "many"),
             ("target_session_attrs", "primary"),
             ("gssencmode", "require"),
-            ("channel_binding", "require"),
+            ("channel_binding", "always"),
         ] {
             let err = from_options(&[(option, value)]).unwrap_err();
             assert_eq!(

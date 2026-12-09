@@ -19,6 +19,7 @@ test-support = [
 
 [dependencies]
 sextant-core.workspace = true
+sha2.workspace = true
 tracing.workspace = true
 
 # The system's time zone database, to show timestamps in the session's time zone. On platforms
@@ -28,7 +29,7 @@ jiff = { workspace = true, features = ["tz-system", "tzdb-zoneinfo", "tzdb-conca
 rustls.workspace = true
 rustls-native-certs.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread", "net", "time", "sync", "macros"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "net", "io-util", "time", "sync", "macros"] }
 tokio-postgres.workspace = true
 tokio-rustls.workspace = true
 

@@ -1,5 +1,5 @@
 //! TLS against a real server with TLS, for every supported major version: every `sslmode`,
-//! certificate checks, client certificates, and cancelling over TLS.
+//! certificate checks, client certificates, SCRAM channel binding, and cancelling over TLS.
 //!
 //! Each test starts its own TLS-enabled container (`TestServer::start_tls`), so the tests are
 //! few and each covers a group of cases on one server.
@@ -11,12 +11,12 @@ use sextant_core::connection::SslMode;
 use sextant_core::secret::Secret;
 use sextant_pg::test_support::{
     self, CERT_USER, PLAIN_ONLY_USER, TLS_ONLY_USER, TLS_SERVER_NAME, TLS_USER_PASSWORD,
-    TestDatabase, TestServer, TlsTestServer,
+    TestDatabase, TestServer, TlsRelay, TlsTestServer,
 };
 use sextant_pg::tls::CertificateProblem;
 use sextant_pg::{
-    ConnectError, ConnectParams, Connection, Encryption, QueryError, Runtime, Session, TlsError,
-    Verification,
+    ChannelBinding, ChannelBindingProblem, ConnectError, ConnectParams, Connection, Encryption,
+    QueryError, Runtime, Session, TlsError, Verification,
 };
 
 type TestResult<T> = Result<T, Box<dyn std::error::Error>>;
@@ -314,4 +314,79 @@ async fn client_certificates_log_in_and_cancel_works_over_tls() {
         "still encrypted"
     );
     assert!(server_sees_tls(user).await.unwrap());
+}
+
+#[tokio::test]
+async fn scram_logins_are_bound_to_the_tls_session() {
+    let (server, db) = start().await.unwrap();
+    let runtime = Runtime::new().unwrap();
+
+    // `require` only connects when the server accepted SCRAM-SHA-256-PLUS and the binding:
+    // tokio-postgres refuses any other login, and the server checks the binding against its
+    // own certificate.
+    for (user, mode) in [
+        (None, SslMode::Require),
+        (Some(TLS_ONLY_USER), SslMode::VerifyFull),
+    ] {
+        let mut bound = params(&server, &db, user, mode);
+        bound.channel_binding = ChannelBinding::Require;
+        let connection = runtime
+            .connect(bound)
+            .await
+            .unwrap_or_else(|err| panic!("{user:?} {mode}: {err:?}"));
+        assert!(connection.encryption().is_encrypted());
+        assert!(server_sees_tls(connection.metadata()).await.unwrap());
+    }
+
+    // A man in the middle with a certificate of its own, which `sslmode=require` does not
+    // check. The server sees a channel binding for the relay's certificate instead of its own,
+    // so a bound login (the default, `prefer`) is refused: the server got SCRAM-SHA-256-PLUS
+    // and checked it.
+    let relay = TlsRelay::start(&server).await.unwrap();
+    for user in [None, Some(TLS_ONLY_USER)] {
+        let mut relayed = relay.connect_params(&db);
+        if let Some(user) = user {
+            relayed.user = user.to_owned();
+            relayed.password = Some(Secret::new(TLS_USER_PASSWORD));
+        }
+        assert_eq!(relayed.channel_binding, ChannelBinding::Prefer);
+        let err = runtime.connect(relayed.clone()).await.unwrap_err();
+        assert!(
+            matches!(&err, ConnectError::Server(e) | ConnectError::Auth(e)
+                if e.message.contains("channel binding")),
+            "{user:?}: {err:?}"
+        );
+
+        // Without channel binding, the relayed login goes through unnoticed.
+        relayed.channel_binding = ChannelBinding::Disable;
+        let connection = runtime.connect(relayed).await.unwrap();
+        assert_eq!(connection.encryption(), Encryption::Tls(Verification::None));
+    }
+
+    // A login without a password can't be bound: `require` refuses it after the server
+    // accepted it.
+    let mut with_cert = params(&server, &db, Some(CERT_USER), SslMode::VerifyFull);
+    with_cert.password = None;
+    with_cert.tls.client_cert = Some(server.certificates().client_cert());
+    with_cert.tls.client_key = Some(server.certificates().client_key());
+    runtime.connect(with_cert.clone()).await.unwrap();
+    with_cert.channel_binding = ChannelBinding::Require;
+    let err = runtime.connect(with_cert).await.unwrap_err();
+    assert!(
+        matches!(
+            err,
+            ConnectError::ChannelBinding(ChannelBindingProblem::NotOfferedByServer)
+        ),
+        "{err:?}"
+    );
+
+    // `require` never falls back to a plain session: the TLS session the server refuses for
+    // this role is the only attempt, so the refusal is what's reported.
+    let mut plain_only = params(&server, &db, Some(PLAIN_ONLY_USER), SslMode::Allow);
+    plain_only.channel_binding = ChannelBinding::Require;
+    let err = runtime.connect(plain_only).await.unwrap_err();
+    assert!(
+        matches!(&err, ConnectError::Auth(e) if e.code == "28000"),
+        "{err:?}"
+    );
 }

@@ -11,7 +11,7 @@ use std::time::Duration;
 use tokio_postgres::error::{DbError, SqlState};
 
 use crate::connect::ConfigError;
-use crate::tls::{HandshakeError, TlsError};
+use crate::tls::{ChannelBindingProblem, HandshakeError, TlsError};
 
 /// An error reported by the PostgreSQL server.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -72,6 +72,9 @@ pub enum ConnectError {
     /// TLS could not be set up, or the server's certificate was rejected.
     #[error("TLS: {0}")]
     Tls(#[from] TlsError),
+    /// `channel_binding=require`, and the login could not be bound to a TLS session.
+    #[error("channel binding is required, but {0}")]
+    ChannelBinding(ChannelBindingProblem),
     /// The server could not be reached: unknown host, refused connection, network down.
     #[error("cannot reach the server: {0}")]
     Network(#[source] io::Error),
@@ -102,6 +105,7 @@ impl ConnectError {
             Self::PasswordRequired => "password-required",
             Self::Auth(_) => "auth",
             Self::Tls(_) => "tls",
+            Self::ChannelBinding(_) => "channel-binding",
             Self::Network(_) => "network",
             Self::Timeout(_) => "timeout",
             Self::Server(_) => "server",
@@ -137,6 +141,11 @@ impl ConnectError {
         }
         if source_text(&err).as_deref() == Some("password missing") {
             return Self::PasswordRequired;
+        }
+        // Only with `channel_binding=require`. The caller knows the TLS session, and with it the
+        // reason.
+        if source_text(&err).as_deref() == Some("server did not use channel binding") {
+            return Self::ChannelBinding(ChannelBindingProblem::NotOfferedByServer);
         }
         match err
             .into_source()
@@ -272,6 +281,7 @@ mod tests {
             ConnectError::PasswordRequired,
             ConnectError::Auth(server_error("28P01")),
             ConnectError::Tls(TlsError::NotSupportedByServer),
+            ConnectError::ChannelBinding(ChannelBindingProblem::NotEncrypted),
             ConnectError::Network(io::Error::from(io::ErrorKind::ConnectionRefused)),
             ConnectError::Timeout(Duration::from_secs(10)),
             ConnectError::Server(server_error("3D000")),
@@ -287,6 +297,7 @@ mod tests {
                 "password-required",
                 "auth",
                 "tls",
+                "channel-binding",
                 "network",
                 "timeout",
                 "server",
@@ -299,10 +310,15 @@ mod tests {
             assert!(!err.to_string().is_empty());
         }
         assert!(errors[2].is_server_refusal());
-        assert!(errors[6].is_server_refusal());
+        assert!(errors[7].is_server_refusal());
         assert!(!errors[4].is_server_refusal());
+        assert!(!errors[5].is_server_refusal());
         assert_eq!(
-            errors[5].to_string(),
+            errors[4].to_string(),
+            "channel binding is required, but the connection is not encrypted"
+        );
+        assert_eq!(
+            errors[6].to_string(),
             "the server did not answer within 10 seconds"
         );
     }
