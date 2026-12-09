@@ -7,8 +7,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use gpui_kit::test::TestQueryExt as _;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
-    AnyWindowHandle, AppContext as _, ElementId, Entity, Focusable as _, Role, TestAppContext,
-    WindowOptions,
+    AnyWindowHandle, AppContext as _, ElementId, Entity, Focusable as _, Keystroke, Role,
+    TestAppContext, WindowOptions,
 };
 use sextant_core::connection::ProfileId;
 use sextant_core::schema::{
@@ -1230,6 +1230,37 @@ impl Harness {
         self.render(cx);
         (dialog, chosen)
     }
+
+    /// Types `text` and draws a frame, without letting background work run: a ranking started
+    /// by a key is still running when the next key comes.
+    fn type_while_ranking(&self, cx: &mut TestAppContext, text: &'static str) {
+        for (offset, key) in text.char_indices() {
+            let key = Keystroke::parse(&text[offset..offset + key.len_utf8()]).unwrap();
+            cx.dispatch_keystroke(self.window, key);
+        }
+        cx.update_window(self.window, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+    }
+}
+
+/// Records what the dialog shows each time it changes.
+fn record_shown(
+    cx: &mut TestAppContext,
+    dialog: &Entity<GoToDialog>,
+) -> Arc<Mutex<Vec<Vec<String>>>> {
+    let seen: Arc<Mutex<Vec<Vec<String>>>> = Arc::default();
+    let record = seen.clone();
+    cx.update(|cx| {
+        cx.observe(dialog, move |dialog, cx| {
+            let labels = dialog.read(cx).labels();
+            let mut seen = record.lock().unwrap();
+            if seen.last() != Some(&labels) {
+                seen.push(labels);
+            }
+        })
+        .detach();
+    });
+    seen
 }
 
 #[gpui_kit::test]
@@ -1316,6 +1347,82 @@ async fn go_to_says_when_nothing_matches(cx: &mut TestAppContext) {
     h.type_text(cx, "zzz");
     assert!(dialog.read_with(cx, |d, _| d.shown().is_empty()));
     assert!(h.has_label(cx, "No matching objects"));
+}
+
+#[gpui_kit::test]
+async fn a_query_typed_while_a_ranking_runs_replaces_it(cx: &mut TestAppContext) {
+    let h = Harness::open(cx, 100, false).await;
+    let (dialog, _) = h.open_go_to(cx);
+    let everything = dialog.read_with(cx, |d, _| d.labels());
+    assert_eq!(everything.len(), 9);
+    let seen = record_shown(cx, &dialog);
+
+    // The ranking for "s" starts in the background; until it arrives, the dialog keeps showing
+    // the last one, and doesn't say that nothing matches.
+    h.type_while_ranking(cx, "s");
+    assert!(dialog.read_with(cx, |d, _| d.is_ranking()));
+    assert_eq!(dialog.read_with(cx, |d, _| d.labels()), everything);
+    assert!(!h.has_label(cx, "No matching objects"));
+
+    // More is typed while it still runs: the newer query replaces it.
+    h.type_while_ranking(cx, "hoporder");
+    h.render(cx);
+    assert!(!dialog.read_with(cx, |d, _| d.is_ranking()));
+    let labels = dialog.read_with(cx, |d, _| d.labels());
+    assert_eq!(labels[0], "shop.order");
+    assert!(labels.contains(&"shop.order_items".to_owned()));
+    assert!(!labels.contains(&"public.notes".to_owned()));
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [everything, labels],
+        "the ranking for \"s\" was never shown"
+    );
+
+    // A query that matches nothing says so once its ranking arrives.
+    h.type_while_ranking(cx, "zzz");
+    assert!(!h.has_label(cx, "No matching objects"));
+    h.render(cx);
+    assert!(dialog.read_with(cx, |d, _| d.shown().is_empty()));
+    assert!(h.has_label(cx, "No matching objects"));
+}
+
+#[gpui_kit::test]
+async fn enter_while_a_ranking_runs_goes_to_the_best_match_of_the_query(cx: &mut TestAppContext) {
+    let h = Harness::open(cx, 100, false).await;
+    let (dialog, chosen) = h.open_go_to(cx);
+    let everything = dialog.read_with(cx, |d, _| d.labels());
+    assert_ne!(everything[0], "shop.order_items");
+
+    // Enter comes before the ranking for the query arrives: what is chosen is still what the
+    // query finds, not the row shown before.
+    h.type_while_ranking(cx, "shopitems");
+    assert!(dialog.read_with(cx, |d, _| d.is_ranking()));
+    assert_eq!(dialog.read_with(cx, |d, _| d.labels()), everything);
+
+    h.press(cx, "enter");
+    let chosen = chosen.lock().unwrap().clone();
+    assert_eq!(chosen.len(), 1);
+    assert_eq!(chosen[0].label, "shop.order_items");
+}
+
+#[gpui_kit::test]
+async fn objects_arriving_while_a_ranking_runs_are_ranked_too(cx: &mut TestAppContext) {
+    let h = Harness::open(cx, 100, false).await;
+    h.fake.hold(true);
+    let (dialog, _) = h.open_go_to(cx);
+    assert_eq!(dialog.read_with(cx, |d, _| d.target_count()), 0);
+
+    // The query's ranking hasn't run when the objects arrive: the ranking that runs is of the
+    // new objects, for the query.
+    h.type_while_ranking(cx, "shoporder");
+    for _ in 0..10 {
+        h.release(cx);
+    }
+    assert_eq!(dialog.read_with(cx, |d, _| d.target_count()), 9);
+    assert!(!dialog.read_with(cx, |d, _| d.is_ranking()));
+    let labels = dialog.read_with(cx, |d, _| d.labels());
+    assert_eq!(labels[0], "shop.order");
+    assert!(!labels.contains(&"public.notes".to_owned()));
 }
 
 #[gpui_kit::test]

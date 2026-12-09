@@ -30,7 +30,7 @@ use gpui_kit::{
 };
 use sextant_store::state::{self, AppState, LoadedState, RECENT_COMMANDS_LIMIT, STATE_FILE};
 
-pub use fuzzy::{FuzzyMatch, fuzzy_match};
+pub use fuzzy::{FuzzyMatch, FuzzyMatcher, FuzzyQuery, fuzzy_match};
 
 use crate::commands;
 use crate::theme::{ActiveTokens as _, scale};

@@ -2,7 +2,9 @@
 //! types, moving the selection, and ranking every object for "go to object". Run with
 //! `cargo bench -p sextant-ui --bench schema_tree`.
 //!
-//! These run on every keystroke, so each must stay well under a frame (16 ms).
+//! These run on every keystroke, so each must stay well under a frame (16 ms). "Go to object"
+//! ranks on a background executor, so a keystroke never waits for it; it still has to stay
+//! under a frame for the list to keep up with typing.
 
 #![allow(missing_docs, clippy::unwrap_used)]
 
@@ -13,7 +15,7 @@ use sextant_core::schema::{
     ObjectId, Oid, Page, PageCursor, Persistence, Schema, SchemaObject, SchemaObjectKind, Table,
     TableKind,
 };
-use sextant_ui::schema_browser::go_to::{MAX_SHOWN, Target, rank};
+use sextant_ui::schema_browser::go_to::{MAX_SHOWN, Ranking, Target, rank};
 use sextant_ui::schema_browser::{Container, Loaded, NodeId, SchemaTree};
 
 const TABLES: u32 = 100_000;
@@ -101,6 +103,18 @@ fn schema_tree(c: &mut Criterion) {
     c.bench_function("rank 100k objects for go to object", |b| {
         b.iter(|| rank(&targets, "big.t42", MAX_SHOWN))
     });
+
+    c.bench_function(
+        "rank 100k objects for go to object before anything is typed",
+        |b| b.iter(|| rank(&targets, "", MAX_SHOWN)),
+    );
+
+    // Typing one more character only tries the objects the previous query matched.
+    let typed = Ranking::new(&targets, "big.t4", MAX_SHOWN);
+    c.bench_function(
+        "rank 100k objects for go to object after typing one more character",
+        |b| b.iter(|| typed.narrow(&targets, "big.t42", MAX_SHOWN)),
+    );
 }
 
 criterion_group!(benches, schema_tree);
