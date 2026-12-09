@@ -148,6 +148,121 @@ impl ConnectError {
     }
 }
 
+/// What the user has to fix after a failed connection attempt: a [`ConnectError`] sorted by
+/// cause, so the UI can say in plain words what went wrong without reading error text or
+/// SQLSTATE codes itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ConnectProblem {
+    /// The connection settings can't be used, such as an unsupported option.
+    InvalidSettings,
+    /// The server asks for a password, and none was given.
+    PasswordRequired,
+    /// The password is wrong, or the role doesn't exist (SQLSTATE 28P01). The server doesn't
+    /// say which, on purpose.
+    WrongPassword,
+    /// The server doesn't accept this login: no `pg_hba.conf` entry allows it, the role may not
+    /// log in, or it doesn't exist (other SQLSTATE class 28 errors).
+    LoginRejected,
+    /// The host name could not be resolved to an address.
+    UnknownHost,
+    /// The host answered, but nothing accepts connections on the port (or no server socket
+    /// exists in the socket directory).
+    ConnectionRefused,
+    /// The host can't be reached over the network, or the connection broke while opening.
+    Unreachable,
+    /// The server did not complete the connection in time.
+    Timeout,
+    /// The `sslmode` requires TLS, and the server doesn't offer it.
+    TlsNotSupported,
+    /// The server's certificate was rejected, or there is nothing to check it with.
+    TlsCertificate,
+    /// A certificate or key file named in the settings can't be used.
+    TlsFile,
+    /// The TLS handshake failed for another reason.
+    TlsHandshake,
+    /// The database doesn't exist (SQLSTATE 3D000).
+    UnknownDatabase,
+    /// The server has no free connection slots (SQLSTATE 53300).
+    TooManyConnections,
+    /// The server is starting up, shutting down or in recovery (SQLSTATE 57P03).
+    ServerUnavailable,
+    /// The server refused the connection for another reason.
+    ServerRefused,
+    /// The server sent something unexpected.
+    Protocol,
+    /// The attempt was canceled.
+    Canceled,
+    /// The app is shutting down.
+    RuntimeStopped,
+}
+
+impl ConnectError {
+    /// What the user has to fix.
+    pub fn problem(&self) -> ConnectProblem {
+        match self {
+            Self::Config(_) => ConnectProblem::InvalidSettings,
+            Self::PasswordRequired => ConnectProblem::PasswordRequired,
+            Self::Auth(err) if err.code == "28P01" => ConnectProblem::WrongPassword,
+            Self::Auth(_) => ConnectProblem::LoginRejected,
+            Self::Tls(TlsError::NotSupportedByServer) => ConnectProblem::TlsNotSupported,
+            Self::Tls(
+                TlsError::NoRootCertificate
+                | TlsError::ServerCertificate(_)
+                | TlsError::InvalidServerName(_),
+            ) => ConnectProblem::TlsCertificate,
+            Self::Tls(TlsError::ReadFile { .. } | TlsError::InvalidFile { .. }) => {
+                ConnectProblem::TlsFile
+            }
+            Self::Tls(TlsError::Handshake(_)) => ConnectProblem::TlsHandshake,
+            Self::Network(err) => network_problem(err),
+            Self::Timeout(_) => ConnectProblem::Timeout,
+            Self::Server(err) => match err.code.as_str() {
+                "3D000" => ConnectProblem::UnknownDatabase,
+                "53300" => ConnectProblem::TooManyConnections,
+                "57P03" => ConnectProblem::ServerUnavailable,
+                code if code.starts_with("28") => ConnectProblem::LoginRejected,
+                _ => ConnectProblem::ServerRefused,
+            },
+            Self::Protocol(_) => ConnectProblem::Protocol,
+            Self::Canceled => ConnectProblem::Canceled,
+            Self::RuntimeStopped => ConnectProblem::RuntimeStopped,
+        }
+    }
+
+    /// The server's error, for the errors the server reported.
+    pub fn server_error(&self) -> Option<&ServerError> {
+        match self {
+            Self::Auth(err) | Self::Server(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+/// The message the standard library gives a failed host name lookup (`getaddrinfo`). It has no
+/// [`io::ErrorKind`] of its own, so the text is the only way to tell it apart.
+const LOOKUP_FAILED: &str = "failed to lookup address information";
+
+/// The message tokio-postgres gives a host name that resolved to no address.
+const NO_ADDRESSES: &str = "could not resolve any addresses";
+
+fn network_problem(err: &io::Error) -> ConnectProblem {
+    match err.kind() {
+        io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound => {
+            ConnectProblem::ConnectionRefused
+        }
+        io::ErrorKind::TimedOut => ConnectProblem::Timeout,
+        _ => {
+            let text = err.to_string();
+            if text.starts_with(LOOKUP_FAILED) || text == NO_ADDRESSES {
+                ConnectProblem::UnknownHost
+            } else {
+                ConnectProblem::Unreachable
+            }
+        }
+    }
+}
+
 /// Why an operation on a session failed.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
@@ -305,6 +420,129 @@ mod tests {
             errors[5].to_string(),
             "the server did not answer within 10 seconds"
         );
+    }
+
+    #[test]
+    fn problems_say_what_to_fix() {
+        use crate::tls::{CertFile, CertificateProblem};
+        let network = |err: io::Error| ConnectError::Network(err).problem();
+        let server = |code: &str| ConnectError::Server(server_error(code)).problem();
+        let auth = |code: &str| ConnectError::Auth(server_error(code)).problem();
+        let tls = |err: TlsError| ConnectError::Tls(err).problem();
+
+        assert_eq!(
+            ConnectError::Config(ConfigError::NoUser).problem(),
+            ConnectProblem::InvalidSettings
+        );
+        assert_eq!(
+            ConnectError::PasswordRequired.problem(),
+            ConnectProblem::PasswordRequired
+        );
+        assert_eq!(auth("28P01"), ConnectProblem::WrongPassword);
+        assert_eq!(auth("28000"), ConnectProblem::LoginRejected);
+        assert_eq!(server("28000"), ConnectProblem::LoginRejected);
+        assert_eq!(server("3D000"), ConnectProblem::UnknownDatabase);
+        assert_eq!(server("53300"), ConnectProblem::TooManyConnections);
+        assert_eq!(server("57P03"), ConnectProblem::ServerUnavailable);
+        assert_eq!(server("XX000"), ConnectProblem::ServerRefused);
+
+        assert_eq!(
+            network(io::Error::from(io::ErrorKind::ConnectionRefused)),
+            ConnectProblem::ConnectionRefused
+        );
+        assert_eq!(
+            network(io::Error::from(io::ErrorKind::NotFound)),
+            ConnectProblem::ConnectionRefused
+        );
+        assert_eq!(
+            network(io::Error::from(io::ErrorKind::TimedOut)),
+            ConnectProblem::Timeout
+        );
+        assert_eq!(
+            network(io::Error::other(
+                "failed to lookup address information: Name or service not known"
+            )),
+            ConnectProblem::UnknownHost
+        );
+        assert_eq!(
+            network(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "could not resolve any addresses"
+            )),
+            ConnectProblem::UnknownHost
+        );
+        assert_eq!(
+            network(io::Error::from(io::ErrorKind::HostUnreachable)),
+            ConnectProblem::Unreachable
+        );
+        assert_eq!(
+            ConnectError::Timeout(Duration::from_secs(1)).problem(),
+            ConnectProblem::Timeout
+        );
+
+        assert_eq!(
+            tls(TlsError::NotSupportedByServer),
+            ConnectProblem::TlsNotSupported
+        );
+        assert_eq!(
+            tls(TlsError::NoRootCertificate),
+            ConnectProblem::TlsCertificate
+        );
+        assert_eq!(
+            tls(TlsError::ServerCertificate(
+                CertificateProblem::UnknownIssuer
+            )),
+            ConnectProblem::TlsCertificate
+        );
+        assert_eq!(
+            tls(TlsError::InvalidServerName("a b".into())),
+            ConnectProblem::TlsCertificate
+        );
+        assert_eq!(
+            tls(TlsError::InvalidFile {
+                file: CertFile::RootCertificate,
+                path: "root.crt".into(),
+                reason: "empty".into(),
+            }),
+            ConnectProblem::TlsFile
+        );
+        assert_eq!(
+            tls(TlsError::ReadFile {
+                file: CertFile::RootCertificate,
+                path: "root.crt".into(),
+                source: io::Error::from(io::ErrorKind::NotFound),
+            }),
+            ConnectProblem::TlsFile
+        );
+        assert_eq!(
+            tls(TlsError::Handshake("odd".into())),
+            ConnectProblem::TlsHandshake
+        );
+        assert_eq!(
+            ConnectError::Protocol("odd".into()).problem(),
+            ConnectProblem::Protocol
+        );
+        assert_eq!(ConnectError::Canceled.problem(), ConnectProblem::Canceled);
+        assert_eq!(
+            ConnectError::RuntimeStopped.problem(),
+            ConnectProblem::RuntimeStopped
+        );
+    }
+
+    #[test]
+    fn only_server_errors_carry_the_servers_message() {
+        assert_eq!(
+            ConnectError::Auth(server_error("28P01"))
+                .server_error()
+                .map(|e| e.code.as_str()),
+            Some("28P01")
+        );
+        assert!(
+            ConnectError::Server(server_error("3D000"))
+                .server_error()
+                .is_some()
+        );
+        assert!(ConnectError::PasswordRequired.server_error().is_none());
     }
 
     #[test]

@@ -10,8 +10,8 @@ use sextant_core::connection::SslMode;
 use sextant_core::secret::Secret;
 use sextant_pg::test_support::TestDatabase;
 use sextant_pg::{
-    ConnectError, ConnectParams, Encryption, Health, LostReason, QueryError, Runtime, Session,
-    SessionKind, TlsError,
+    ConnectError, ConnectParams, ConnectProblem, Encryption, Health, LostReason, QueryError,
+    Runtime, Session, SessionKind, TlsError,
 };
 
 /// How long a cancelled statement may take to end. Generous for slow CI machines; the point is
@@ -88,6 +88,20 @@ async fn opens_a_user_session_and_a_separate_metadata_session() {
             .unwrap(),
         format!("{} (metadata)", sextant_core::APP_NAME)
     );
+}
+
+#[tokio::test]
+async fn the_server_version_comes_from_the_startup_parameters() {
+    let db = TestDatabase::create().await.unwrap();
+    let runtime = Runtime::new().unwrap();
+    let connection = runtime.connect(db.connect_params()).await.unwrap();
+
+    let reported = value(connection.user(), "SHOW server_version")
+        .await
+        .unwrap();
+    assert_eq!(connection.server_version(), reported);
+    assert_eq!(connection.metadata().server_version(), reported);
+    assert!(reported.starts_with(char::is_numeric), "{reported}");
 }
 
 #[tokio::test]
@@ -447,6 +461,7 @@ async fn sslmodes_that_require_tls_refuse_a_server_without_it() {
         "{err:?}"
     );
     assert_eq!(err.category(), "tls");
+    assert_eq!(err.problem(), ConnectProblem::TlsNotSupported);
 }
 
 #[tokio::test]
@@ -461,6 +476,8 @@ async fn a_wrong_password_is_an_authentication_error() {
         "{err:?}"
     );
     assert_eq!(err.category(), "auth");
+    assert_eq!(err.problem(), ConnectProblem::WrongPassword);
+    assert_eq!(err.server_error().map(|e| e.code.as_str()), Some("28P01"));
 }
 
 #[tokio::test]
@@ -471,6 +488,7 @@ async fn a_missing_password_is_asked_for() {
     params.password = None;
     let err = runtime.connect(params).await.unwrap_err();
     assert!(matches!(err, ConnectError::PasswordRequired), "{err:?}");
+    assert_eq!(err.problem(), ConnectProblem::PasswordRequired);
 }
 
 #[tokio::test]
@@ -484,6 +502,7 @@ async fn an_unknown_database_is_a_server_error() {
         matches!(&err, ConnectError::Server(e) if e.code == "3D000"),
         "{err:?}"
     );
+    assert_eq!(err.problem(), ConnectProblem::UnknownDatabase);
 }
 
 #[tokio::test]
@@ -494,6 +513,7 @@ async fn an_unreachable_server_is_a_network_error() {
     let err = runtime.connect(params).await.unwrap_err();
     assert!(matches!(err, ConnectError::Network(_)), "{err:?}");
     assert_eq!(err.category(), "network");
+    assert_eq!(err.problem(), ConnectProblem::ConnectionRefused);
 }
 
 #[tokio::test]
@@ -518,6 +538,7 @@ async fn a_server_that_never_answers_times_out() {
         "{err:?}"
     );
     assert_eq!(err.category(), "timeout");
+    assert_eq!(err.problem(), ConnectProblem::Timeout);
     silent.abort();
 }
 
@@ -539,6 +560,7 @@ async fn a_connection_attempt_can_be_cancelled() {
     attempt.cancel();
     let err = attempt.await.unwrap_err();
     assert!(matches!(err, ConnectError::Canceled), "{err:?}");
+    assert_eq!(err.problem(), ConnectProblem::Canceled);
     silent.abort();
 }
 

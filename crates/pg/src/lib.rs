@@ -32,7 +32,7 @@ pub mod value;
 pub mod test_support;
 
 pub use connect::{ConfigError, ConnectParams};
-pub use error::{ConnectError, LostReason, QueryError, ServerError};
+pub use error::{ConnectError, ConnectProblem, LostReason, QueryError, ServerError};
 pub use introspect::Introspector;
 pub use operation::{CancelHandle, Operation};
 pub use runtime::Runtime;

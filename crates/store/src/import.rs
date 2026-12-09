@@ -155,9 +155,9 @@ fn build_profile(
     Ok(ImportedProfile { profile, password })
 }
 
-/// A name for an imported profile without one: `user@host:port/database`, leaving out what is
-/// unset or the default.
-fn default_name(profile: &ConnectionProfile) -> String {
+/// A name for a profile without one: `user@host:port/database`, leaving out what is unset or the
+/// default.
+pub fn default_name(profile: &ConnectionProfile) -> String {
     let mut name = String::new();
     if !profile.user.is_empty() {
         name.push_str(&profile.user);

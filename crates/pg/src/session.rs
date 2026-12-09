@@ -70,6 +70,11 @@ impl Connection {
         &self.params
     }
 
+    /// The server's version, as the user session reported it. See [`Session::server_version`].
+    pub fn server_version(&self) -> &str {
+        self.user.server_version()
+    }
+
     /// The weaker encryption of the two sessions. They are set up alike, but `allow` and
     /// `prefer` decide for each session separately.
     pub fn encryption(&self) -> Encryption {
@@ -120,6 +125,8 @@ struct SessionInner {
     cancel_token: CancelToken,
     connector: Connector,
     encryption: Encryption,
+    /// The server's version, as it reported it when the session started.
+    server_version: String,
     health: watch::Receiver<Health>,
     time_zone: watch::Receiver<ZoneSetting>,
     /// Asks the connection task to confirm that it has published everything it read so far.
@@ -148,6 +155,13 @@ impl Session {
     /// Whether the session is encrypted, and how well the server was checked.
     pub fn encryption(&self) -> Encryption {
         self.inner.encryption
+    }
+
+    /// The server's version, such as `17.2` or `16.4 (Debian 16.4-1)`, as the server reported
+    /// it when the session started (the `server_version` parameter). No SQL is run for it.
+    /// Empty if the server didn't report it.
+    pub fn server_version(&self) -> &str {
+        &self.inner.server_version
     }
 
     /// Whether the session's connection is still there.
@@ -435,6 +449,10 @@ async fn open_once(
     } else {
         Encryption::None
     };
+    let server_version = connection
+        .parameter(SERVER_VERSION)
+        .unwrap_or_default()
+        .to_owned();
     let (health_sender, health) = watch::channel(Health::Open);
     let (time_zone_sender, time_zone) = watch::channel(ZoneSetting::new(
         connection.parameter(TIME_ZONE).unwrap_or("UTC"),
@@ -455,6 +473,7 @@ async fn open_once(
             client: Arc::new(client),
             connector,
             encryption,
+            server_version,
             health,
             time_zone,
             settle,
@@ -517,6 +536,8 @@ fn driver_config(
 /// The run-time parameter with the session's time zone, which the server reports whenever it
 /// changes.
 const TIME_ZONE: &str = "TimeZone";
+/// The parameter the server reports its version in when a session starts.
+const SERVER_VERSION: &str = "server_version";
 
 /// Drives a session's connection until it ends, then records why. Publishes the session's time
 /// zone whenever the server reports a new one.

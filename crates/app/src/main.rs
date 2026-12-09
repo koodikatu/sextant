@@ -23,6 +23,10 @@ fn main() {
         .with_assets(gpui_kit::assets::Assets)
         .run(|cx| {
             sextant_ui::init(cx);
+            match sextant_ui::connections::default_path() {
+                Some(path) => sextant_ui::connections::load_with_os_keychain(path, cx).detach(),
+                None => tracing::warn!("no home directory: connections can't be saved"),
+            }
             match sextant_ui::keymap::default_path() {
                 Some(path) => sextant_ui::keymap::watch(path, cx),
                 None => tracing::warn!("no home directory: using the default shortcuts only"),

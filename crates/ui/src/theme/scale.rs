@@ -63,3 +63,8 @@ pub const SIZE_RESIZE_STEP: Pixels = px(32.);
 pub const SIZE_PALETTE_WIDTH: Pixels = px(560.);
 /// Tallest the command palette's list grows before it scrolls.
 pub const SIZE_PALETTE_LIST: Pixels = px(360.);
+
+/// Width of the connection form.
+pub const SIZE_DIALOG_FORM: Pixels = px(600.);
+/// Width of a dialog that asks for one value, such as a password.
+pub const SIZE_DIALOG_PROMPT: Pixels = px(400.);
