@@ -858,7 +858,7 @@ fn driver_config(
     user: &str,
     ssl_mode: tokio_postgres::config::SslMode,
 ) -> tokio_postgres::Config {
-    // Sextant opens the socket itself (ADR 0015): host, port, keepalives and
+    // Sextant opens the socket itself (ADR 0018): host, port, keepalives and
     // `target_session_attrs` are handled in `open_once`, not by the driver.
     let mut config = tokio_postgres::Config::new();
     config

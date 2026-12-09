@@ -289,7 +289,8 @@ async fn send_cancel_request(request: CancelRequest) {
         let socket = target
             .connect_to(&address)
             .await
-            .map_err(|err| crate::ConnectError::Network(err).category())?;
+            .map_err(|err| crate::ConnectError::Network(err).category())?
+            .awaiting_close();
         token
             .cancel_query_raw(socket, tls.handshake(&target.host))
             .await

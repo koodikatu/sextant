@@ -11,7 +11,7 @@
 //! statement. So the session counts: every `Sync` and `Query` it sends is answered by one
 //! `ReadyForQuery`, except a `Sync` the server ignores because it arrived in `COPY ... FROM
 //! STDIN` mode. When the counts meet, the last status is the state after everything sent. See
-//! ADR 0015.
+//! ADR 0018.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};

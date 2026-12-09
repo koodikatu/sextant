@@ -1,12 +1,12 @@
 //! The network connection to a server: TCP with keepalives, or a Unix socket, opened by
 //! Sextant rather than the driver so the session's stream can carry a [`wire::Observer`]
-//! (ADR 0015).
+//! (ADR 0018).
 
 use std::io;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, ready};
 
 use socket2::{SockRef, TcpKeepalive};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -84,6 +84,7 @@ impl Target {
         Ok(Socket {
             stream,
             observer: None,
+            closing: Closing::Ours,
         })
     }
 }
@@ -97,12 +98,34 @@ enum Stream {
 pub(crate) struct Socket {
     stream: Stream,
     observer: Option<Observer>,
+    closing: Closing,
+}
+
+/// What shutting a socket down waits for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Closing {
+    /// Only for our side to be closed.
+    Ours,
+    /// Also for the server to close its side.
+    AwaitServer,
+    /// Our side is closed; waiting for the server to close its side.
+    AwaitingServer,
 }
 
 impl Socket {
     /// The socket, showing what passes through it to `observer` from now on.
     pub(crate) fn observed(mut self, observer: Observer) -> Self {
         self.observer = Some(observer);
+        self
+    }
+
+    /// The socket, for a cancel request: shutting it down also waits until the server closes
+    /// the connection, as libpq does. The server closes it once it has signalled the session's
+    /// process, which it can do twice (the process, then its process group). Returning
+    /// earlier would let the next statement start before the second signal, which would
+    /// cancel that statement instead.
+    pub(crate) fn awaiting_close(mut self) -> Self {
+        self.closing = Closing::AwaitServer;
         self
     }
 
@@ -163,9 +186,31 @@ impl AsyncWrite for Socket {
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        match &mut self.stream {
-            Stream::Tcp(stream) => Pin::new(stream).poll_shutdown(cx),
-            Stream::Unix(stream) => Pin::new(stream).poll_shutdown(cx),
+        let this = &mut *self;
+        if this.closing != Closing::AwaitingServer {
+            ready!(match &mut this.stream {
+                Stream::Tcp(stream) => Pin::new(stream).poll_shutdown(cx),
+                Stream::Unix(stream) => Pin::new(stream).poll_shutdown(cx),
+            })?;
+            if this.closing == Closing::Ours {
+                return Poll::Ready(Ok(()));
+            }
+            this.closing = Closing::AwaitingServer;
+        }
+        // Whatever the server still sends, such as a TLS alert, is of no use: read to the end.
+        let mut scratch = [0; 256];
+        loop {
+            let mut buf = ReadBuf::new(&mut scratch);
+            let polled = match &mut this.stream {
+                Stream::Tcp(stream) => Pin::new(stream).poll_read(cx, &mut buf),
+                Stream::Unix(stream) => Pin::new(stream).poll_read(cx, &mut buf),
+            };
+            match ready!(polled) {
+                Ok(()) if buf.filled().is_empty() => return Poll::Ready(Ok(())),
+                Ok(()) => {}
+                // A reset closes the connection as well.
+                Err(_) => return Poll::Ready(Ok(())),
+            }
         }
     }
 }
@@ -221,6 +266,40 @@ mod tests {
             assert!(socket.take_observer().is_some());
             assert!(socket.take_observer().is_none());
             socket.shutdown().await.unwrap();
+        });
+    }
+
+    #[test]
+    fn a_socket_awaiting_close_shuts_down_only_once_the_server_has_closed() {
+        runtime().block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let (got_eof, eof) = tokio::sync::oneshot::channel();
+            let (close, closing) = tokio::sync::oneshot::channel::<()>();
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                stream.read_to_end(&mut request).await.unwrap();
+                got_eof.send(()).unwrap();
+                // A server that answers before it closes: the answer is not the close.
+                stream.write_all(b"bye").await.unwrap();
+                closing.await.unwrap();
+                drop(stream);
+                request
+            });
+            let (socket, _) = target("127.0.0.1", port).connect().await.unwrap();
+            let mut socket = socket.awaiting_close();
+            socket.write_all(b"cancel").await.unwrap();
+            let shutting_down = tokio::spawn(async move { socket.shutdown().await });
+            eof.await.unwrap();
+            // The server has the whole request but keeps the connection: still shutting down.
+            for _ in 0..10 {
+                tokio::task::yield_now().await;
+            }
+            assert!(!shutting_down.is_finished());
+            close.send(()).unwrap();
+            shutting_down.await.unwrap().unwrap();
+            assert_eq!(server.await.unwrap(), b"cancel");
         });
     }
 

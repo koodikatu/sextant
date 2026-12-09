@@ -750,7 +750,7 @@ pub(crate) struct TlsStream {
     /// The `tls-server-end-point` channel binding: a hash of the server's certificate. `None`
     /// when its signature algorithm defines none.
     binding: Option<Vec<u8>>,
-    /// Reads along with the server's messages (ADR 0015).
+    /// Reads along with the server's messages (ADR 0018).
     observer: Option<Observer>,
 }
 

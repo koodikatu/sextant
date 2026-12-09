@@ -35,7 +35,10 @@ an error can end a statement at any point.
   The observer never changes a byte. If the stream ends, the session is lost as before.
 - **Cancel requests go to the recorded address.** `tokio-postgres` can't cancel over a socket
   it didn't open, so Sextant opens a fresh socket to the address the session connected to and
-  sends the cancel request through `cancel_query_raw`, with the same TLS settings.
+  sends the cancel request through `cancel_query_raw`, with the same TLS settings. Like
+  libpq, it then waits for the server to close that connection before the session runs
+  anything else. PostgreSQL signals the session's process twice (the process, then its
+  process group), and a signal that arrives late would cancel the next statement instead.
 - **`target_session_attrs` is checked from parameters the server reports** (`in_hot_standby`,
   `default_transaction_read_only`), with no SQL. A session that Sextant itself made read-only
   is not refused as `read-write` unless the server is a standby.
