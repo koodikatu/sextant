@@ -32,17 +32,9 @@ tempfile = "3"
 sextant-pg = { workspace = true, features = ["test-support"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "sync"] }
 
-[features]
-# Builds the editor benchmark. It links all of gpui into one more large debug binary, so a plain
-# `cargo build --all-targets` leaves it out to keep CI's link memory down; clippy, which runs
-# with `--all-features`, still checks it. Run it with
-# `cargo bench -p sextant-ui --features bench --bench editor`.
-bench = []
-
 [[bench]]
 name = "editor"
 harness = false
-required-features = ["bench"]
 
 [lints]
 workspace = true
