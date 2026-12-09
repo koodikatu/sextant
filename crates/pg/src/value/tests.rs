@@ -528,3 +528,28 @@ proptest! {
         prop_assert_eq!(text(&Type::TEXT_ARRAY, &utc(&value)), value);
     }
 }
+
+#[test]
+fn rows_request_each_column_in_its_decoders_format() {
+    let hstore = Type::new("hstore".into(), 16_385, Kind::Simple, "public".into());
+    let columns = vec![
+        Decoder::new(&Type::INT4),
+        Decoder::new(&hstore),
+        Decoder::new(&Type::POINT_ARRAY),
+        Decoder::new(&Type::TIMESTAMPTZ),
+    ];
+    let formats = requested_formats(&columns);
+    assert_eq!(
+        formats,
+        [Format::Binary, Format::Text, Format::Text, Format::Binary]
+    );
+
+    let decoder = RowDecoder { columns, formats };
+    let driver: Vec<_> = decoder
+        .result_formats()
+        .map(|format| format!("{format:?}"))
+        .collect();
+    assert_eq!(driver, ["Binary", "Text", "Text", "Binary"]);
+    assert_eq!(decoder.result_formats().len(), 4);
+    assert_eq!(decoder.columns()[1].format(), Format::Text);
+}

@@ -63,7 +63,7 @@ it (development rules §4).
   them on only while an operation listens, so they never pile up, and never logs them.
 - **One place decides each column's wire format** (`value::requested_formats`). Today it asks for
   binary everywhere, because the driver can't do otherwise; #55 makes it ask for text where the
-  column's decoder needs it.
+  column's decoder needs it (ADR 0016).
 
 ## Consequences
 

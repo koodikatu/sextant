@@ -6,10 +6,17 @@
 // test code; failing loudly with the SQL that failed is what they are for.
 #![allow(clippy::unwrap_used, clippy::panic)]
 
+use futures_util::TryStreamExt;
 use sextant_core::value::{TimeZone, TimestampTz, Value};
 use sextant_pg::test_support::TestDatabase;
 use sextant_pg::{Decoder, Format, RowDecoder, Runtime, resolve_time_zone};
+use tokio_postgres::types::ToSql;
 use tokio_postgres::{Client, SimpleQueryMessage};
+
+/// No query parameters.
+fn no_params() -> std::iter::Empty<&'static (dyn ToSql + Sync)> {
+    std::iter::empty()
+}
 
 /// `text` as an SQL string literal.
 fn quote(text: &str) -> String {
@@ -205,7 +212,7 @@ async fn generated_numbers_match_the_servers_text() {
     assert_eq!(rows.len(), 20000);
     assert_eq!(texts.len(), 20000);
     let decoder = RowDecoder::new(rows[0].columns());
-    // The driver binds every column in binary, so that is how they arrive (see #55).
+    // Known types are requested, and arrive, in binary.
     assert_eq!(decoder.formats(), [Format::Binary; 3]);
     for (row, text) in rows.iter().zip(&texts) {
         let values: Vec<_> = decoder
@@ -511,7 +518,7 @@ async fn enums_domains_and_custom_ranges_round_trip() {
     );
 }
 
-/// Types Sextant doesn't decode show the server's text form, in either format, and never fail.
+/// Types Sextant doesn't decode are requested in text format and show the server's text form.
 #[tokio::test]
 async fn unknown_and_extension_types_show_their_text_form() {
     let db = TestDatabase::create().await.unwrap();
@@ -548,24 +555,29 @@ async fn unknown_and_extension_types_show_their_text_form() {
         let sql = format!("SELECT {}::{ty}, NULL::{ty}", quote(literal));
         let server_text = text_value(&client, &sql).await.unwrap();
 
-        let row = client
-            .query_one(&sql, &[])
+        let statement = client
+            .prepare(&sql)
             .await
             .unwrap_or_else(|err| panic!("{sql}: {err}"));
-        let decoder = Decoder::new(row.columns()[0].type_());
-        assert_eq!(decoder.format(), Format::Text, "{ty}");
+        let decoder = RowDecoder::new(statement.columns());
+        assert_eq!(decoder.formats(), [Format::Text; 2], "{ty}");
         assert_eq!(
-            decoder.decode_text(Some(&server_text)),
+            decoder.columns()[0].decode_text(Some(&server_text)),
             Value::Unknown(server_text.clone()),
             "{ty}"
         );
-        // Binary, as the driver fetches it: shown as hex rather than failing.
-        let values = RowDecoder::new(row.columns()).decode(&row);
-        assert!(
-            matches!(&values[0], Value::Unknown(hex) if hex.starts_with("\\x")),
+        let rows: Vec<_> = client
+            .query_raw_with_result_formats(&statement, no_params(), decoder.result_formats())
+            .await
+            .unwrap_or_else(|err| panic!("{sql}: {err}"))
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(
+            decoder.decode(&rows[0]),
+            [Value::Unknown(server_text), Value::Null],
             "{ty}"
         );
-        assert_eq!(values[1], Value::Null, "{ty}");
     }
 }
 
