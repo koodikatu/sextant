@@ -135,10 +135,11 @@ async fn a_huge_result_pauses_at_the_fetch_limit_and_fetches_more_on_request(
     ws.panel.update(cx, |panel, _| panel.set_fetch_limit(2500));
     // Small batches: the limit falls inside one, and the rest of it is held back.
     cx.update(|cx| sextant_ui::settings::update(cx, |settings| settings.fetch_size = 300));
-    // Far more rows than the limit: streaming them all would take minutes.
+    // Far more rows than the limit: streaming them all would take minutes. In the select list,
+    // `generate_series` makes rows one at a time, so the server does no work ahead.
     ws.run(
         cx,
-        "select g, 'row ' || g as label from generate_series(1, 100000000) g",
+        "select g, 'row ' || g as label from (select generate_series(1, 100000000) as g) s",
     );
     ws.until(cx, |panel, _| panel.is_paused()).await;
     assert_eq!(ws.fetch_state(cx), Some((2500, FetchState::Paused)));
