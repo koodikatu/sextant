@@ -259,6 +259,12 @@ impl ConnectionEditor {
         self.settings_changed(cx);
     }
 
+    /// Chooses whether the statements run on the connection are kept in the query history.
+    pub fn set_keep_history(&mut self, keep: bool, cx: &mut Context<Self>) {
+        self.form.set_keep_history(keep);
+        self.settings_changed(cx);
+    }
+
     /// Chooses whether the password is saved in the keychain.
     pub fn set_save_password(&mut self, save: bool, cx: &mut Context<Self>) {
         self.form.set_save_password(save);
@@ -870,6 +876,15 @@ impl Render for ConnectionEditor {
                             .checked(self.form.save_password())
                             .on_change(cx.listener(|this, checked: &bool, _, cx| {
                                 this.set_save_password(*checked, cx)
+                            })),
+                    )
+                    .child(
+                        Switch::new("connection-keep-history")
+                            .label(t!(cx, "connection-field-keep-history"))
+                            .tooltip(t!(cx, "connection-field-keep-history-tooltip"))
+                            .checked(self.form.keep_history())
+                            .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                                this.set_keep_history(*checked, cx)
                             })),
                     ),
             )

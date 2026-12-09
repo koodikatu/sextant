@@ -57,6 +57,14 @@ fn main() {
                 if let Some(loaded) = settings_loaded {
                     loaded.await;
                 }
+                // Its retention limits are settings, so the query history opens after them.
+                cx.update(|cx| match sextant_ui::queries::default_path() {
+                    Some(path) => sextant_ui::queries::open(path, cx).detach(),
+                    None => {
+                        tracing::warn!("no home directory: the query history is kept until quit");
+                        sextant_ui::queries::open_in_memory(cx).detach();
+                    }
+                });
                 let opened = cx.update(sextant_ui::open_main_window);
                 if let Err(err) = opened.await {
                     tracing::error!("failed to open the main window: {err:#}");

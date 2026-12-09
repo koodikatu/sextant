@@ -8,6 +8,7 @@ pub mod fonts;
 pub mod i18n;
 pub mod keymap;
 pub mod palette;
+pub mod queries;
 pub mod results;
 pub mod safety;
 pub mod schema_browser;
@@ -64,6 +65,7 @@ pub fn init(cx: &mut App) {
     schema_model::init(cx);
     schema_browser::init(cx);
     sql_editor::init(cx);
+    queries::init(cx);
     keymap::init(cx);
 }
 

@@ -124,6 +124,7 @@ fn full_profile() -> ConnectionProfile {
     };
     p.environment = Some(Environment::Production);
     p.read_only = true;
+    p.keep_history = false;
     p.color = Some(ProfileColor::Violet);
     p.options
         .insert("application_name".into(), "Sextant test".into());
@@ -451,6 +452,7 @@ user = "app"
 save_password = true
 environment = "production"
 read_only = true
+history = false
 color = "violet"
 
 [connection.tls]
@@ -499,6 +501,10 @@ save_password = false
     let mut expected = ConnectionProfile::new("Local", "localhost");
     expected.save_password = false;
     assert_eq!(saved[0].profile, expected);
+    assert!(
+        saved[0].profile.keep_history,
+        "history is kept unless turned off"
+    );
 }
 
 /// Opens a store on a file with `text`, which must fail; returns the error message. The file
