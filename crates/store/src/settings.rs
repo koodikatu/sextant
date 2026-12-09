@@ -61,6 +61,14 @@ pub const EDITOR_FONT_SIZE_RANGE: RangeInclusive<u32> = 6..=72;
 pub const DEFAULT_FETCH_SIZE: u32 = 1000;
 /// The numbers of rows that can be fetched at a time.
 pub const FETCH_SIZE_RANGE: RangeInclusive<u32> = 1..=100_000;
+/// The default number of statements the query history keeps.
+pub const DEFAULT_HISTORY_MAX_ENTRIES: u32 = 50_000;
+/// The numbers of statements the query history can keep.
+pub const HISTORY_MAX_ENTRIES_RANGE: RangeInclusive<u32> = 100..=1_000_000;
+/// The default number of days the query history keeps a statement.
+pub const DEFAULT_HISTORY_MAX_AGE_DAYS: u32 = 180;
+/// The numbers of days the query history can keep a statement.
+pub const HISTORY_MAX_AGE_DAYS_RANGE: RangeInclusive<u32> = 1..=3650;
 /// The default width of the sidebar, in pixels.
 pub const DEFAULT_SIDEBAR_WIDTH: u32 = 260;
 /// The default height of the results panel, in pixels.
@@ -83,6 +91,10 @@ pub enum SettingKey {
     FetchSize,
     /// [`Settings::confirm_destructive_statements`].
     ConfirmDestructiveStatements,
+    /// [`Settings::history_max_entries`].
+    HistoryMaxEntries,
+    /// [`Settings::history_max_age_days`].
+    HistoryMaxAgeDays,
     /// [`Settings::sidebar_width`].
     SidebarWidth,
     /// [`Settings::results_height`].
@@ -91,11 +103,13 @@ pub enum SettingKey {
 
 impl SettingKey {
     /// Every setting, in the order of the file and the interface.
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 8] = [
         Self::Theme,
         Self::EditorFontSize,
         Self::FetchSize,
         Self::ConfirmDestructiveStatements,
+        Self::HistoryMaxEntries,
+        Self::HistoryMaxAgeDays,
         Self::SidebarWidth,
         Self::ResultsHeight,
     ];
@@ -107,6 +121,7 @@ impl SettingKey {
             Self::EditorFontSize => "editor",
             Self::FetchSize => "results",
             Self::ConfirmDestructiveStatements => "safety",
+            Self::HistoryMaxEntries | Self::HistoryMaxAgeDays => "history",
             Self::SidebarWidth | Self::ResultsHeight => "layout",
         }
     }
@@ -118,6 +133,8 @@ impl SettingKey {
             Self::EditorFontSize => "font_size",
             Self::FetchSize => "fetch_size",
             Self::ConfirmDestructiveStatements => "confirm_destructive_statements",
+            Self::HistoryMaxEntries => "max_entries",
+            Self::HistoryMaxAgeDays => "max_age_days",
             Self::SidebarWidth => "sidebar_width",
             Self::ResultsHeight => "results_height",
         }
@@ -135,6 +152,8 @@ impl SettingKey {
             Self::EditorFontSize => SettingKind::Number(EDITOR_FONT_SIZE_RANGE),
             Self::FetchSize => SettingKind::Number(FETCH_SIZE_RANGE),
             Self::ConfirmDestructiveStatements => SettingKind::Switch,
+            Self::HistoryMaxEntries => SettingKind::Number(HISTORY_MAX_ENTRIES_RANGE),
+            Self::HistoryMaxAgeDays => SettingKind::Number(HISTORY_MAX_AGE_DAYS_RANGE),
             Self::SidebarWidth | Self::ResultsHeight => SettingKind::Number(PANEL_SIZE_RANGE),
         }
     }
@@ -192,6 +211,12 @@ pub struct Settings {
     /// Whether destructive statements (`DROP`, `TRUNCATE`, `UPDATE` or `DELETE` without `WHERE`)
     /// need confirmation on protected connections.
     pub confirm_destructive_statements: bool,
+    /// The most statements the query history keeps, within [`HISTORY_MAX_ENTRIES_RANGE`]. The
+    /// oldest go first.
+    pub history_max_entries: u32,
+    /// How many days the query history keeps a statement, within
+    /// [`HISTORY_MAX_AGE_DAYS_RANGE`].
+    pub history_max_age_days: u32,
     /// The width of the sidebar, in pixels, as the user last left it.
     pub sidebar_width: u32,
     /// The height of the results panel, in pixels, as the user last left it.
@@ -205,6 +230,8 @@ impl Default for Settings {
             editor_font_size: DEFAULT_EDITOR_FONT_SIZE,
             fetch_size: DEFAULT_FETCH_SIZE,
             confirm_destructive_statements: true,
+            history_max_entries: DEFAULT_HISTORY_MAX_ENTRIES,
+            history_max_age_days: DEFAULT_HISTORY_MAX_AGE_DAYS,
             sidebar_width: DEFAULT_SIDEBAR_WIDTH,
             results_height: DEFAULT_RESULTS_HEIGHT,
         }
@@ -221,6 +248,8 @@ impl Settings {
             SettingKey::ConfirmDestructiveStatements => {
                 SettingValue::Switch(self.confirm_destructive_statements)
             }
+            SettingKey::HistoryMaxEntries => SettingValue::Number(self.history_max_entries),
+            SettingKey::HistoryMaxAgeDays => SettingValue::Number(self.history_max_age_days),
             SettingKey::SidebarWidth => SettingValue::Number(self.sidebar_width),
             SettingKey::ResultsHeight => SettingValue::Number(self.results_height),
         }
@@ -245,6 +274,8 @@ impl Settings {
                 match key {
                     SettingKey::EditorFontSize => self.editor_font_size = number,
                     SettingKey::FetchSize => self.fetch_size = number,
+                    SettingKey::HistoryMaxEntries => self.history_max_entries = number,
+                    SettingKey::HistoryMaxAgeDays => self.history_max_age_days = number,
                     SettingKey::SidebarWidth => self.sidebar_width = number,
                     SettingKey::ResultsHeight => self.results_height = number,
                     SettingKey::Theme | SettingKey::ConfirmDestructiveStatements => {

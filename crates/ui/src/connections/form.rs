@@ -116,6 +116,7 @@ pub struct ConnectionForm {
     ssl_mode: SslMode,
     environment: Option<Environment>,
     read_only: bool,
+    keep_history: bool,
     save_password: bool,
     /// Kept as the profile had it: the form doesn't change it.
     color: Option<ProfileColor>,
@@ -146,6 +147,7 @@ impl ConnectionForm {
             ssl_mode: SslMode::default(),
             environment: None,
             read_only: false,
+            keep_history: true,
             save_password: true,
             color: None,
             editing: false,
@@ -162,6 +164,7 @@ impl ConnectionForm {
         form.texts[Field::Name.index()] = profile.name.clone();
         form.environment = profile.environment;
         form.read_only = profile.read_only;
+        form.keep_history = profile.keep_history;
         form.save_password = profile.save_password;
         form.color = profile.color;
         form.editing = true;
@@ -219,6 +222,16 @@ impl ConnectionForm {
     /// Marks the connection read-only, or not.
     pub fn set_read_only(&mut self, read_only: bool) {
         self.read_only = read_only;
+    }
+
+    /// Whether the statements run on the connection are kept in the query history.
+    pub fn keep_history(&self) -> bool {
+        self.keep_history
+    }
+
+    /// Chooses whether the statements run on the connection are kept in the query history.
+    pub fn set_keep_history(&mut self, keep: bool) {
+        self.keep_history = keep;
     }
 
     /// Whether the password is saved in the keychain.
@@ -365,6 +378,7 @@ impl ConnectionForm {
             },
             environment: self.environment,
             read_only: self.read_only,
+            keep_history: self.keep_history,
             color: self.color,
             options,
         })
@@ -490,6 +504,7 @@ mod tests {
         assert_eq!(form.text(Field::Port), "5432");
         assert_eq!(form.ssl_mode(), SslMode::Prefer);
         assert!(form.save_password() && !form.read_only());
+        assert!(form.keep_history(), "history is kept unless turned off");
         assert_eq!(form.environment(), None);
         assert!(!form.has_advanced_settings());
 
@@ -535,6 +550,7 @@ mod tests {
         form.set_environment(Some(Environment::Production));
         form.set_read_only(true);
         form.set_save_password(false);
+        form.set_keep_history(false);
         assert!(form.has_advanced_settings());
 
         let profile = form.profile().unwrap();
@@ -548,6 +564,7 @@ mod tests {
         assert_eq!(profile.tls.crl, None);
         assert_eq!(profile.environment, Some(Environment::Production));
         assert!(profile.read_only && !profile.save_password);
+        assert!(!profile.keep_history);
         assert_eq!(profile.options.get("connect_timeout").unwrap(), "5");
         assert_eq!(profile.validate(), Ok(()));
     }
@@ -725,6 +742,7 @@ mod tests {
             mode in proptest::sample::select(SslMode::ALL.to_vec()),
             environment in proptest::option::of(proptest::sample::select(Environment::ALL.to_vec())),
             read_only: bool,
+            keep_history: bool,
             save_password: bool,
             options in proptest::collection::btree_map("application_name|connect_timeout", "[ -~]{0,8}", 0..2),
         ) {
@@ -735,6 +753,7 @@ mod tests {
             profile.tls.mode = mode;
             profile.environment = environment;
             profile.read_only = read_only;
+            profile.keep_history = keep_history;
             profile.save_password = save_password;
             profile.options = options;
             prop_assume!(!profile.name.is_empty());

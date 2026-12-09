@@ -84,6 +84,9 @@ criterion = { version = "0.8", default-features = false, features = ["cargo_benc
 # Test certificates for the TLS-enabled PostgreSQL test server (`sextant-pg`'s `test-support`).
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem", "crypto"] }
 tempfile = "3"
+# The query history and saved queries database (`sextant-store`, ADR 0020). `bundled` builds
+# SQLite from source with the C compiler, so every platform gets the same, current SQLite.
+rusqlite = { version = "0.43", default-features = false, features = ["bundled", "cache"] }
 
 # Reads the bundled fonts' tables in tests. Already in the tree through gpui's font stack.
 skrifa = "0.44"

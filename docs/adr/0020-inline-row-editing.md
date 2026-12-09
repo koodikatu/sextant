@@ -62,5 +62,7 @@ type round-trips, how the changes join the user's transaction, and where the cod
   says why.
 - Applying needs the user's session. While a query still runs on it, applying is refused with
   a message.
-- Running a new query replaces the results and drops changes that were not applied. A follow-up
-  issue covers warning first.
+- Running a new query, or opening a table's data, replaces the results. When they have changes
+  that were not applied, the workspace asks first: review them, discard them, or keep the
+  results and run nothing (#114). Closing the editor tab that ran the query keeps the results
+  and their changes.

@@ -53,6 +53,10 @@ use crate::connections::{
 };
 use crate::keymap::{OpenKeyboardShortcuts, ShortcutsView};
 use crate::palette::CommandPalette;
+use crate::queries::{
+    ClearQueryHistory, QueryHistoryView, QuerySearch, SavedQueriesView, SearchQueries,
+    ShowQueryHistory, ShowSavedQueries,
+};
 use crate::results::editing::EditBackend;
 use crate::results::{CancelExport, ExportResults, ResultsPanel, ScriptEvents};
 use crate::schema_browser::go_to::{self, GoToObject as GoToObjectDialog, Target};
@@ -273,6 +277,18 @@ pub enum AfterDiscard {
     Quit,
 }
 
+/// What to do with results whose row changes were not applied, when new results would replace
+/// them ([`Workspace::ask_before_replacing_results`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReplaceResults {
+    /// Show the new results. There were no changes, or the user chose to lose them.
+    Replace,
+    /// Keep the results: the user reviews the changes, whose review is open.
+    Review,
+    /// Keep the results and their changes.
+    Keep,
+}
+
 /// Reads the saved connection a tab works on.
 type ConnectionOf = Box<dyn Fn(&App) -> Option<ProfileId>>;
 
@@ -313,6 +329,14 @@ pub struct Workspace {
     connection_tabs: HashMap<ProfileId, (WeakEntity<ConnectionTab>, Subscription)>,
     /// "Go to object", while it is open.
     go_to: Option<WeakEntity<GoToObjectDialog>>,
+    /// The SQL editor that had focus last: queries chosen in the history go there.
+    last_editor: Option<WeakEntity<SqlEditor>>,
+    /// "Search queries", while it is open.
+    query_search: Option<WeakEntity<QuerySearch>>,
+    /// The query history view, while its tab is open.
+    history_view: Option<WeakEntity<QueryHistoryView>>,
+    /// The saved queries view, while its tab is open.
+    saved_view: Option<WeakEntity<SavedQueriesView>>,
     _subscriptions: Vec<Subscription>,
     _resize_mode_keys: Subscription,
 }
@@ -399,6 +423,10 @@ impl Workspace {
             connection_list: cx.new(|cx| ConnectionList::new(window, cx)),
             connection_tabs: HashMap::new(),
             go_to: None,
+            last_editor: None,
+            query_search: None,
+            history_view: None,
+            saved_view: None,
             _subscriptions: subscriptions,
             _resize_mode_keys: resize_mode_keys,
         };
@@ -478,6 +506,57 @@ impl Workspace {
         });
         cx.notify();
         self.results.downgrade()
+    }
+
+    /// Calls `then` with [`ReplaceResults::Replace`] if the results panel may show new
+    /// results: when no row in the results it shows has changes that were not applied.
+    /// Otherwise asks first, and calls `then` with the answer: replace them and lose the
+    /// changes, review the changes (which opens their review in the results panel), or keep
+    /// them. Enter reviews, Escape keeps them.
+    ///
+    /// `then` never runs before this returns, so the caller may update what `then` updates.
+    pub fn ask_before_replacing_results(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        then: impl FnOnce(ReplaceResults, &mut Window, &mut App) + 'static,
+    ) {
+        let staged = self.results.read(cx).staged_changes(cx);
+        if staged == 0 {
+            window.defer(cx, move |window, cx| {
+                then(ReplaceResults::Replace, window, cx)
+            });
+            return;
+        }
+        let answers = [
+            PromptButton::ok(crate::t!(cx, "workspace-replace-results-review")),
+            PromptButton::new(crate::t!(cx, "workspace-replace-results-discard")),
+            PromptButton::cancel(crate::t!(cx, "workspace-prompt-cancel")),
+        ];
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            &crate::t!(cx, "workspace-replace-results-prompt", count = staged),
+            Some(&crate::t!(cx, "workspace-replace-results-detail")),
+            &answers,
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            let answer = match answer.await {
+                Ok(0) => ReplaceResults::Review,
+                Ok(1) => ReplaceResults::Replace,
+                _ => ReplaceResults::Keep,
+            };
+            if answer == ReplaceResults::Review {
+                this.update_in(cx, |this, window, cx| {
+                    this.focus_area(Area::Results, window, cx);
+                    this.results
+                        .update(cx, |panel, cx| panel.review_staged_changes(window, cx));
+                })
+                .ok();
+            }
+            cx.update(|window, cx| then(answer, window, cx)).ok();
+        })
+        .detach();
     }
 
     /// Opens the export dialog for the result shown, and shows the results panel, where the
@@ -1184,9 +1263,38 @@ impl Workspace {
     }
 
     /// Shows the rows of a table or view of the connection `profile`: runs `sql` on the
-    /// connection's SQL session, in the results panel, and moves the focus there. Does nothing
-    /// if the connection has closed in the meantime.
+    /// connection's SQL session, in the results panel, and moves the focus there. When the
+    /// results shown have row changes that were not applied, asks first
+    /// ([`Workspace::ask_before_replacing_results`]). Does nothing if the connection has closed
+    /// in the meantime.
     pub fn open_data(
+        &mut self,
+        profile: &ProfileId,
+        sql: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if connections::manager(cx)
+            .read(cx)
+            .connection(profile)
+            .is_none()
+        {
+            return;
+        }
+        let this = cx.weak_entity();
+        let profile = profile.clone();
+        let sql = sql.to_owned();
+        self.ask_before_replacing_results(window, cx, move |answer, window, cx| {
+            if answer == ReplaceResults::Replace {
+                this.update(cx, |this, cx| this.show_data(&profile, &sql, window, cx))
+                    .ok();
+            }
+        });
+    }
+
+    /// Runs `sql` on the SQL session of `profile` in the results panel, in place of what it
+    /// shows, and moves the focus there.
+    fn show_data(
         &mut self,
         profile: &ProfileId,
         sql: &str,
@@ -1217,6 +1325,80 @@ impl Workspace {
                 Some((SharedString::from(saved.profile.name.clone()), browser))
             })
             .collect()
+    }
+
+    /// Remembers `editor` as the SQL editor worked in last.
+    pub(crate) fn remember_editor(&mut self, editor: WeakEntity<SqlEditor>) {
+        self.last_editor = Some(editor);
+    }
+
+    /// The SQL editor worked in last, if its tab is still open; else the active tab when it is an
+    /// editor, else the last editor opened.
+    pub fn last_editor(&self) -> Option<Entity<SqlEditor>> {
+        let open: Vec<Entity<SqlEditor>> = self.tabs_of::<SqlEditor>().collect();
+        let remembered = self
+            .last_editor
+            .as_ref()
+            .and_then(WeakEntity::upgrade)
+            .filter(|editor| open.contains(editor));
+        let active = self
+            .tabs
+            .active()
+            .and_then(|tab| open.iter().find(|editor| editor.entity_id() == tab.id))
+            .cloned();
+        remembered.or(active).or_else(|| open.last().cloned())
+    }
+
+    /// "Search queries", while it is open.
+    pub fn query_search(&self) -> Option<Entity<QuerySearch>> {
+        self.query_search.as_ref().and_then(WeakEntity::upgrade)
+    }
+
+    /// Opens "Search queries" over the saved queries and the history. Choosing one puts it into
+    /// the editor worked in last.
+    pub fn open_query_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.end_resize_mode(cx);
+        let workspace = cx.weak_entity();
+        let dialog = crate::queries::search::open(workspace, window, cx);
+        self.query_search = Some(dialog.downgrade());
+    }
+
+    /// Opens the query history in a tab, or activates its tab if it is already open.
+    pub fn open_query_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let view = match self.history_view() {
+            Some(view) => view,
+            None => {
+                let workspace = cx.weak_entity();
+                let view = cx.new(|cx| QueryHistoryView::new(workspace, window, cx));
+                self.history_view = Some(view.downgrade());
+                view
+            }
+        };
+        self.open_tab(view, window, cx);
+    }
+
+    /// The query history view, while its tab is open.
+    pub fn history_view(&self) -> Option<Entity<QueryHistoryView>> {
+        self.history_view.as_ref().and_then(WeakEntity::upgrade)
+    }
+
+    /// Opens the saved queries in a tab, or activates its tab if it is already open.
+    pub fn open_saved_queries(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let view = match self.saved_view() {
+            Some(view) => view,
+            None => {
+                let workspace = cx.weak_entity();
+                let view = cx.new(|cx| SavedQueriesView::new(workspace, window, cx));
+                self.saved_view = Some(view.downgrade());
+                view
+            }
+        };
+        self.open_tab(view, window, cx);
+    }
+
+    /// The saved queries view, while its tab is open.
+    pub fn saved_view(&self) -> Option<Entity<SavedQueriesView>> {
+        self.saved_view.as_ref().and_then(WeakEntity::upgrade)
     }
 
     /// "Go to object", while it is open.
@@ -1407,6 +1589,20 @@ impl Render for Workspace {
                 cx.listener(|this, _: &OpenSettings, window, cx| this.open_settings(window, cx)),
             )
             .on_action(cx.listener(|this, _: &GoToObject, window, cx| this.open_go_to(window, cx)))
+            .on_action(
+                cx.listener(|this, _: &SearchQueries, window, cx| {
+                    this.open_query_search(window, cx)
+                }),
+            )
+            .on_action(cx.listener(|this, _: &ShowQueryHistory, window, cx| {
+                this.open_query_history(window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ShowSavedQueries, window, cx| {
+                this.open_saved_queries(window, cx)
+            }))
+            .on_action(cx.listener(|_, _: &ClearQueryHistory, window, cx| {
+                crate::queries::history_view::confirm_clear(None, window, cx)
+            }))
             .on_action(cx.listener(|this, _: &OpenKeyboardShortcuts, window, cx| {
                 this.open_shortcuts(window, cx)
             }))

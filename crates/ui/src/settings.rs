@@ -438,6 +438,8 @@ pub fn label(key: SettingKey, cx: &App) -> SharedString {
         SettingKey::EditorFontSize => t!(cx, "setting-editor-font-size"),
         SettingKey::FetchSize => t!(cx, "setting-fetch-size"),
         SettingKey::ConfirmDestructiveStatements => t!(cx, "setting-confirm-destructive"),
+        SettingKey::HistoryMaxEntries => t!(cx, "setting-history-max-entries"),
+        SettingKey::HistoryMaxAgeDays => t!(cx, "setting-history-max-age"),
         SettingKey::SidebarWidth => t!(cx, "setting-sidebar-width"),
         SettingKey::ResultsHeight => t!(cx, "setting-results-height"),
     }
@@ -452,6 +454,8 @@ pub fn description(key: SettingKey, cx: &App) -> SharedString {
         SettingKey::ConfirmDestructiveStatements => {
             t!(cx, "setting-confirm-destructive-description")
         }
+        SettingKey::HistoryMaxEntries => t!(cx, "setting-history-max-entries-description"),
+        SettingKey::HistoryMaxAgeDays => t!(cx, "setting-history-max-age-description"),
         SettingKey::SidebarWidth => t!(cx, "setting-sidebar-width-description"),
         SettingKey::ResultsHeight => t!(cx, "setting-results-height-description"),
     }
@@ -466,6 +470,8 @@ pub fn keywords(key: SettingKey, cx: &App) -> SharedString {
         SettingKey::ConfirmDestructiveStatements => {
             t!(cx, "setting-confirm-destructive-keywords")
         }
+        SettingKey::HistoryMaxEntries => t!(cx, "setting-history-max-entries-keywords"),
+        SettingKey::HistoryMaxAgeDays => t!(cx, "setting-history-max-age-keywords"),
         SettingKey::SidebarWidth => t!(cx, "setting-sidebar-width-keywords"),
         SettingKey::ResultsHeight => t!(cx, "setting-results-height-keywords"),
     }

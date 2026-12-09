@@ -14,7 +14,7 @@
 use std::cell::Cell;
 use std::ops::Range;
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime};
 
 use gpui_kit::base::input::{
     RangeDecoration, RangeDecorationCollection, RangeDecorationStyle, Rope, TextDecoration,
@@ -26,18 +26,20 @@ use gpui_kit::{
 };
 use jiff::tz::TimeZone;
 use sextant_core::connection::ProfileId;
-use sextant_pg::Event;
 use sextant_pg::sql::Script;
+use sextant_pg::{Event, QueryError};
 
 use super::SqlEditor;
 use super::run::{Observed, RunModel, ScriptEvents, StatementError, read_to_end};
 use crate::connections::{SessionState, manager};
+use crate::queries::{StatementOutcome, record_statement};
 use crate::results::ResultsPanel;
 use crate::results::editing::{EditBackend, ManagerBackend};
 use crate::results::export::Rerun;
 use crate::safety::Stopped;
 use crate::t;
 use crate::theme::{ActiveTokens as _, scale};
+use crate::workspace::ReplaceResults;
 
 /// How long the statements of a run stay highlighted after it starts.
 pub const FLASH_DURATION: Duration = Duration::from_millis(600);
@@ -145,6 +147,9 @@ pub enum RunNotice {
     /// The safety checks stopped the script: the user declined to run its destructive
     /// statements, or the read-only connection refused it.
     Stopped(Stopped),
+    /// The script would replace results whose row changes were not applied, and the user
+    /// chose to keep them, or to review them first.
+    ChangesKept,
 }
 
 impl RunNotice {
@@ -159,6 +164,7 @@ impl RunNotice {
             Self::ConnectFailed(reason) => reason.clone(),
             Self::Stopped(Stopped::Declined) => t!(cx, "run-notice-declined"),
             Self::Stopped(Stopped::Refused) => t!(cx, "run-notice-refused"),
+            Self::ChangesKept => t!(cx, "run-notice-changes-kept"),
         }
     }
 }
@@ -174,6 +180,8 @@ pub(super) struct ActiveRun {
     shown_in: Option<(WeakEntity<ResultsPanel>, Rc<Cell<bool>>)>,
     /// The editor's text when the run started.
     text: Rope,
+    /// What the query history learns about the run.
+    history: RunHistory,
     /// Redraws the elapsed time while the script runs.
     _ticker: Option<Task<()>>,
     /// Reads the events when the editor is not in a workspace, so no results panel does.
@@ -186,6 +194,62 @@ impl Drop for ActiveRun {
     fn drop(&mut self) {
         if !self.model.is_ended() {
             (self.cancel)();
+        }
+    }
+}
+
+/// What the query history needs to know about a run's statements as they go.
+struct RunHistory {
+    /// The connection the script runs on.
+    connection: ProfileId,
+    /// Each statement's text.
+    sql: Vec<String>,
+    /// When the running statement started, by the executor's clock and the wall clock.
+    started: Option<(Instant, SystemTime)>,
+    /// Whether the running statement returns rows (columns came), rather than only a count.
+    returns_rows: bool,
+}
+
+impl RunHistory {
+    /// Follows `event`; when a statement finished, records it. `now` is when it happened.
+    fn follow(&mut self, event: &Event, now: Instant, cx: &mut App) {
+        match event {
+            Event::Started { .. } => {
+                self.started = Some((now, SystemTime::now()));
+                self.returns_rows = false;
+            }
+            Event::Columns { .. } => self.returns_rows = true,
+            Event::Finished { statement, result } => {
+                let (began, executed_at) = self
+                    .started
+                    .take()
+                    .unwrap_or_else(|| (now, SystemTime::now()));
+                let (duration, outcome) = match result {
+                    Ok(done) => (
+                        done.duration,
+                        StatementOutcome::Succeeded {
+                            rows: if self.returns_rows {
+                                done.rows
+                            } else {
+                                done.rows_affected
+                            },
+                        },
+                    ),
+                    Err(failure) => (
+                        now.saturating_duration_since(began),
+                        match &failure.error {
+                            QueryError::Canceled => StatementOutcome::Canceled,
+                            error => StatementOutcome::Failed {
+                                error: super::run::error_message(error, cx).to_string(),
+                            },
+                        },
+                    ),
+                };
+                if let Some(sql) = self.sql.get(*statement) {
+                    record_statement(&self.connection, sql, executed_at, duration, outcome, cx);
+                }
+            }
+            Event::Rows { .. } | Event::Notice { .. } | Event::Ended(_) => {}
         }
     }
 }
@@ -444,8 +508,12 @@ impl SqlEditor {
         }
     }
 
-    /// Runs `script` on `connection`, which is open, once the safety checks let it. When they
-    /// stop it, the status line says why.
+    /// Runs `script` on `connection`, which is open, once the results it replaces may go and
+    /// the safety checks let it. Results with row changes that were not applied are replaced
+    /// only if the user agrees ([`Workspace::ask_before_replacing_results`]). When the script
+    /// doesn't run, the status line says why.
+    ///
+    /// [`Workspace::ask_before_replacing_results`]: crate::workspace::Workspace::ask_before_replacing_results
     fn execute(
         &mut self,
         connection: ProfileId,
@@ -453,11 +521,50 @@ impl SqlEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // A confirmation takes the focus: give it back to the editor once it is answered.
+        let had_focus = self.editor.focus_handle(cx).contains_focused(window, cx);
+        let Some(workspace) = self.workspace.as_ref().and_then(WeakEntity::upgrade) else {
+            // No results panel to replace.
+            return self.check_and_launch(connection, script, had_focus, window, cx);
+        };
+        let editor = cx.weak_entity();
+        workspace.update(cx, |workspace, cx| {
+            workspace.ask_before_replacing_results(window, cx, move |answer, window, cx| {
+                editor
+                    .update(cx, |this, cx| match answer {
+                        ReplaceResults::Replace => {
+                            this.check_and_launch(connection, script, had_focus, window, cx)
+                        }
+                        ReplaceResults::Review => {
+                            // The review has the focus now.
+                            this.notify_run(RunNotice::ChangesKept, cx);
+                        }
+                        ReplaceResults::Keep => {
+                            this.notify_run(RunNotice::ChangesKept, cx);
+                            if had_focus {
+                                this.editor.update(cx, |state, cx| state.focus(window, cx));
+                            }
+                        }
+                    })
+                    .ok();
+            });
+        });
+    }
+
+    /// Runs `script` on `connection` once the safety checks let it ([`super::guard_script`]).
+    /// When they stop it, the status line says why. With `had_focus`, the editor gets the
+    /// focus back after a confirmation.
+    fn check_and_launch(
+        &mut self,
+        connection: ProfileId,
+        script: Script,
+        had_focus: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let editor = cx.weak_entity();
         let declined = editor.clone();
         let checked = script.clone();
-        // A confirmation takes the focus: give it back to the editor once it is answered.
-        let had_focus = self.editor.focus_handle(cx).contains_focused(window, cx);
         super::guard_script(
             &connection.clone(),
             &checked,
@@ -504,6 +611,16 @@ impl SqlEditor {
         }
         let Some(started) = self.executor.execute(&connection, script.clone(), cx) else {
             return self.notify_run(RunNotice::NothingToRun, cx);
+        };
+        let history = RunHistory {
+            sql: script
+                .statements()
+                .iter()
+                .map(|statement| script.sql(statement).to_owned())
+                .collect(),
+            connection: connection.clone(),
+            started: None,
+            returns_rows: false,
         };
         self.runs.next_id += 1;
         let id = self.runs.next_id;
@@ -573,6 +690,7 @@ impl SqlEditor {
             cancel,
             shown_in,
             text: self.editor.read(cx).text().clone(),
+            history,
             _ticker: Some(ticker),
             _reader: reader,
         });
@@ -586,6 +704,7 @@ impl SqlEditor {
             return;
         };
         run.model.apply(event, now, clock);
+        run.history.follow(event, now, cx);
         if matches!(event, Event::Ended(_)) {
             run._ticker = None;
         }

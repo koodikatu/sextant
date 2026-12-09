@@ -455,3 +455,70 @@ async fn results_of_a_view_say_why_they_cant_be_edited(cx: &mut TestAppContext) 
     app.press(cx, "delete");
     assert_eq!(app.pending(cx), 0);
 }
+
+#[gpui_kit::test]
+async fn opening_a_tables_data_asks_before_discarding_changes_not_applied(cx: &mut TestAppContext) {
+    let db = Database::create();
+    let app = Harness::open(cx).await;
+    let (id, connection) = app.connect(cx, &db, db.profile("Shop")).await;
+    app.run(cx, &id, &connection, SETUP).await;
+    app.show(cx, &id, &connection, "SELECT * FROM items ORDER BY id")
+        .await;
+    app.press(cx, "right");
+    app.edit(cx, "uno");
+    assert_eq!(app.pending(cx), 1);
+
+    let open_data = |cx: &mut TestAppContext| {
+        let workspace = app.workspace.clone();
+        let id = id.clone();
+        cx.update_window(app.window, |_, window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.open_data(&id, "SELECT id, name FROM public.items", window, cx)
+            })
+        })
+        .unwrap();
+        app.render(cx);
+    };
+    let columns = |cx: &mut TestAppContext| {
+        app.panel.read_with(cx, |panel, cx| {
+            panel.read_active(cx, |grid| grid.set().columns().len())
+        })
+    };
+
+    // Canceling keeps the results and their change, and runs nothing.
+    open_data(cx);
+    assert_eq!(
+        cx.pending_prompt().map(|(message, _)| message).as_deref(),
+        Some("A row in the results has a change that was not applied.")
+    );
+    cx.simulate_prompt_answer("Cancel");
+    app.render(cx);
+    assert!(!app.panel.read_with(cx, |panel, _| panel.is_running()));
+    assert_eq!(app.pending(cx), 1);
+    assert_eq!(columns(cx), Some(4));
+
+    // Discarding the change shows the table's data in place of the results.
+    open_data(cx);
+    cx.simulate_prompt_answer("Discard changes");
+    app.wait_for(cx, |panel, cx| {
+        !panel.is_running() && panel.read_active(cx, |grid| grid.set().fetched()) == Some(3)
+    })
+    .await;
+    assert_eq!(columns(cx), Some(2));
+    assert_eq!(
+        app.panel
+            .read_with(cx, |panel, cx| panel.staged_changes(cx)),
+        0
+    );
+    assert_eq!(
+        db.rows(ITEMS)[0],
+        text(&["1", "one", "{a}", r#"{"n": 1}"#]),
+        "the change was never applied"
+    );
+
+    // With nothing to lose, the data opens again without a question.
+    open_data(cx);
+    assert!(!cx.has_pending_prompt());
+    app.wait_for(cx, |panel, _| !panel.is_running()).await;
+    assert_eq!(columns(cx), Some(2));
+}
