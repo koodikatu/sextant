@@ -50,6 +50,12 @@ command-previous-tab = Previous tab
 command-close-tab = Close tab
 command-toggle-sidebar = Show or hide the sidebar
 command-toggle-results = Show or hide the results
+command-make-sidebar-wider = Make the sidebar wider
+command-make-sidebar-narrower = Make the sidebar narrower
+command-reset-sidebar-width = Reset the sidebar width
+command-make-results-taller = Make the results taller
+command-make-results-shorter = Make the results shorter
+command-reset-results-height = Reset the results height
 command-close-window = Close window
 command-new-connection = New connection
 # Opens the user's keymap file, where shortcuts are changed, in the system's text editor.

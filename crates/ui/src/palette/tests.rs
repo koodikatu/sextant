@@ -251,11 +251,19 @@ async fn every_command_that_applies_is_listed_with_its_shortcut(cx: &mut TestApp
     sorted_labels.sort_by_key(|label| label.to_lowercase());
     assert_eq!(labels, sorted_labels);
 
-    // Each row is named after its command and shows the shortcut that runs it here.
+    // Each row is named after its command. The list is virtualized: the first rows are drawn.
     let shown = ws.labels(cx);
-    for label in &labels {
+    for label in &labels[..5] {
         assert!(shown.iter().any(|shown| shown == label.as_ref()), "{label}");
     }
+    // A row shows the shortcut that runs its command where focus was.
+    ws.type_text(cx, "hide the side");
+    let shown = ws.labels(cx);
+    assert!(
+        shown
+            .iter()
+            .any(|label| label == "Show or hide the sidebar")
+    );
     let modifier = if cfg!(target_os = "macos") {
         "⌘"
     } else {

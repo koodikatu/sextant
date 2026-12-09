@@ -66,6 +66,18 @@ actions!(
         ToggleSidebar,
         /// Show or hide the results panel.
         ToggleResults,
+        /// Make the sidebar wider by one step, showing it if it is hidden.
+        MakeSidebarWider,
+        /// Make the sidebar narrower by one step, showing it if it is hidden.
+        MakeSidebarNarrower,
+        /// Give the sidebar its default width, showing it if it is hidden.
+        ResetSidebarWidth,
+        /// Make the results panel taller by one step, showing it if it is hidden.
+        MakeResultsTaller,
+        /// Make the results panel shorter by one step, showing it if it is hidden.
+        MakeResultsShorter,
+        /// Give the results panel its default height, showing it if it is hidden.
+        ResetResultsHeight,
         /// Close the main window.
         CloseWindow,
         /// Start creating a connection. Handled by the connection manager.
@@ -76,6 +88,12 @@ actions!(
 );
 
 /// Registers the workspace's commands and their default shortcuts. Called by [`crate::init`].
+///
+/// The resize actions are chords: the main modifier with `alt-r` ("resize"), then an arrow that
+/// moves the divider, or the key that toggles the panel (`b`, `j`) to reset it. Single keys were
+/// not an option: arrows with the main modifier, `alt` or `shift` edit text, `ctrl-alt-arrow`
+/// switches workspaces on common Linux desktops, `cmd-alt-=`/`-` zoom the macOS screen, and
+/// `secondary-k` is kept for the command palette.
 pub(crate) fn init(cx: &mut App) {
     let command = |spec: CommandSpec| spec.context(KEY_CONTEXT);
     commands::register(
@@ -125,6 +143,30 @@ pub(crate) fn init(cx: &mut App) {
                 crate::t!(cx, "command-toggle-results")
             }))
             .default_keys(&["secondary-j"]),
+            command(CommandSpec::new(MakeSidebarWider, |cx| {
+                crate::t!(cx, "command-make-sidebar-wider")
+            }))
+            .default_keys(&["secondary-alt-r right"]),
+            command(CommandSpec::new(MakeSidebarNarrower, |cx| {
+                crate::t!(cx, "command-make-sidebar-narrower")
+            }))
+            .default_keys(&["secondary-alt-r left"]),
+            command(CommandSpec::new(ResetSidebarWidth, |cx| {
+                crate::t!(cx, "command-reset-sidebar-width")
+            }))
+            .default_keys(&["secondary-alt-r b"]),
+            command(CommandSpec::new(MakeResultsTaller, |cx| {
+                crate::t!(cx, "command-make-results-taller")
+            }))
+            .default_keys(&["secondary-alt-r up"]),
+            command(CommandSpec::new(MakeResultsShorter, |cx| {
+                crate::t!(cx, "command-make-results-shorter")
+            }))
+            .default_keys(&["secondary-alt-r down"]),
+            command(CommandSpec::new(ResetResultsHeight, |cx| {
+                crate::t!(cx, "command-reset-results-height")
+            }))
+            .default_keys(&["secondary-alt-r j"]),
             command(CommandSpec::new(CloseWindow, |cx| {
                 crate::t!(cx, "command-close-window")
             }))
@@ -135,6 +177,17 @@ pub(crate) fn init(cx: &mut App) {
             })),
         ],
     );
+}
+
+/// A change to the size of the sidebar or the results panel, made from the keyboard.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PanelResize {
+    /// Make the panel bigger by one step ([`scale::SIZE_RESIZE_STEP`]).
+    Grow,
+    /// Make the panel smaller by one step.
+    Shrink,
+    /// Give the panel its default size.
+    Reset,
 }
 
 /// A view that can be opened as a tab: a SQL editor, a table's data, and so on.
@@ -327,6 +380,41 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Resizes the sidebar or the results panel, within its size limits, the same way dragging
+    /// its divider does: the size is kept while the panel is hidden. A hidden panel is shown
+    /// at the size it had instead, so the change is never made out of sight. The editor takes
+    /// what is left and cannot be resized itself.
+    pub fn resize_panel(
+        &mut self,
+        area: Area,
+        resize: PanelResize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // The resizable panel's index in its split, and its default size.
+        let (split, index, default) = match area {
+            Area::Sidebar => (self.sidebar_split.clone(), 0, scale::SIZE_SIDEBAR),
+            Area::Results => (self.results_split.clone(), 1, scale::SIZE_RESULTS),
+            Area::Editor => return,
+        };
+        if !self.is_visible(area) {
+            self.toggle_panel(area, window, cx);
+            return;
+        }
+        split.update(cx, |split, cx| {
+            let Some(current) = split.sizes().get(index).copied() else {
+                return;
+            };
+            let size = match resize {
+                PanelResize::Grow => current + scale::SIZE_RESIZE_STEP,
+                PanelResize::Shrink => current - scale::SIZE_RESIZE_STEP,
+                PanelResize::Reset => default,
+            };
+            split.resize_panel(index, size, window, cx);
+        });
+        cx.notify();
+    }
+
     /// Opens `item` in a tab right after the active one, activates it and focuses it. An item
     /// that is already open is activated instead of opened twice.
     pub fn open_tab<T: TabItem>(
@@ -457,6 +545,24 @@ impl Render for Workspace {
             .on_action(
                 cx.listener(|this, _: &ToggleResults, window, cx| this.toggle_results(window, cx)),
             )
+            .on_action(cx.listener(|this, _: &MakeSidebarWider, window, cx| {
+                this.resize_panel(Area::Sidebar, PanelResize::Grow, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &MakeSidebarNarrower, window, cx| {
+                this.resize_panel(Area::Sidebar, PanelResize::Shrink, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ResetSidebarWidth, window, cx| {
+                this.resize_panel(Area::Sidebar, PanelResize::Reset, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &MakeResultsTaller, window, cx| {
+                this.resize_panel(Area::Results, PanelResize::Grow, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &MakeResultsShorter, window, cx| {
+                this.resize_panel(Area::Results, PanelResize::Shrink, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ResetResultsHeight, window, cx| {
+                this.resize_panel(Area::Results, PanelResize::Reset, window, cx)
+            }))
             .on_action(|_: &CloseWindow, window, _| window.remove_window())
             .on_action(cx.listener(|this, _: &OpenCommandPalette, window, cx| {
                 this.palette = crate::palette::open(window, cx).map(|palette| palette.downgrade());
@@ -715,7 +821,7 @@ mod tests {
     use std::rc::Rc;
 
     use gpui_kit::test::TestWindowExt as _;
-    use gpui_kit::{AnyWindowHandle, TestAppContext, px};
+    use gpui_kit::{AnyWindowHandle, KeyBinding, TestAppContext, px};
 
     use super::*;
 
@@ -1198,7 +1304,7 @@ mod tests {
     #[gpui_kit::test]
     fn every_workspace_action_has_a_default_binding(cx: &mut TestAppContext) {
         cx.update(crate::init);
-        let actions: [&dyn Action; 11] = [
+        let actions: [&dyn Action; 17] = [
             &FocusSidebar,
             &FocusEditor,
             &FocusResults,
@@ -1209,6 +1315,12 @@ mod tests {
             &CloseTab,
             &ToggleSidebar,
             &ToggleResults,
+            &MakeSidebarWider,
+            &MakeSidebarNarrower,
+            &ResetSidebarWidth,
+            &MakeResultsTaller,
+            &MakeResultsShorter,
+            &ResetResultsHeight,
             &CloseWindow,
         ];
         cx.update(|cx| {
@@ -1222,5 +1334,287 @@ mod tests {
                 );
             }
         });
+    }
+
+    impl Harness {
+        fn sidebar_width(&self, cx: &mut TestAppContext) -> Pixels {
+            self.read(cx, |workspace, _, cx| workspace.sidebar_width(cx))
+                .unwrap_or_default()
+        }
+
+        fn results_height(&self, cx: &mut TestAppContext) -> Pixels {
+            self.read(cx, |workspace, _, cx| workspace.results_height(cx))
+                .unwrap_or_default()
+        }
+
+        /// The size of the pane `id` along `width` or height, as drawn.
+        fn drawn(&self, cx: &mut TestAppContext, id: &'static str, width: bool) -> Pixels {
+            self.read(cx, |_, window, _| {
+                let size = window.find(id).bounds().size;
+                if width { size.width } else { size.height }
+            })
+        }
+
+        /// Presses `keys` `times` times.
+        fn press_times(&self, cx: &mut TestAppContext, keys: &str, times: usize) {
+            for _ in 0..times {
+                self.press(cx, keys);
+            }
+        }
+    }
+
+    /// Whether a drawn pane is `expected` big. Panes are inset by the padding around them.
+    fn drawn_close_to(drawn: Pixels, expected: Pixels) -> bool {
+        (drawn - expected).abs() < px(8.)
+    }
+
+    #[gpui_kit::test]
+    async fn the_keyboard_resizes_the_sidebar_within_its_limits(cx: &mut TestAppContext) {
+        let ws = Harness::open(cx).await;
+        let step = scale::SIZE_RESIZE_STEP;
+
+        ws.press(cx, "secondary-alt-r right");
+        assert_eq!(ws.sidebar_width(cx), scale::SIZE_SIDEBAR + step);
+        assert!(drawn_close_to(
+            ws.drawn(cx, "workspace-sidebar", true),
+            scale::SIZE_SIDEBAR + step
+        ));
+        ws.press_times(cx, "secondary-alt-r left", 2);
+        assert_eq!(ws.sidebar_width(cx), scale::SIZE_SIDEBAR - step);
+
+        ws.press_times(cx, "secondary-alt-r left", 10);
+        assert_eq!(ws.sidebar_width(cx), scale::SIZE_SIDEBAR_MIN);
+        assert!(drawn_close_to(
+            ws.drawn(cx, "workspace-sidebar", true),
+            scale::SIZE_SIDEBAR_MIN
+        ));
+
+        ws.press_times(cx, "secondary-alt-r right", 20);
+        assert_eq!(ws.sidebar_width(cx), scale::SIZE_SIDEBAR_MAX);
+
+        ws.press(cx, "secondary-alt-r b");
+        assert_eq!(ws.sidebar_width(cx), scale::SIZE_SIDEBAR);
+        assert!(drawn_close_to(
+            ws.drawn(cx, "workspace-sidebar", true),
+            scale::SIZE_SIDEBAR
+        ));
+        // Resizing never moves focus.
+        assert_eq!(ws.focused(cx), Some(Area::Editor));
+    }
+
+    #[gpui_kit::test]
+    async fn the_keyboard_resizes_the_results_panel_within_its_limits(cx: &mut TestAppContext) {
+        let ws = Harness::open(cx).await;
+        let step = scale::SIZE_RESIZE_STEP;
+
+        ws.press(cx, "secondary-alt-r up");
+        assert_eq!(ws.results_height(cx), scale::SIZE_RESULTS + step);
+        assert!(drawn_close_to(
+            ws.drawn(cx, "workspace-results", false),
+            scale::SIZE_RESULTS + step
+        ));
+        ws.press_times(cx, "secondary-alt-r down", 2);
+        assert_eq!(ws.results_height(cx), scale::SIZE_RESULTS - step);
+
+        ws.press_times(cx, "secondary-alt-r down", 10);
+        assert_eq!(ws.results_height(cx), scale::SIZE_RESULTS_MIN);
+
+        // Growing stops where the editor reaches its own minimum height, and the editor stays.
+        ws.press_times(cx, "secondary-alt-r up", 40);
+        let tallest = ws.results_height(cx);
+        ws.press(cx, "secondary-alt-r up");
+        assert_eq!(ws.results_height(cx), tallest);
+        let container = ws.read(cx, |workspace, _, cx| {
+            workspace.results_split.read(cx).container_size()
+        });
+        assert!(tallest > scale::SIZE_RESULTS && tallest < container);
+        assert!(ws.drawn(cx, "workspace-editor", false) > px(0.));
+
+        ws.press(cx, "secondary-alt-r j");
+        assert_eq!(ws.results_height(cx), scale::SIZE_RESULTS);
+        assert!(drawn_close_to(
+            ws.drawn(cx, "workspace-results", false),
+            scale::SIZE_RESULTS
+        ));
+    }
+
+    #[gpui_kit::test]
+    async fn keyboard_sizes_are_kept_while_panels_are_hidden(cx: &mut TestAppContext) {
+        let ws = Harness::open(cx).await;
+        ws.press_times(cx, "secondary-alt-r right", 3);
+        ws.press_times(cx, "secondary-alt-r down", 2);
+        let width = scale::SIZE_SIDEBAR + scale::SIZE_RESIZE_STEP * 3.;
+        let height = scale::SIZE_RESULTS - scale::SIZE_RESIZE_STEP * 2.;
+
+        for keys in ["secondary-b", "secondary-j", "secondary-b", "secondary-j"] {
+            ws.press(cx, keys);
+        }
+
+        assert_eq!(ws.sidebar_width(cx), width);
+        assert_eq!(ws.results_height(cx), height);
+        assert!(drawn_close_to(
+            ws.drawn(cx, "workspace-sidebar", true),
+            width
+        ));
+        assert!(drawn_close_to(
+            ws.drawn(cx, "workspace-results", false),
+            height
+        ));
+    }
+
+    #[gpui_kit::test]
+    async fn resizing_a_hidden_panel_shows_it_at_its_kept_size(cx: &mut TestAppContext) {
+        let ws = Harness::open(cx).await;
+        ws.press(cx, "secondary-alt-r right");
+        ws.press(cx, "secondary-b");
+        ws.press(cx, "secondary-j");
+
+        ws.press(cx, "secondary-alt-r right");
+        ws.press(cx, "secondary-alt-r j");
+        ws.read(cx, |workspace, _, _| {
+            assert!(workspace.sidebar_visible() && workspace.results_visible());
+        });
+        assert_eq!(
+            ws.sidebar_width(cx),
+            scale::SIZE_SIDEBAR + scale::SIZE_RESIZE_STEP
+        );
+        assert_eq!(ws.results_height(cx), scale::SIZE_RESULTS);
+
+        // Once shown, the next press resizes it.
+        ws.press(cx, "secondary-alt-r right");
+        assert_eq!(
+            ws.sidebar_width(cx),
+            scale::SIZE_SIDEBAR + scale::SIZE_RESIZE_STEP * 2.
+        );
+    }
+
+    #[gpui_kit::test]
+    async fn the_editor_takes_what_the_panels_leave(cx: &mut TestAppContext) {
+        let ws = Harness::open(cx).await;
+        let editor = |ws: &Harness, cx: &mut TestAppContext| {
+            ws.read(cx, |_, window, _| {
+                window.find("workspace-editor").bounds().size
+            })
+        };
+        let before = editor(&ws, cx);
+        ws.update(cx, |workspace, window, cx| {
+            workspace.resize_panel(Area::Editor, PanelResize::Grow, window, cx)
+        });
+        assert_eq!(editor(&ws, cx), before);
+
+        ws.press(cx, "secondary-alt-r right");
+        ws.press(cx, "secondary-alt-r up");
+        let after = editor(&ws, cx);
+        let step = scale::SIZE_RESIZE_STEP;
+        assert!(drawn_close_to(after.width, before.width - step));
+        assert!(drawn_close_to(after.height, before.height - step));
+    }
+
+    #[gpui_kit::test]
+    fn no_two_default_bindings_conflict(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        // Two bindings conflict when one's keys are the other's, or start them: then one can
+        // never run, or waits for a key that may never come.
+        let overlaps = |a: &KeyBinding, b: &KeyBinding| {
+            let len = a.keystrokes().len().min(b.keystrokes().len());
+            a.keystrokes()[..len] == b.keystrokes()[..len]
+        };
+        let resize: [&dyn Action; 6] = [
+            &MakeSidebarWider,
+            &MakeSidebarNarrower,
+            &ResetSidebarWidth,
+            &MakeResultsTaller,
+            &MakeResultsShorter,
+            &ResetResultsHeight,
+        ];
+        cx.update(|cx| {
+            let keymap = cx.key_bindings();
+            let keymap = keymap.borrow();
+            let bindings: Vec<&KeyBinding> = keymap.bindings().collect();
+            let in_main_window = |binding: &KeyBinding| {
+                binding
+                    .predicate()
+                    .is_none_or(|predicate| predicate.to_string() == KEY_CONTEXT)
+            };
+            let is_resize = |binding: &KeyBinding| {
+                resize
+                    .iter()
+                    .any(|action| binding.action().partial_eq(*action))
+            };
+            for (i, a) in bindings.iter().enumerate() {
+                for b in &bindings[i + 1..] {
+                    // Workspace and global bindings apply everywhere in the main window. The
+                    // resize chords must not overlap a binding in any context either, such as
+                    // text editing.
+                    let checked =
+                        (in_main_window(a) && in_main_window(b)) || is_resize(a) || is_resize(b);
+                    assert!(
+                        !(checked && overlaps(a, b)),
+                        "{} and {} share keys",
+                        a.action().name(),
+                        b.action().name()
+                    );
+                }
+            }
+        });
+    }
+
+    /// A tab holding gpui-kit's code editor, which the SQL editor builds on.
+    struct EditorTab {
+        state: Entity<gpui_kit::component::input::EditorState>,
+    }
+
+    impl Render for EditorTab {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            gpui_kit::component::input::Editor::new(&self.state)
+        }
+    }
+
+    impl Focusable for EditorTab {
+        fn focus_handle(&self, cx: &App) -> FocusHandle {
+            self.state.focus_handle(cx)
+        }
+    }
+
+    impl TabItem for EditorTab {
+        fn tab_title(&self, _: &App) -> SharedString {
+            "query".into()
+        }
+    }
+
+    #[gpui_kit::test]
+    async fn the_resize_chords_work_while_typing_in_an_editor(cx: &mut TestAppContext) {
+        let ws = Harness::open(cx).await;
+        let state = ws.update(cx, |_, window, cx| {
+            cx.new(|cx| gpui_kit::component::input::EditorState::new(window, cx))
+        });
+        let tab = cx.new(|_| EditorTab {
+            state: state.clone(),
+        });
+        ws.update(cx, |workspace, window, cx| {
+            workspace.open_tab(tab, window, cx)
+        });
+        ws.press(cx, "s e l e c t");
+
+        ws.press(cx, "secondary-alt-r right");
+        ws.press(cx, "secondary-alt-r up");
+        assert_eq!(
+            ws.sidebar_width(cx),
+            scale::SIZE_SIDEBAR + scale::SIZE_RESIZE_STEP
+        );
+        assert_eq!(
+            ws.results_height(cx),
+            scale::SIZE_RESULTS + scale::SIZE_RESIZE_STEP
+        );
+
+        // The chords typed nothing, and plain arrows still edit text without resizing.
+        ws.press(cx, "left x");
+        let text = state.read_with(cx, |state, _| state.value().to_string());
+        assert_eq!(text, "selecxt");
+        assert_eq!(
+            ws.sidebar_width(cx),
+            scale::SIZE_SIDEBAR + scale::SIZE_RESIZE_STEP
+        );
+        assert_eq!(ws.focused(cx), Some(Area::Editor));
     }
 }
