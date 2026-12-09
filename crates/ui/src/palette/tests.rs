@@ -225,6 +225,8 @@ async fn every_command_that_applies_is_listed_with_its_shortcut(cx: &mut TestApp
     let expected: Vec<&str> = cx.update(|cx| {
         crate::commands::commands(cx)
             .iter()
+            // The shortcut list's commands apply only while it has focus.
+            .filter(|command| command.key_context() != Some(keymap::SHORTCUTS_KEY_CONTEXT))
             .map(|command| command.name())
             // Not handled yet: nothing would happen. The palette doesn't list itself, and the
             // keymap file can only be opened once the app watches one.

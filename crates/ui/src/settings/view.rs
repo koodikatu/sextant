@@ -21,6 +21,7 @@ use sextant_store::settings::{
 };
 
 use super::{ActiveSettings, OpenSettingsFile};
+use crate::keymap::OpenKeyboardShortcuts;
 use crate::t;
 use crate::theme::{ActiveTokens as _, scale};
 use crate::workspace::TabItem;
@@ -269,13 +270,26 @@ impl Render for SettingsView {
                     .child(t!(cx, "settings-title")),
             )
             .child(
-                Button::new("settings-open-file")
-                    .label(t!(cx, "settings-open-file", file = SETTINGS_FILE))
-                    .small()
-                    .ghost()
-                    .on_click(|_, window, cx| {
-                        window.dispatch_action(Box::new(OpenSettingsFile), cx)
-                    }),
+                h_flex()
+                    .gap(scale::SPACE_XS)
+                    .child(
+                        Button::new("settings-open-shortcuts")
+                            .label(t!(cx, "settings-open-shortcuts"))
+                            .small()
+                            .ghost()
+                            .on_click(|_, window, cx| {
+                                window.dispatch_action(Box::new(OpenKeyboardShortcuts), cx)
+                            }),
+                    )
+                    .child(
+                        Button::new("settings-open-file")
+                            .label(t!(cx, "settings-open-file", file = SETTINGS_FILE))
+                            .small()
+                            .ghost()
+                            .on_click(|_, window, cx| {
+                                window.dispatch_action(Box::new(OpenSettingsFile), cx)
+                            }),
+                    ),
             );
 
         let list = v_flex()
