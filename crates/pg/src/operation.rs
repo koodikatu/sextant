@@ -8,6 +8,10 @@
 //! A cancel request hits whatever the server process is running when it arrives, so a session
 //! runs one operation at a time, and the next one waits until the cancel request of the previous
 //! one has been delivered. A cancel can therefore never stop a later statement by accident.
+//!
+//! When the runtime stops, every operation that hasn't finished ends as "runtime stopped" (or
+//! "canceled", if it was canceled first), even when the shutdown made its work fail with another
+//! error first. See [`RuntimeHandle`].
 
 use std::future::Future;
 use std::pin::Pin;
@@ -20,6 +24,7 @@ use tokio::sync::{Notify, oneshot};
 use tokio::task::{AbortHandle, JoinHandle};
 use tokio_postgres::CancelToken;
 
+use crate::runtime::RuntimeHandle;
 use crate::tls::Connector;
 
 /// Why an operation ended without a result of its own.
@@ -61,13 +66,10 @@ impl<T, E> Future for Operation<T, E> {
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         match Pin::new(&mut self.result).poll(cx) {
             Poll::Ready(Ok(result)) => Poll::Ready(result),
+            // The task ended without sending a result: a cancel aborted it, or the stopping
+            // runtime dropped it.
             Poll::Ready(Err(_)) => {
-                let why = if self.handle.is_cancel_requested() {
-                    Interruption::Canceled
-                } else {
-                    Interruption::RuntimeStopped
-                };
-                Poll::Ready(Err((self.interrupted)(why)))
+                Poll::Ready(Err((self.interrupted)(self.handle.control.interruption())))
             }
             Poll::Pending => Poll::Pending,
         }
@@ -215,6 +217,15 @@ impl Control {
         self.state().canceled
     }
 
+    /// Why the operation ended, when it ended without a result of its own.
+    fn interruption(&self) -> Interruption {
+        if self.is_canceled() {
+            Interruption::Canceled
+        } else {
+            Interruption::RuntimeStopped
+        }
+    }
+
     /// Resolves once the operation is canceled.
     pub(crate) async fn canceled(&self) {
         loop {
@@ -256,9 +267,46 @@ async fn send_cancel_request(token: CancelToken, tls: Connector, timeout: Durati
     }
 }
 
+/// What the operation reports for its work's result. Work that failed once the runtime started
+/// to stop failed because of the shutdown, whatever its error says: tearing down the runtime can
+/// close the work's connection before it drops the work's own task.
+fn settle<T, E>(
+    result: Result<T, E>,
+    runtime: &RuntimeHandle,
+    control: &Control,
+    interrupted: fn(Interruption) -> E,
+) -> Result<T, E> {
+    match result {
+        Err(_) if runtime.is_stopped() => Err(interrupted(control.interruption())),
+        result => result,
+    }
+}
+
+/// Runs `work` on `runtime` and sends what [`settle`] makes of its result.
+fn spawn_settled<T, E, F>(
+    runtime: &RuntimeHandle,
+    control: Arc<Control>,
+    work: F,
+    interrupted: fn(Interruption) -> E,
+) -> (JoinHandle<()>, oneshot::Receiver<Result<T, E>>)
+where
+    F: Future<Output = Result<T, E>> + Send + 'static,
+    T: Send + 'static,
+    E: Send + 'static,
+{
+    let (sender, result) = oneshot::channel();
+    let task_runtime = runtime.clone();
+    let task = runtime.tokio().spawn(async move {
+        let result = settle(work.await, &task_runtime, &control, interrupted);
+        // The receiver may be gone: the caller dropped the operation.
+        let _ = sender.send(result);
+    });
+    (task, result)
+}
+
 /// Runs `work` on `runtime` as an operation that cancelling aborts.
 pub(crate) fn spawn_abortable<T, E, F>(
-    runtime: &Handle,
+    runtime: &RuntimeHandle,
     work: F,
     interrupted: fn(Interruption) -> E,
 ) -> Operation<T, E>
@@ -268,11 +316,7 @@ where
     E: Send + 'static,
 {
     let control = Control::new(Stop::Abort(OnceLock::new()));
-    let (sender, result) = oneshot::channel();
-    let task = runtime.spawn(async move {
-        // The receiver may be gone: the caller dropped the operation.
-        let _ = sender.send(work.await);
-    });
+    let (task, result) = spawn_settled(runtime, control.clone(), work, interrupted);
     if let Stop::Abort(slot) = &control.stop {
         let _ = slot.set(task.abort_handle());
     }
@@ -286,7 +330,7 @@ where
 /// Runs `work` on `runtime` under `control`, which the work uses to wait for its turn and to
 /// honour cancel requests.
 pub(crate) fn spawn_controlled<T, E, F>(
-    runtime: &Handle,
+    runtime: &RuntimeHandle,
     control: Arc<Control>,
     work: F,
     interrupted: fn(Interruption) -> E,
@@ -296,10 +340,7 @@ where
     T: Send + 'static,
     E: Send + 'static,
 {
-    let (sender, result) = oneshot::channel();
-    runtime.spawn(async move {
-        let _ = sender.send(work.await);
-    });
+    let (_task, result) = spawn_settled(runtime, control.clone(), work, interrupted);
     Operation {
         result,
         handle: CancelHandle { control },
@@ -315,6 +356,8 @@ mod tests {
     enum TestError {
         Canceled,
         Stopped,
+        /// What work sees when the shutdown closes its connection first.
+        Lost,
     }
 
     fn interrupted(why: Interruption) -> TestError {
@@ -331,10 +374,14 @@ mod tests {
             .unwrap()
     }
 
+    fn handle(rt: &tokio::runtime::Runtime) -> RuntimeHandle {
+        RuntimeHandle::new(rt.handle().clone())
+    }
+
     #[test]
     fn an_operation_returns_its_result() {
         let rt = runtime();
-        let op = spawn_abortable(rt.handle(), async { Ok::<_, TestError>(42) }, interrupted);
+        let op = spawn_abortable(&handle(&rt), async { Ok::<_, TestError>(42) }, interrupted);
         assert_eq!(rt.block_on(op), Ok(42));
     }
 
@@ -342,7 +389,7 @@ mod tests {
     fn cancelling_aborts_work_that_never_finishes() {
         let rt = runtime();
         let op = spawn_abortable(
-            rt.handle(),
+            &handle(&rt),
             std::future::pending::<Result<(), TestError>>(),
             interrupted,
         );
@@ -356,7 +403,7 @@ mod tests {
     #[test]
     fn cancelling_a_finished_operation_keeps_its_result() {
         let rt = runtime();
-        let op = spawn_abortable(rt.handle(), async { Ok::<_, TestError>(7) }, interrupted);
+        let op = spawn_abortable(&handle(&rt), async { Ok::<_, TestError>(7) }, interrupted);
         let handle = op.cancel_handle();
         let result = rt.block_on(op);
         // The task has finished, but nothing marked the abortable operation finished: a late
@@ -369,7 +416,7 @@ mod tests {
     fn a_stopped_runtime_is_reported() {
         let rt = runtime();
         let op = spawn_abortable(
-            rt.handle(),
+            &handle(&rt),
             std::future::pending::<Result<(), TestError>>(),
             interrupted,
         );
@@ -382,7 +429,7 @@ mod tests {
     fn debug_shows_the_phase() {
         let rt = runtime();
         let op = spawn_abortable(
-            rt.handle(),
+            &handle(&rt),
             std::future::pending::<Result<(), TestError>>(),
             interrupted,
         );
@@ -390,5 +437,73 @@ mod tests {
         assert!(text.contains("Queued"), "{text}");
         op.cancel();
         assert!(format!("{op:?}").contains("canceled: true"));
+    }
+
+    #[test]
+    fn work_that_fails_while_the_runtime_stops_reports_the_stop() {
+        // The order behind issue #52: the runtime starts to stop, the shutdown closes the
+        // connection, and the work fails with "connection lost" before its task is dropped.
+        let rt = runtime();
+        let runtime = handle(&rt);
+        let stopping = runtime.clone();
+        let op = spawn_abortable(
+            &runtime,
+            async move {
+                stopping.stop();
+                Err::<(), _>(TestError::Lost)
+            },
+            interrupted,
+        );
+        assert_eq!(rt.block_on(op), Err(TestError::Stopped));
+    }
+
+    #[test]
+    fn a_result_from_work_that_finishes_while_the_runtime_stops_is_kept() {
+        let rt = runtime();
+        let runtime = handle(&rt);
+        let stopping = runtime.clone();
+        let op = spawn_abortable(
+            &runtime,
+            async move {
+                stopping.stop();
+                Ok::<_, TestError>(3)
+            },
+            interrupted,
+        );
+        assert_eq!(rt.block_on(op), Ok(3));
+    }
+
+    #[test]
+    fn an_error_from_before_the_runtime_stops_is_kept() {
+        let rt = runtime();
+        let runtime = handle(&rt);
+        let op = spawn_abortable(
+            &runtime,
+            async { Err::<(), _>(TestError::Lost) },
+            interrupted,
+        );
+        let result = rt.block_on(op);
+        runtime.stop();
+        assert_eq!(result, Err(TestError::Lost));
+    }
+
+    #[test]
+    fn a_canceled_operation_stays_canceled_when_the_runtime_stops() {
+        let rt = runtime();
+        let runtime = handle(&rt);
+        let stopping = runtime.clone();
+        let control = Control::new(Stop::Abort(OnceLock::new()));
+        let canceling = control.clone();
+        let op = spawn_controlled(
+            &runtime,
+            control,
+            async move {
+                canceling.cancel();
+                stopping.stop();
+                Err::<(), _>(TestError::Lost)
+            },
+            interrupted,
+        );
+        assert_eq!(rt.block_on(op), Err(TestError::Canceled));
     }
 }
