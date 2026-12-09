@@ -1,6 +1,6 @@
 //! Running statements from the SQL editor against a real PostgreSQL server: the statement at
-//! the cursor, errors in the middle of a script, cancel, and manual commit. The UI runs headless; the
-//! connection, the query engine and the server are real.
+//! the cursor, errors in the middle of a script, cancel, and manual commit. The UI runs
+//! headless; the connection, the query engine and the server are real.
 
 // The harness below is shared by the tests, which clippy doesn't count as test code; a failed
 // setup step should fail the test loudly.
