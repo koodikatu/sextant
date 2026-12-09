@@ -10,6 +10,14 @@ pub mod secret;
 /// This is the only place the name is defined: use this constant everywhere else.
 pub const APP_NAME: &str = "Sextant";
 
+/// The application identifier: the macOS bundle identifier, the Linux desktop entry and AppStream
+/// component ID, and the Wayland app ID and X11 window class.
+///
+/// Reverse-DNS, based on the project's GitHub organization (ADR 0007). The packaging files under
+/// `packaging/` repeat it in their file names and contents; a test in `crates/app` keeps them in
+/// sync.
+pub const APP_ID: &str = "io.github.koodikatu.Sextant";
+
 /// The application version, taken from the workspace manifest.
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -20,6 +28,19 @@ mod tests {
     #[test]
     fn app_name_is_sextant() {
         assert_eq!(APP_NAME, "Sextant");
+    }
+
+    #[test]
+    fn app_id_is_reverse_dns_ending_in_app_name() {
+        let parts: Vec<_> = APP_ID.split('.').collect();
+        assert!(parts.len() >= 3, "{APP_ID} is not reverse-DNS");
+        assert_eq!(parts.last(), Some(&APP_NAME));
+        assert!(
+            parts
+                .iter()
+                .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')),
+            "{APP_ID} has characters AppStream does not allow"
+        );
     }
 
     #[test]

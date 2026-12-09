@@ -1,6 +1,8 @@
 # git-cliff: generates CHANGELOG.md from Conventional Commits (docs/development-rules.md §9).
 # Preview unreleased changes: `git cliff --unreleased`.
-# At release time: `git cliff --tag vX.Y.Z --prepend CHANGELOG.md --unreleased`.
+# At release time: `git cliff --unreleased --tag vX.Y.Z --strip all` gives the entries that replace
+# the `## [Unreleased]` section of CHANGELOG.md (`--prepend` would put them above the file's header).
+# The release workflow uses the same template for the release notes. See CONTRIBUTING.md#releases.
 
 [changelog]
 header = ""

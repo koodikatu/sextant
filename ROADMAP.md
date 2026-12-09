@@ -43,4 +43,4 @@ engines.
 - [x] Protect `main`: require the **CI passed** check and pull requests.
 - [ ] README: screenshots and install instructions for the v0.1 packages.
 - [ ] Review the full history for anything private (`gitleaks` runs in CI, plus a manual read).
-- [ ] Add a `release` Claude skill once the release workflow exists (packaging task).
+- [x] Add a `release` Claude skill once the release workflow exists (packaging task).

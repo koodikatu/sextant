@@ -10,7 +10,7 @@ use gpui_kit::{
     AnyWindowHandle, App, AppContext as _, Bounds, Entity, KeyBinding, Task, TitlebarOptions,
     WindowBounds, WindowOptions, actions, px, size,
 };
-use sextant_core::APP_NAME;
+use sextant_core::APP_ID;
 
 pub use crate::workspace::Workspace;
 use crate::workspace::main_window_title;
@@ -53,7 +53,8 @@ pub fn main_window_options(cx: &App) -> WindowOptions {
             size(px(1200.), px(800.)),
             cx,
         ))),
-        app_id: Some(APP_NAME.to_lowercase()),
+        // Matches the desktop entry, so Wayland and X11 desktops show its name and icon.
+        app_id: Some(APP_ID.to_owned()),
         ..Default::default()
     }
 }
@@ -100,7 +101,10 @@ mod tests {
         let options = cx.update(|cx| main_window_options(cx));
         let title = options.titlebar.and_then(|t| t.title).map(String::from);
         assert_eq!(title.as_deref(), Some("Sextant"));
-        assert_eq!(options.app_id.as_deref(), Some("sextant"));
+        assert_eq!(
+            options.app_id.as_deref(),
+            Some("io.github.koodikatu.Sextant")
+        );
     }
 
     #[gpui_kit::test]

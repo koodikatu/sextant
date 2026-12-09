@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- AppStream metadata: how software centers describe Sextant. -->
+<component type="desktop-application">
+  <id>io.github.koodikatu.Sextant</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT OR Apache-2.0</project_license>
+  <name>Sextant</name>
+  <summary>Fast, keyboard-first PostgreSQL client</summary>
+  <description>
+    <p>
+      Sextant is a fast, modern database client for PostgreSQL. Every action is reachable from
+      the keyboard, the interface never blocks while queries run, and results stream in as they
+      arrive.
+    </p>
+  </description>
+  <developer id="io.github.koodikatu">
+    <name>The Sextant contributors</name>
+  </developer>
+  <launchable type="desktop-id">io.github.koodikatu.Sextant.desktop</launchable>
+  <url type="homepage">https://github.com/koodikatu/sextant</url>
+  <url type="bugtracker">https://github.com/koodikatu/sextant/issues</url>
+  <url type="vcs-browser">https://github.com/koodikatu/sextant</url>
+  <categories>
+    <category>Development</category>
+    <category>Database</category>
+  </categories>
+  <keywords>
+    <keyword>PostgreSQL</keyword>
+    <keyword>SQL</keyword>
+    <keyword>Database</keyword>
+  </keywords>
+  <provides>
+    <binary>sextant</binary>
+  </provides>
+  <supports>
+    <control>keyboard</control>
+    <control>pointing</control>
+  </supports>
+  <content_rating type="oars-1.1"/>
+</component>

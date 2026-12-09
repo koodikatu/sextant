@@ -1,8 +1,20 @@
 //! Sextant binary: bootstrap and wiring only.
 
+mod cli;
 mod logging;
 
 fn main() {
+    // `args_os`, not `args`: `args` panics on an argument that is not valid UTF-8.
+    let args = std::env::args_os().skip(1);
+    if cli::parse(args.map(|arg| arg.to_string_lossy().into_owned())) == cli::Command::Version {
+        // A command-line flag answers on stdout, before logging, windows or graphics start.
+        #[allow(clippy::print_stdout)]
+        {
+            println!("{}", cli::version_line());
+        }
+        return;
+    }
+
     // Held until exit: dropping it flushes the log file.
     let _logging = logging::init();
 
