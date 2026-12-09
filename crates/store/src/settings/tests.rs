@@ -15,6 +15,7 @@ fn custom() -> Settings {
         theme: ThemePreference::Dark,
         editor_font_size: 16,
         fetch_size: 250,
+        fetch_limit: 20_000,
         confirm_destructive_statements: false,
         history_max_entries: 1_000,
         history_max_age_days: 30,
@@ -36,6 +37,7 @@ fn defaults() {
     assert_eq!(settings.theme, ThemePreference::System);
     assert_eq!(settings.editor_font_size, DEFAULT_EDITOR_FONT_SIZE);
     assert_eq!(settings.fetch_size, DEFAULT_FETCH_SIZE);
+    assert_eq!(settings.fetch_limit, DEFAULT_FETCH_LIMIT);
     assert!(settings.confirm_destructive_statements);
     assert_eq!(settings.history_max_entries, DEFAULT_HISTORY_MAX_ENTRIES);
     assert_eq!(settings.history_max_age_days, DEFAULT_HISTORY_MAX_AGE_DAYS);
@@ -151,6 +153,7 @@ theme = \"dark\"
 
 [results]
 # fetch_size = 1000
+# fetch_limit = 100000
 
 [safety]
 # confirm_destructive_statements = true
@@ -170,6 +173,66 @@ sidebar_width = 312
 fn without_comments_the_file_starts_with_the_version() {
     let text = to_toml(&Settings::default(), &FileComments::default());
     assert!(text.starts_with("version = 1\n"), "{text}");
+}
+
+#[test]
+fn the_fetch_limit_is_a_number_of_rows_within_its_range() {
+    assert_eq!(SettingKey::FetchLimit.path(), "results.fetch_limit");
+    assert_eq!(
+        SettingKey::FetchLimit.kind(),
+        SettingKind::Number(1_000..=10_000_000)
+    );
+    assert_eq!(DEFAULT_FETCH_LIMIT, 100_000);
+
+    let mut settings = Settings::default();
+    for limit in [1_000, 250_000, 10_000_000] {
+        settings
+            .set(SettingKey::FetchLimit, SettingValue::Number(limit))
+            .unwrap();
+        assert_eq!(settings.fetch_limit, limit);
+    }
+    for limit in [0, 999, 10_000_001, u32::MAX] {
+        let err = settings
+            .set(SettingKey::FetchLimit, SettingValue::Number(limit))
+            .unwrap_err();
+        assert_eq!(err.to_string(), "not a valid value for results.fetch_limit");
+    }
+    assert_eq!(
+        settings.fetch_limit, 10_000_000,
+        "a failed set changes nothing"
+    );
+    settings.reset(SettingKey::FetchLimit);
+    assert!(settings.is_default(SettingKey::FetchLimit));
+}
+
+#[test]
+fn a_fetch_limit_in_the_file_applies() {
+    let parsed = parse("version = 1\n[results]\nfetch_limit = 2500\n");
+    assert_eq!(parsed.settings.fetch_limit, 2500);
+    assert_eq!(parsed.problems, []);
+    let written = to_toml(&parsed.settings, &FileComments::default());
+    assert!(written.contains("\nfetch_limit = 2500\n"), "{written}");
+}
+
+#[test]
+fn an_out_of_range_fetch_limit_in_the_file_is_a_problem_and_the_default_applies() {
+    for value in ["0", "999", "10000001", "-5", "1e9", "\"lots\"", "true"] {
+        let parsed = parse(&format!(
+            "version = 1\n[results]\nfetch_size = 50\nfetch_limit = {value}\n"
+        ));
+        assert_eq!(parsed.settings.fetch_limit, DEFAULT_FETCH_LIMIT, "{value}");
+        assert_eq!(
+            parsed.settings.fetch_size, 50,
+            "the other entries still apply"
+        );
+        assert_eq!(
+            parsed.problems,
+            [SettingsProblem::InvalidValue {
+                key: SettingKey::FetchLimit
+            }],
+            "{value}"
+        );
+    }
 }
 
 #[test]
@@ -607,6 +670,7 @@ prop_compose! {
         theme in any_theme(),
         editor_font_size in EDITOR_FONT_SIZE_RANGE,
         fetch_size in FETCH_SIZE_RANGE,
+        fetch_limit in FETCH_LIMIT_RANGE,
         confirm_destructive_statements in any::<bool>(),
         history_max_entries in HISTORY_MAX_ENTRIES_RANGE,
         history_max_age_days in HISTORY_MAX_AGE_DAYS_RANGE,
@@ -617,6 +681,7 @@ prop_compose! {
             theme,
             editor_font_size,
             fetch_size,
+            fetch_limit,
             confirm_destructive_statements,
             history_max_entries,
             history_max_age_days,

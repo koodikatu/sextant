@@ -437,6 +437,7 @@ pub fn label(key: SettingKey, cx: &App) -> SharedString {
         SettingKey::Theme => t!(cx, "setting-theme"),
         SettingKey::EditorFontSize => t!(cx, "setting-editor-font-size"),
         SettingKey::FetchSize => t!(cx, "setting-fetch-size"),
+        SettingKey::FetchLimit => t!(cx, "setting-fetch-limit"),
         SettingKey::ConfirmDestructiveStatements => t!(cx, "setting-confirm-destructive"),
         SettingKey::HistoryMaxEntries => t!(cx, "setting-history-max-entries"),
         SettingKey::HistoryMaxAgeDays => t!(cx, "setting-history-max-age"),
@@ -451,6 +452,7 @@ pub fn description(key: SettingKey, cx: &App) -> SharedString {
         SettingKey::Theme => t!(cx, "setting-theme-description"),
         SettingKey::EditorFontSize => t!(cx, "setting-editor-font-size-description"),
         SettingKey::FetchSize => t!(cx, "setting-fetch-size-description"),
+        SettingKey::FetchLimit => t!(cx, "setting-fetch-limit-description"),
         SettingKey::ConfirmDestructiveStatements => {
             t!(cx, "setting-confirm-destructive-description")
         }
@@ -467,6 +469,7 @@ pub fn keywords(key: SettingKey, cx: &App) -> SharedString {
         SettingKey::Theme => t!(cx, "setting-theme-keywords"),
         SettingKey::EditorFontSize => t!(cx, "setting-editor-font-size-keywords"),
         SettingKey::FetchSize => t!(cx, "setting-fetch-size-keywords"),
+        SettingKey::FetchLimit => t!(cx, "setting-fetch-limit-keywords"),
         SettingKey::ConfirmDestructiveStatements => {
             t!(cx, "setting-confirm-destructive-keywords")
         }
