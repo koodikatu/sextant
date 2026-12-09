@@ -50,6 +50,8 @@ actions!(
 pub(crate) struct ActiveSettings {
     settings: Settings,
     problems: Vec<SettingsProblem>,
+    /// Whether the last change was a window saving the size it was resized to.
+    by_layout: bool,
 }
 
 impl Global for ActiveSettings {}
@@ -131,13 +133,29 @@ pub fn default_path() -> Option<PathBuf> {
 /// Changes the settings with `change`, applies them and saves them in the background. Does
 /// nothing before [`crate::init`].
 pub fn update(cx: &mut App, change: impl FnOnce(&mut Settings)) {
+    update_from(cx, false, change);
+}
+
+/// Saves the panel sizes a window was resized to, like [`update`]. Other windows keep their own
+/// sizes: only changes made in the settings view or the file resize every window.
+pub fn remember_layout(cx: &mut App, change: impl FnOnce(&mut Settings)) {
+    update_from(cx, true, change);
+}
+
+/// Whether the last change of the settings was a window saving its panel sizes.
+pub fn changed_by_layout(cx: &App) -> bool {
+    cx.try_global::<ActiveSettings>()
+        .is_some_and(|active| active.by_layout)
+}
+
+fn update_from(cx: &mut App, by_layout: bool, change: impl FnOnce(&mut Settings)) {
     let Some(state) = cx.try_global::<SettingsState>() else {
         return;
     };
     let mut settings = *state.document.settings();
     change(&mut settings);
     let write = cx.global_mut::<SettingsState>().document.set(settings);
-    publish(cx);
+    publish(by_layout, cx);
     if let Some(write) = write {
         start_write(write, cx);
     }
@@ -187,7 +205,7 @@ fn on_read(read: FileRead, writes_started: Option<u64>, cx: &mut App) {
     let outcome = cx.global_mut::<SettingsState>().document.read(read);
     if outcome.changed {
         tracing::info!("settings file loaded");
-        publish(cx);
+        publish(false, cx);
     }
     if let Some(write) = outcome.write {
         start_write(write, cx);
@@ -218,7 +236,7 @@ fn start_write(write: PendingWrite, cx: &mut App) {
             let state = cx.global_mut::<SettingsState>();
             state.pending_writes = state.pending_writes.saturating_sub(1);
             if state.document.write_finished(write, result) {
-                publish(cx);
+                publish(false, cx);
             }
         });
     });
@@ -226,7 +244,8 @@ fn start_write(write: PendingWrite, cx: &mut App) {
 }
 
 /// Makes the document's settings and problems the active ones, and applies what changed.
-fn publish(cx: &mut App) {
+/// `by_layout` says whether the change is a window saving its panel sizes.
+fn publish(by_layout: bool, cx: &mut App) {
     let document = &cx.global::<SettingsState>().document;
     let settings = *document.settings();
     let problems = document.problems().to_vec();
@@ -242,7 +261,11 @@ fn publish(cx: &mut App) {
         }
     }
     let theme_changed = active.settings.theme != settings.theme;
-    cx.set_global(ActiveSettings { settings, problems });
+    cx.set_global(ActiveSettings {
+        settings,
+        problems,
+        by_layout,
+    });
     // Deferred: this can run while a window is being updated, which can't be updated again.
     cx.defer(move |cx| {
         if theme_changed {
