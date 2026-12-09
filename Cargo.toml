@@ -68,6 +68,9 @@ criterion = { version = "0.8", default-features = false, features = ["cargo_benc
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem", "crypto"] }
 tempfile = "3"
 
+# Reads the bundled fonts' tables in tests. Already in the tree through gpui's font stack.
+skrifa = "0.44"
+
 [workspace.lints.rust]
 unsafe_code = "forbid"
 missing_docs = "warn"

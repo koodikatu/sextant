@@ -92,9 +92,10 @@ pub(crate) fn init(cx: &mut App) {
     let day = Tokens::derive(&Palette::DAY);
     cx.set_global(ThemeTokens { night, day });
 
+    let fonts = crate::fonts::theme_families(cx);
     let theme = Theme::global_mut(cx);
-    theme.dark_theme = Rc::new(config("Sextant Night", &night));
-    theme.light_theme = Rc::new(config("Sextant Day", &day));
+    theme.dark_theme = Rc::new(config("Sextant Night", &night, fonts.clone()));
+    theme.light_theme = Rc::new(config("Sextant Day", &day, fonts));
 
     let system = appearance_of(cx.window_appearance());
     set_choice(
@@ -212,8 +213,14 @@ fn appearance_of(appearance: WindowAppearance) -> Appearance {
     }
 }
 
-/// Expresses the tokens as a gpui-kit theme, so its components use the same colors.
-fn config(name: &'static str, tokens: &Tokens) -> ThemeConfig {
+/// Expresses the tokens as a gpui-kit theme, so its components use the same colors. `fonts` names
+/// the interface and monospace families when the bundled fallback fonts are in use; `None` keeps
+/// gpui-kit's platform defaults.
+fn config(
+    name: &'static str,
+    tokens: &Tokens,
+    fonts: Option<(SharedString, SharedString)>,
+) -> ThemeConfig {
     let hex = |color: Color| Some(SharedString::from(color.to_hex()));
 
     let mut config = ThemeConfig::default();
@@ -222,6 +229,10 @@ fn config(name: &'static str, tokens: &Tokens) -> ThemeConfig {
         Appearance::Dark => ThemeMode::Dark,
         Appearance::Light => ThemeMode::Light,
     };
+    if let Some((ui, mono)) = fonts {
+        config.font_family = Some(ui);
+        config.mono_font_family = Some(mono);
+    }
     config.font_size = Some(f32::from(scale::TEXT_UI));
     config.mono_font_size = Some(f32::from(scale::TEXT_MONO));
     config.radius = Some(f32::from(scale::RADIUS_MD) as usize);
@@ -357,6 +368,42 @@ mod tests {
                 assert_eq!(theme.mono_font_size, scale::TEXT_MONO);
                 assert_eq!(theme.radius, scale::RADIUS_MD);
                 assert_eq!(theme.radius_lg, scale::RADIUS_LG);
+            });
+        }
+    }
+
+    #[test]
+    fn the_config_names_fonts_only_when_given_them() {
+        let tokens = Tokens::derive(&Palette::NIGHT);
+        let defaults = config("Defaults", &tokens, None);
+        assert_eq!(defaults.font_family, None);
+        assert_eq!(defaults.mono_font_family, None);
+
+        let named = config("Named", &tokens, Some(("Sans".into(), "Mono".into())));
+        assert_eq!(named.font_family.as_deref(), Some("Sans"));
+        assert_eq!(named.mono_font_family.as_deref(), Some("Mono"));
+    }
+
+    #[gpui_kit::test]
+    fn the_theme_uses_the_bundled_fonts_when_they_are_in_use(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            assert!(crate::fonts::register_if_needed(cx, &[]));
+        });
+        start(cx);
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            cx.update(|cx| {
+                Theme::change(mode, None, cx);
+                let theme = cx.theme();
+                assert_eq!(
+                    theme.font_family.as_ref(),
+                    crate::fonts::UI_FAMILY,
+                    "{mode:?}"
+                );
+                assert_eq!(
+                    theme.mono_font_family.as_ref(),
+                    crate::fonts::MONO_FAMILY,
+                    "{mode:?}"
+                );
             });
         }
     }

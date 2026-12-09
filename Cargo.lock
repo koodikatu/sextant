@@ -7530,6 +7530,7 @@ dependencies = [
  "sextant-core",
  "sextant-pg",
  "sextant-store",
+ "skrifa 0.44.0",
  "sys-locale",
  "tempfile",
  "tracing",
