@@ -2,6 +2,7 @@
 //!
 //! Keep behavior in models that can be tested headlessly; `render` only maps state to elements.
 
+pub mod i18n;
 pub mod theme;
 
 use gpui_kit::{
@@ -22,10 +23,11 @@ actions!(
     ]
 );
 
-/// Initializes gpui-kit and the theme, then registers global actions and the default keymap.
-/// Call once at startup, before opening a window.
+/// Initializes gpui-kit, the message catalog and the theme, then registers global actions and the
+/// default keymap. Call once at startup, before opening a window.
 pub fn init(cx: &mut App) {
     gpui_kit::init(cx);
+    i18n::init(cx);
     theme::init(cx);
     cx.on_action(|_: &Quit, cx| cx.quit());
     // gpui resolves `secondary-` only for bindings loaded at runtime, so the static defaults name
@@ -51,7 +53,7 @@ impl RootView {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
-        let title: SharedString = APP_NAME.into();
+        let title = main_window_title(cx);
         window.set_window_title(&title);
         Self {
             title,
@@ -82,11 +84,16 @@ impl Render for RootView {
     }
 }
 
+/// The main window's title: the product name, through the message catalog.
+fn main_window_title(cx: &App) -> SharedString {
+    crate::t!(cx, "main-window-title", app = APP_NAME)
+}
+
 /// The options for the main window: titled with the app name and centered on screen.
 pub fn main_window_options(cx: &App) -> WindowOptions {
     WindowOptions {
         titlebar: Some(TitlebarOptions {
-            title: Some(APP_NAME.into()),
+            title: Some(main_window_title(cx)),
             ..Default::default()
         }),
         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
@@ -138,6 +145,7 @@ mod tests {
 
     #[gpui_kit::test]
     fn main_window_options_use_app_name(cx: &mut TestAppContext) {
+        cx.update(init);
         let options = cx.update(|cx| main_window_options(cx));
         let title = options.titlebar.and_then(|t| t.title).map(String::from);
         assert_eq!(title.as_deref(), Some("Sextant"));
