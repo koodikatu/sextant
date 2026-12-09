@@ -59,8 +59,14 @@ could stop the next statement instead of the one the user meant.
 
 - TLS behaves the same everywhere and needs no system libraries. Post-quantum key exchange
   came with ADR 0012.
-- SCRAM channel binding (`SCRAM-SHA-256-PLUS`) is not offered yet, so `channel_binding=require`
-  is refused. A follow-up issue tracks it.
+- SCRAM password logins over TLS are bound to the TLS session (`SCRAM-SHA-256-PLUS` with
+  `tls-server-end-point`), so a man in the middle can't relay them even when the server's
+  certificate is not checked. The certificate hash is computed with `sha2`, not by the TLS crypto
+  provider, so it does not depend on the provider and SHA-512 is available. `channel_binding`
+  takes libpq's `disable`, `prefer` (the default) and `require`; with `require`, a connection
+  that can't be bound fails with `ConnectError::ChannelBinding`. Certificates signed with
+  Ed25519 or Ed448 have no hash for channel binding (RFC 5929), so logins to such servers are not
+  bound.
 - Statements on one session queue behind each other. Running statements in parallel needs more
   sessions, never pipelining on one.
 - Tests of TLS start their own TLS-enabled container with a certificate authority made up per

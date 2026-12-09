@@ -370,7 +370,7 @@ mod tests {
                 "#1d57c01a",
                 "#096b5117",
                 "#82550017",
-                "#ad311c17",
+                "#9c282817",
                 "#00000005",
             ]
         );
@@ -547,6 +547,163 @@ mod tests {
                     surface,
                     NON_TEXT,
                 );
+            }
+        }
+    }
+
+    /// How far apart two colors look: the CIE76 color difference (ΔE*ab) between them in CIELAB.
+    /// About 2 is just noticeable side by side; 10 and more reads as a different color.
+    fn difference(a: [f32; 3], b: [f32; 3]) -> f32 {
+        let (a, b) = (lab(a), lab(b));
+        a.iter()
+            .zip(b)
+            .map(|(a, b)| (a - b).powi(2))
+            .sum::<f32>()
+            .sqrt()
+    }
+
+    /// The color's linear-light sRGB channels, 0 to 1.
+    fn linear(color: Color) -> [f32; 3] {
+        [color.r, color.g, color.b].map(|channel| {
+            let value = f32::from(channel) / 255.0;
+            if value <= 0.040_45 {
+                value / 12.92
+            } else {
+                ((value + 0.055) / 1.055).powf(2.4)
+            }
+        })
+    }
+
+    /// Linear sRGB to CIELAB, with the D65 white point.
+    fn lab([r, g, b]: [f32; 3]) -> [f32; 3] {
+        let x = (0.4124 * r + 0.3576 * g + 0.1805 * b) / 0.950_47;
+        let y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        let z = (0.0193 * r + 0.1192 * g + 0.9505 * b) / 1.088_83;
+        let f = |t: f32| {
+            if t > 0.008_856 {
+                t.cbrt()
+            } else {
+                7.787 * t + 16.0 / 116.0
+            }
+        };
+        let (fx, fy, fz) = (f(x), f(y), f(z));
+        [116.0 * fy - 16.0, 500.0 * (fx - fy), 200.0 * (fy - fz)]
+    }
+
+    /// How people with each kind of color vision see linear sRGB: unchanged, and the complete
+    /// forms of the three color vision deficiencies, simulated with the matrices of Machado,
+    /// Oliveira and Fernandes (2009) at severity 1.
+    const VISION: [(&str, Option<[[f32; 3]; 3]>); 4] = [
+        ("typical vision", None),
+        (
+            "protanopia",
+            Some([
+                [0.152_286, 1.052_583, -0.204_868],
+                [0.114_503, 0.786_281, 0.099_216],
+                [-0.003_882, -0.048_116, 1.051_998],
+            ]),
+        ),
+        (
+            "deuteranopia",
+            Some([
+                [0.367_322, 0.860_646, -0.227_968],
+                [0.280_085, 0.672_501, 0.047_413],
+                [-0.011_820, 0.042_940, 0.968_881],
+            ]),
+        ),
+        (
+            "tritanopia",
+            Some([
+                [1.255_528, -0.076_749, -0.178_779],
+                [-0.078_411, 0.930_809, 0.147_602],
+                [0.004_733, 0.691_367, 0.303_900],
+            ]),
+        ),
+    ];
+
+    /// `color` as seen through `vision`, in linear sRGB.
+    fn seen(color: Color, vision: Option<[[f32; 3]; 3]>) -> [f32; 3] {
+        let rgb = linear(color);
+        match vision {
+            None => rgb,
+            Some(matrix) => matrix.map(|row| {
+                row.iter()
+                    .zip(rgb)
+                    .map(|(weight, channel)| weight * channel)
+                    .sum::<f32>()
+                    .clamp(0.0, 1.0)
+            }),
+        }
+    }
+
+    #[test]
+    fn the_color_difference_matches_reference_values() {
+        // White is L* 100 with no tint; the four-digit sRGB matrix leaves it a hair off.
+        let white = lab(linear(Color::WHITE));
+        for (got, want) in white.into_iter().zip([100.0, 0.0, 0.0]) {
+            assert!((got - want).abs() < 0.1, "{white:?}");
+        }
+        // sRGB red is L* 53.24, a* 80.09, b* 67.20.
+        let red = lab(linear(Color::rgb(0xff_00_00)));
+        for (got, want) in red.into_iter().zip([53.24, 80.09, 67.20]) {
+            assert!((got - want).abs() < 0.1, "{red:?}");
+        }
+        assert!((difference(linear(Color::WHITE), linear(Color::BLACK)) - 100.0).abs() < 0.1);
+        // Simulated deficiencies leave grays gray and keep red apart from blue, but put red and
+        // green close together for red-green deficiencies.
+        let gray = Color::rgb(0x80_80_80);
+        let (red, green, blue) = (
+            Color::rgb(0xd0_30_30),
+            Color::rgb(0x50_90_30),
+            Color::rgb(0x30_50_d0),
+        );
+        for (name, vision) in VISION {
+            assert!(difference(seen(gray, vision), linear(gray)) < 1.0, "{name}");
+            assert!(
+                difference(seen(red, vision), seen(blue, vision)) > 40.0,
+                "{name}"
+            );
+        }
+        let [_, protanopia, deuteranopia, _] = VISION.map(|(_, vision)| vision);
+        for vision in [protanopia, deuteranopia] {
+            let simulated = difference(seen(red, vision), seen(green, vision));
+            assert!(simulated < difference(linear(red), linear(green)) / 3.0);
+        }
+    }
+
+    #[test]
+    fn environment_colors_are_distinguishable_in_both_themes() {
+        // Typical vision sees the environments as clearly different colors. With a complete
+        // color vision deficiency they still differ at a glance; the environment's name is always
+        // shown too, so color is never the only cue (ADR 0006).
+        const TYPICAL: f32 = 30.0;
+        const DEFICIENT: f32 = 12.0;
+        for (theme, palette) in THEMES {
+            let tokens = Tokens::derive(&palette);
+            let environments = [
+                ("dev", tokens.env_dev),
+                ("staging", tokens.env_staging),
+                ("prod", tokens.env_prod),
+                ("none", tokens.env_none),
+            ];
+            for (vision_name, vision) in VISION {
+                let at_least = if vision.is_none() { TYPICAL } else { DEFICIENT };
+                for (index, (first, a)) in environments.iter().enumerate() {
+                    for (second, b) in &environments[index + 1..] {
+                        let apart = difference(seen(*a, vision), seen(*b, vision));
+                        assert!(
+                            apart >= at_least,
+                            "{theme}, {vision_name}: {first} and {second} are only \
+                             {apart:.1} apart, need {at_least}",
+                        );
+                    }
+                }
+            }
+            // Each environment color stands out as a mark on every surface.
+            for surface in tokens.surfaces() {
+                for (name, color) in environments {
+                    assert_contrast(theme, name, color, surface, NON_TEXT);
+                }
             }
         }
     }

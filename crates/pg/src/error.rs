@@ -8,10 +8,10 @@
 use std::io;
 use std::time::Duration;
 
-use tokio_postgres::error::{DbError, SqlState};
+use tokio_postgres::error::{DbError, ErrorPosition, SqlState};
 
 use crate::connect::ConfigError;
-use crate::tls::{HandshakeError, TlsError};
+use crate::tls::{ChannelBindingProblem, HandshakeError, TlsError};
 
 /// An error reported by the PostgreSQL server.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -26,6 +26,12 @@ pub struct ServerError {
     pub detail: Option<String>,
     /// A hint on how to fix the problem, if the server gave one.
     pub hint: Option<String>,
+    /// Where in the statement the error is: a character position counted from 1, in the text
+    /// that was sent. [`Script::server_position`](crate::sql::Script::server_position) maps it
+    /// to the script.
+    pub position: Option<u32>,
+    /// Where the error happened, such as the line of a PL/pgSQL function, innermost first.
+    pub context: Option<String>,
 }
 
 impl ServerError {
@@ -44,6 +50,13 @@ impl From<&DbError> for ServerError {
             message: err.message().to_owned(),
             detail: err.detail().map(str::to_owned),
             hint: err.hint().map(str::to_owned),
+            position: match err.position() {
+                Some(ErrorPosition::Original(position)) => Some(*position),
+                // A position in a query the server made up, such as a function body: not in
+                // anything the user can see.
+                Some(ErrorPosition::Internal { .. }) | None => None,
+            },
+            context: err.where_().map(str::to_owned),
         }
     }
 }
@@ -51,6 +64,34 @@ impl From<&DbError> for ServerError {
 impl std::fmt::Display for ServerError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{} {}: {}", self.severity, self.code, self.message)
+    }
+}
+
+/// A message the server sent while a statement ran that is not an error: a `RAISE NOTICE`, a
+/// warning, or information such as "table does not exist, skipping".
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Notice {
+    /// The severity, such as `NOTICE`, `WARNING` or `INFO`, untranslated.
+    pub severity: String,
+    /// The SQLSTATE code, such as `01000` for a warning or `00000` for a plain notice.
+    pub code: String,
+    /// The primary message.
+    pub message: String,
+    /// Further detail, if the server gave any.
+    pub detail: Option<String>,
+    /// A hint, if the server gave one.
+    pub hint: Option<String>,
+}
+
+impl From<&DbError> for Notice {
+    fn from(notice: &DbError) -> Self {
+        Self {
+            severity: notice.severity().to_owned(),
+            code: notice.code().code().to_owned(),
+            message: notice.message().to_owned(),
+            detail: notice.detail().map(str::to_owned),
+            hint: notice.hint().map(str::to_owned),
+        }
     }
 }
 
@@ -68,10 +109,13 @@ pub enum ConnectError {
     /// The server refused the login: a wrong password, an unknown role, or a connection that
     /// `pg_hba.conf` does not allow.
     #[error("authentication failed: {0}")]
-    Auth(ServerError),
+    Auth(Box<ServerError>),
     /// TLS could not be set up, or the server's certificate was rejected.
     #[error("TLS: {0}")]
     Tls(#[from] TlsError),
+    /// `channel_binding=require`, and the login could not be bound to a TLS session.
+    #[error("channel binding is required, but {0}")]
+    ChannelBinding(ChannelBindingProblem),
     /// The server could not be reached: unknown host, refused connection, network down.
     #[error("cannot reach the server: {0}")]
     Network(#[source] io::Error),
@@ -81,7 +125,7 @@ pub enum ConnectError {
     /// The server refused the connection for another reason, such as an unknown database or
     /// too many connections.
     #[error("the server refused the connection: {0}")]
-    Server(ServerError),
+    Server(Box<ServerError>),
     /// The server sent something unexpected.
     #[error("unexpected response from the server: {0}")]
     Protocol(String),
@@ -102,6 +146,7 @@ impl ConnectError {
             Self::PasswordRequired => "password-required",
             Self::Auth(_) => "auth",
             Self::Tls(_) => "tls",
+            Self::ChannelBinding(_) => "channel-binding",
             Self::Network(_) => "network",
             Self::Timeout(_) => "timeout",
             Self::Server(_) => "server",
@@ -120,7 +165,7 @@ impl ConnectError {
     /// What a failed tokio-postgres connection attempt means.
     pub(crate) fn from_driver(err: tokio_postgres::Error) -> Self {
         if let Some(db) = err.as_db_error() {
-            let server = ServerError::from(db);
+            let server = Box::new(ServerError::from(db));
             return if server.is_authorization() {
                 Self::Auth(server)
             } else {
@@ -137,6 +182,11 @@ impl ConnectError {
         }
         if source_text(&err).as_deref() == Some("password missing") {
             return Self::PasswordRequired;
+        }
+        // Only with `channel_binding=require`. The caller knows the TLS session, and with it the
+        // reason.
+        if source_text(&err).as_deref() == Some("server did not use channel binding") {
+            return Self::ChannelBinding(ChannelBindingProblem::NotOfferedByServer);
         }
         match err
             .into_source()
@@ -157,7 +207,7 @@ pub enum QueryError {
     Canceled,
     /// The server reported an error. The session stays usable, unless the error ended it.
     #[error("{0}")]
-    Server(ServerError),
+    Server(Box<ServerError>),
     /// The session's connection is gone. See the session's [`Health`](crate::Health).
     #[error("the connection to the server was lost")]
     ConnectionLost,
@@ -178,7 +228,7 @@ impl QueryError {
             if canceled && db.code() == &SqlState::QUERY_CANCELED {
                 return Self::Canceled;
             }
-            return Self::Server(ServerError::from(db));
+            return Self::Server(Box::new(ServerError::from(db)));
         }
         if err.is_closed() || source_of::<io::Error>(err).is_some() {
             return Self::ConnectionLost;
@@ -193,7 +243,7 @@ impl QueryError {
 pub enum LostReason {
     /// The server ended the session with an error, for example because an administrator
     /// terminated it or the server shut down.
-    Terminated(ServerError),
+    Terminated(Box<ServerError>),
     /// The network connection failed.
     Network(String),
     /// The server closed the connection without saying why.
@@ -208,7 +258,7 @@ impl LostReason {
     /// What the end of a connection means.
     pub(crate) fn from_driver(err: &tokio_postgres::Error) -> Self {
         if let Some(db) = err.as_db_error() {
-            return Self::Terminated(ServerError::from(db));
+            return Self::Terminated(Box::new(ServerError::from(db)));
         }
         if let Some(io) = source_of::<io::Error>(err) {
             return Self::Network(io.to_string());
@@ -244,14 +294,16 @@ fn source_text(err: &tokio_postgres::Error) -> Option<String> {
 mod tests {
     use super::*;
 
-    fn server_error(code: &str) -> ServerError {
-        ServerError {
+    fn server_error(code: &str) -> Box<ServerError> {
+        Box::new(ServerError {
             code: code.to_owned(),
             severity: "FATAL".to_owned(),
             message: "something happened".to_owned(),
             detail: None,
             hint: None,
-        }
+            position: None,
+            context: None,
+        })
     }
 
     #[test]
@@ -272,6 +324,7 @@ mod tests {
             ConnectError::PasswordRequired,
             ConnectError::Auth(server_error("28P01")),
             ConnectError::Tls(TlsError::NotSupportedByServer),
+            ConnectError::ChannelBinding(ChannelBindingProblem::NotEncrypted),
             ConnectError::Network(io::Error::from(io::ErrorKind::ConnectionRefused)),
             ConnectError::Timeout(Duration::from_secs(10)),
             ConnectError::Server(server_error("3D000")),
@@ -287,6 +340,7 @@ mod tests {
                 "password-required",
                 "auth",
                 "tls",
+                "channel-binding",
                 "network",
                 "timeout",
                 "server",
@@ -299,10 +353,15 @@ mod tests {
             assert!(!err.to_string().is_empty());
         }
         assert!(errors[2].is_server_refusal());
-        assert!(errors[6].is_server_refusal());
+        assert!(errors[7].is_server_refusal());
         assert!(!errors[4].is_server_refusal());
+        assert!(!errors[5].is_server_refusal());
         assert_eq!(
-            errors[5].to_string(),
+            errors[4].to_string(),
+            "channel binding is required, but the connection is not encrypted"
+        );
+        assert_eq!(
+            errors[6].to_string(),
             "the server did not answer within 10 seconds"
         );
     }

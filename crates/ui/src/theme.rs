@@ -3,6 +3,11 @@
 //!
 //! Views read colors with [`ActiveTokens::tokens`] and measurements from [`scale`]. gpui-kit's own
 //! components are themed from the same tokens, so both always agree.
+//!
+//! Which of the two themes shows is decided by the user's [`ThemePreference`]: by default the one
+//! matching the system's appearance, or always the light or the dark one. The command palette
+//! changes it; the settings read and save it through [`preference`], [`set_preference`] and
+//! [`observe_preference`].
 
 mod color;
 mod palette;
@@ -12,11 +17,26 @@ mod tokens;
 use std::rc::Rc;
 
 use gpui_kit::component::{ActiveTheme as _, Theme, ThemeConfig, ThemeMode};
-use gpui_kit::{App, Global, SharedString, Window, WindowAppearance};
+use gpui_kit::{App, Global, SharedString, Subscription, Window, WindowAppearance, actions};
+pub use sextant_core::theme::ThemePreference;
 
 pub use color::Color;
 pub use palette::{Appearance, Hues, Palette};
 pub use tokens::Tokens;
+
+use crate::commands::{self, CommandSpec};
+
+actions!(
+    theme,
+    [
+        /// Show the light or the dark theme to match the system's appearance.
+        FollowSystemTheme,
+        /// Always show the light theme.
+        UseLightTheme,
+        /// Always show the dark theme.
+        UseDarkTheme,
+    ]
+);
 
 /// The tokens of both themes, kept for the lifetime of the app.
 struct ThemeTokens {
@@ -25,6 +45,26 @@ struct ThemeTokens {
 }
 
 impl Global for ThemeTokens {}
+
+/// Which theme shows: the user's preference, and the system's appearance it may follow.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ThemeChoice {
+    preference: ThemePreference,
+    system: Appearance,
+}
+
+impl Global for ThemeChoice {}
+
+impl ThemeChoice {
+    /// The appearance to show.
+    fn appearance(self) -> Appearance {
+        match self.preference {
+            ThemePreference::System => self.system,
+            ThemePreference::Light => Appearance::Light,
+            ThemePreference::Dark => Appearance::Dark,
+        }
+    }
+}
 
 /// Access to the tokens of the theme that is currently shown.
 pub trait ActiveTokens {
@@ -43,36 +83,144 @@ impl ActiveTokens for App {
     }
 }
 
-/// Derives both themes and installs them as gpui-kit's light and dark themes. Call after
-/// `gpui_kit::init`.
+/// Derives both themes, installs them as gpui-kit's light and dark themes, and registers the
+/// commands that choose between them. Call after `gpui_kit::init`.
+///
+/// Until a window reports its appearance, the system's appearance is the app's.
 pub(crate) fn init(cx: &mut App) {
     let night = Tokens::derive(&Palette::NIGHT);
     let day = Tokens::derive(&Palette::DAY);
     cx.set_global(ThemeTokens { night, day });
 
-    let mode = Theme::global(cx).mode;
+    let fonts = crate::fonts::theme_families(cx);
     let theme = Theme::global_mut(cx);
-    theme.dark_theme = Rc::new(config("Sextant Night", &night));
-    theme.light_theme = Rc::new(config("Sextant Day", &day));
-    // Reloads the theme for the current mode from the configurations set above.
-    Theme::change(mode, None, cx);
+    theme.dark_theme = Rc::new(config("Sextant Night", &night, fonts.clone()));
+    theme.light_theme = Rc::new(config("Sextant Day", &day, fonts));
+
+    let system = appearance_of(cx.window_appearance());
+    set_choice(
+        ThemeChoice {
+            preference: ThemePreference::default(),
+            system,
+        },
+        cx,
+    );
+
+    cx.on_action(|_: &FollowSystemTheme, cx| set_preference(ThemePreference::System, cx));
+    cx.on_action(|_: &UseLightTheme, cx| set_preference(ThemePreference::Light, cx));
+    cx.on_action(|_: &UseDarkTheme, cx| set_preference(ThemePreference::Dark, cx));
+    // No default shortcuts: switching themes is rare. Users can bind them in the keymap file.
+    commands::register(
+        cx,
+        [
+            CommandSpec::new(FollowSystemTheme, |cx| {
+                crate::t!(cx, "command-follow-system-theme")
+            }),
+            CommandSpec::new(UseLightTheme, |cx| crate::t!(cx, "command-use-light-theme")),
+            CommandSpec::new(UseDarkTheme, |cx| crate::t!(cx, "command-use-dark-theme")),
+        ],
+    );
 }
 
-/// Shows the theme matching the window's appearance, and keeps following it when the system
-/// switches between light and dark.
+/// The user's theme preference.
+pub fn preference(cx: &App) -> ThemePreference {
+    choice(cx).preference
+}
+
+/// Sets the user's theme preference and shows the theme it asks for in every window.
+///
+/// On macOS the native window frame and title bar follow it too. While the preference forces an
+/// appearance, the windows report that appearance as the system's; once it follows the system
+/// again, they report the real one.
+pub fn set_preference(preference: ThemePreference, cx: &mut App) {
+    cx.set_window_appearance(match preference {
+        ThemePreference::System => None,
+        ThemePreference::Light => Some(WindowAppearance::Light),
+        ThemePreference::Dark => Some(WindowAppearance::Dark),
+    });
+    let choice = ThemeChoice {
+        preference,
+        ..choice(cx)
+    };
+    set_choice(choice, cx);
+}
+
+/// Calls `callback` with the new preference each time the theme preference changes, whether
+/// from the command palette or through [`set_preference`]. Changes of the system's appearance
+/// alone don't call it. Several changes within one update are reported once, with the final
+/// preference. The callback runs as long as the subscription is kept.
+pub fn observe_preference(
+    cx: &mut App,
+    mut callback: impl FnMut(ThemePreference, &mut App) + 'static,
+) -> Subscription {
+    let mut last = preference(cx);
+    cx.observe_global::<ThemeChoice>(move |cx| {
+        let current = preference(cx);
+        if current != last {
+            last = current;
+            callback(current, cx);
+        }
+    })
+}
+
+/// Keeps track of the window's appearance, so the theme follows the system when the user's
+/// preference says so, including when the system switches between light and dark.
 pub(crate) fn follow_system(window: &mut Window, cx: &mut App) {
-    apply_appearance(window.appearance(), cx);
+    system_appearance_changed(window.appearance(), cx);
     window
-        .observe_window_appearance(|window, cx| apply_appearance(window.appearance(), cx))
+        .observe_window_appearance(|window, cx| {
+            system_appearance_changed(window.appearance(), cx);
+        })
         .detach();
 }
 
-fn apply_appearance(appearance: WindowAppearance, cx: &mut App) {
-    Theme::change(appearance, None, cx);
+/// Records the system's new appearance, and shows the matching theme if the preference follows
+/// the system.
+fn system_appearance_changed(appearance: WindowAppearance, cx: &mut App) {
+    let choice = ThemeChoice {
+        system: appearance_of(appearance),
+        ..choice(cx)
+    };
+    set_choice(choice, cx);
 }
 
-/// Expresses the tokens as a gpui-kit theme, so its components use the same colors.
-fn config(name: &'static str, tokens: &Tokens) -> ThemeConfig {
+fn choice(cx: &App) -> ThemeChoice {
+    cx.try_global::<ThemeChoice>()
+        .copied()
+        .unwrap_or_else(|| ThemeChoice {
+            preference: ThemePreference::default(),
+            system: appearance_of(cx.window_appearance()),
+        })
+}
+
+/// Stores `choice` and loads the theme it shows. The theme is loaded even when it was already
+/// showing, so the configurations installed by [`init`] take effect.
+fn set_choice(choice: ThemeChoice, cx: &mut App) {
+    if cx.try_global::<ThemeChoice>() != Some(&choice) {
+        cx.set_global(choice);
+    }
+    let mode = match choice.appearance() {
+        Appearance::Dark => ThemeMode::Dark,
+        Appearance::Light => ThemeMode::Light,
+    };
+    Theme::change(mode, None, cx);
+}
+
+fn appearance_of(appearance: WindowAppearance) -> Appearance {
+    match appearance {
+        WindowAppearance::Dark | WindowAppearance::VibrantDark => Appearance::Dark,
+        WindowAppearance::Light | WindowAppearance::VibrantLight => Appearance::Light,
+    }
+}
+
+/// Expresses the tokens as a gpui-kit theme, so its components use the same colors. `fonts` names
+/// the interface and monospace families when the bundled fallback fonts are in use; `None` keeps
+/// gpui-kit's platform defaults.
+fn config(
+    name: &'static str,
+    tokens: &Tokens,
+    fonts: Option<(SharedString, SharedString)>,
+) -> ThemeConfig {
     let hex = |color: Color| Some(SharedString::from(color.to_hex()));
 
     let mut config = ThemeConfig::default();
@@ -81,6 +229,10 @@ fn config(name: &'static str, tokens: &Tokens) -> ThemeConfig {
         Appearance::Dark => ThemeMode::Dark,
         Appearance::Light => ThemeMode::Light,
     };
+    if let Some((ui, mono)) = fonts {
+        config.font_family = Some(ui);
+        config.mono_font_family = Some(mono);
+    }
     config.font_size = Some(f32::from(scale::TEXT_UI));
     config.mono_font_size = Some(f32::from(scale::TEXT_MONO));
     config.radius = Some(f32::from(scale::RADIUS_MD) as usize);
@@ -146,7 +298,8 @@ fn config(name: &'static str, tokens: &Tokens) -> ThemeConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui_kit::{Hsla, Rgba, TestAppContext};
+    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::{AnyWindowHandle, AppContext as _, Hsla, Rgba, TestAppContext};
 
     /// A gpui color as 8-bit channels, so colors that took different routes compare exactly.
     fn channels(color: Hsla) -> [u8; 4] {
@@ -219,18 +372,172 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_config_names_fonts_only_when_given_them() {
+        let tokens = Tokens::derive(&Palette::NIGHT);
+        let defaults = config("Defaults", &tokens, None);
+        assert_eq!(defaults.font_family, None);
+        assert_eq!(defaults.mono_font_family, None);
+
+        let named = config("Named", &tokens, Some(("Sans".into(), "Mono".into())));
+        assert_eq!(named.font_family.as_deref(), Some("Sans"));
+        assert_eq!(named.mono_font_family.as_deref(), Some("Mono"));
+    }
+
     #[gpui_kit::test]
-    fn the_theme_follows_the_system_appearance(cx: &mut TestAppContext) {
+    fn the_theme_uses_the_bundled_fonts_when_they_are_in_use(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            assert!(crate::fonts::register_if_needed(cx, &[]));
+        });
+        start(cx);
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            cx.update(|cx| {
+                Theme::change(mode, None, cx);
+                let theme = cx.theme();
+                assert_eq!(
+                    theme.font_family.as_ref(),
+                    crate::fonts::UI_FAMILY,
+                    "{mode:?}"
+                );
+                assert_eq!(
+                    theme.mono_font_family.as_ref(),
+                    crate::fonts::MONO_FAMILY,
+                    "{mode:?}"
+                );
+            });
+        }
+    }
+
+    #[gpui_kit::test]
+    fn the_theme_follows_the_system_appearance_by_default(cx: &mut TestAppContext) {
         start(cx);
         cx.update(|cx| {
-            apply_appearance(WindowAppearance::Dark, cx);
+            assert_eq!(preference(cx), ThemePreference::System);
+            for (system, shown) in [
+                (WindowAppearance::Dark, Appearance::Dark),
+                (WindowAppearance::Light, Appearance::Light),
+                (WindowAppearance::VibrantDark, Appearance::Dark),
+                (WindowAppearance::VibrantLight, Appearance::Light),
+            ] {
+                system_appearance_changed(system, cx);
+                assert_eq!(cx.tokens().appearance, shown, "{system:?}");
+                assert_eq!(cx.theme().is_dark(), shown == Appearance::Dark);
+            }
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_light_or_dark_preference_overrides_the_system(cx: &mut TestAppContext) {
+        start(cx);
+        cx.update(|cx| {
+            system_appearance_changed(WindowAppearance::Light, cx);
+            set_preference(ThemePreference::Dark, cx);
+            assert_eq!(preference(cx), ThemePreference::Dark);
+            assert_eq!(*cx.tokens(), Tokens::derive(&Palette::NIGHT));
+            assert_eq!(cx.theme().theme_name().as_ref(), "Sextant Night");
+
+            // The system switching doesn't change a forced theme.
+            system_appearance_changed(WindowAppearance::Dark, cx);
+            system_appearance_changed(WindowAppearance::Light, cx);
             assert_eq!(cx.tokens().appearance, Appearance::Dark);
-            apply_appearance(WindowAppearance::VibrantDark, cx);
+
+            set_preference(ThemePreference::Light, cx);
+            system_appearance_changed(WindowAppearance::Dark, cx);
+            assert_eq!(*cx.tokens(), Tokens::derive(&Palette::DAY));
+
+            // Following the system again shows its latest appearance at once.
+            set_preference(ThemePreference::System, cx);
             assert_eq!(cx.tokens().appearance, Appearance::Dark);
-            apply_appearance(WindowAppearance::Light, cx);
-            assert_eq!(cx.tokens().appearance, Appearance::Light);
-            apply_appearance(WindowAppearance::VibrantLight, cx);
+            system_appearance_changed(WindowAppearance::Light, cx);
             assert_eq!(cx.tokens().appearance, Appearance::Light);
         });
+    }
+
+    #[gpui_kit::test]
+    fn observers_hear_preference_changes_only(cx: &mut TestAppContext) {
+        start(cx);
+        let heard = Rc::new(std::cell::RefCell::new(Vec::new()));
+        let subscription = cx.update(|cx| {
+            let heard = heard.clone();
+            observe_preference(cx, move |preference, _| heard.borrow_mut().push(preference))
+        });
+        cx.update(|cx| set_preference(ThemePreference::Dark, cx));
+        cx.update(|cx| system_appearance_changed(WindowAppearance::Dark, cx));
+        cx.update(|cx| set_preference(ThemePreference::Dark, cx));
+        cx.update(|cx| set_preference(ThemePreference::System, cx));
+        cx.update(|cx| system_appearance_changed(WindowAppearance::Light, cx));
+        // Changes within one update are reported once, with the final preference.
+        cx.update(|cx| {
+            set_preference(ThemePreference::Dark, cx);
+            set_preference(ThemePreference::Light, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            *heard.borrow(),
+            [
+                ThemePreference::Dark,
+                ThemePreference::System,
+                ThemePreference::Light
+            ]
+        );
+
+        drop(subscription);
+        cx.update(|cx| set_preference(ThemePreference::Dark, cx));
+        cx.run_until_parked();
+        assert_eq!(heard.borrow().len(), 3, "a dropped subscription is silent");
+    }
+
+    #[gpui_kit::test]
+    fn the_commands_are_registered_without_default_shortcuts(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        cx.update(|cx| {
+            for (name, label) in [
+                ("theme::FollowSystemTheme", "Follow the system theme"),
+                ("theme::UseLightTheme", "Use the light theme"),
+                ("theme::UseDarkTheme", "Use the dark theme"),
+            ] {
+                let command = crate::commands::find(cx, name).expect(name);
+                assert_eq!(command.label(cx).as_ref(), label);
+                assert_eq!(command.key_context(), None, "{name} applies everywhere");
+                assert!(command.defaults().is_empty(), "{name}");
+            }
+        });
+    }
+
+    /// Opens the command palette in `window` and runs the best match for `query`.
+    fn run_from_palette(cx: &mut TestAppContext, window: AnyWindowHandle, query: &str) {
+        let render = |cx: &mut TestAppContext| {
+            cx.run_until_parked();
+            cx.update_window(window, |_, window, cx| window.render_frame(cx))
+                .unwrap();
+            cx.run_until_parked();
+        };
+        cx.simulate_keystrokes(window, "secondary-shift-p");
+        render(cx);
+        cx.simulate_input(window, query);
+        render(cx);
+        cx.simulate_keystrokes(window, "enter");
+        render(cx);
+    }
+
+    #[gpui_kit::test]
+    async fn the_command_palette_switches_the_theme(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let (window, _) = cx.update(crate::open_main_window).await.unwrap();
+        cx.run_until_parked();
+        let shown =
+            |cx: &mut TestAppContext| cx.update(|cx| (preference(cx), cx.tokens().appearance));
+        // The test platform's windows are light.
+        assert_eq!(shown(cx), (ThemePreference::System, Appearance::Light));
+
+        run_from_palette(cx, window, "dark theme");
+        assert_eq!(shown(cx), (ThemePreference::Dark, Appearance::Dark));
+
+        run_from_palette(cx, window, "light theme");
+        assert_eq!(shown(cx), (ThemePreference::Light, Appearance::Light));
+
+        cx.update(|cx| system_appearance_changed(WindowAppearance::Dark, cx));
+        run_from_palette(cx, window, "system theme");
+        assert_eq!(shown(cx), (ThemePreference::System, Appearance::Dark));
     }
 }

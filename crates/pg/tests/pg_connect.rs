@@ -10,8 +10,8 @@ use sextant_core::connection::SslMode;
 use sextant_core::secret::Secret;
 use sextant_pg::test_support::TestDatabase;
 use sextant_pg::{
-    ConnectError, ConnectParams, Encryption, Health, LostReason, QueryError, Runtime, Session,
-    SessionKind, TlsError,
+    ChannelBinding, ChannelBindingProblem, ConnectError, ConnectParams, Encryption, Health,
+    LostReason, QueryError, Runtime, Session, SessionKind, TlsError,
 };
 
 /// How long a cancelled statement may take to end. Generous for slow CI machines; the point is
@@ -447,6 +447,33 @@ async fn sslmodes_that_require_tls_refuse_a_server_without_it() {
         "{err:?}"
     );
     assert_eq!(err.category(), "tls");
+}
+
+#[tokio::test]
+async fn required_channel_binding_fails_without_tls() {
+    let db = TestDatabase::create().await.unwrap();
+    let runtime = Runtime::new().unwrap();
+    // `allow` and `prefer` try TLS, which this server refuses, and fall back to a plain session
+    // that can't be bound; `disable` fails before connecting.
+    for mode in [SslMode::Disable, SslMode::Allow, SslMode::Prefer] {
+        let mut params = db.connect_params();
+        params.tls.mode = mode;
+        params.channel_binding = ChannelBinding::Require;
+        let err = runtime.connect(params).await.unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ConnectError::ChannelBinding(ChannelBindingProblem::NotEncrypted)
+            ),
+            "{mode}: {err:?}"
+        );
+        assert_eq!(err.category(), "channel-binding");
+    }
+    // Without TLS, `prefer` logs in without channel binding.
+    let mut params = db.connect_params();
+    params.channel_binding = ChannelBinding::Prefer;
+    let connection = runtime.connect(params).await.unwrap();
+    assert_eq!(connection.encryption(), Encryption::None);
 }
 
 #[tokio::test]

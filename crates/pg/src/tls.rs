@@ -16,6 +16,12 @@
 //! is used when the file exists. A root certificate of `system` trusts the operating system's
 //! certificate authorities. A file named explicitly must exist. Unix-socket connections never
 //! use TLS, as in libpq.
+//!
+//! On a TLS session, SCRAM password logins are bound to the session (`SCRAM-SHA-256-PLUS` with
+//! `tls-server-end-point` channel binding, see [`ChannelBindingProblem`]), so a man in the middle
+//! can't relay them to the server, even when the server's certificate is not checked.
+
+mod binding;
 
 use std::fs;
 use std::future::Future;
@@ -133,6 +139,32 @@ impl std::fmt::Display for CertificateProblem {
     }
 }
 
+/// Why `channel_binding=require` could not be met.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ChannelBindingProblem {
+    /// The session is not encrypted, and channel binding needs TLS.
+    NotEncrypted,
+    /// The server's certificate is signed with an algorithm that defines no hash for channel
+    /// binding, such as Ed25519.
+    UnsupportedCertificate,
+    /// The server logged in without `SCRAM-SHA-256-PLUS`: it asked for no password, or for a
+    /// password in another way than SCRAM.
+    NotOfferedByServer,
+}
+
+impl std::fmt::Display for ChannelBindingProblem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::NotEncrypted => "the connection is not encrypted",
+            Self::UnsupportedCertificate => {
+                "the server's certificate is signed with an algorithm that has no channel binding"
+            }
+            Self::NotOfferedByServer => "the server did not log in with SCRAM-SHA-256-PLUS",
+        })
+    }
+}
+
 /// A TLS problem: settings that can't be used, or a TLS session that could not be set up.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -222,7 +254,14 @@ impl Attempt {
         Connector {
             config: self.config.clone(),
             used: Arc::new(AtomicBool::new(false)),
+            bindable: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// The TLS setup, for test servers that relay connections.
+    #[cfg(feature = "test-support")]
+    pub(crate) fn client_config(&self) -> Option<&Arc<ClientConfig>> {
+        self.config.as_ref()
     }
 }
 
@@ -586,17 +625,31 @@ impl ServerCertVerifier for IgnoreHostName {
     }
 }
 
-/// Sets up TLS for tokio-postgres, and remembers whether it did.
+/// Sets up TLS for tokio-postgres, and remembers whether it did and whether the session can be
+/// bound to a SCRAM login.
 #[derive(Clone)]
 pub(crate) struct Connector {
     config: Option<Arc<ClientConfig>>,
     used: Arc<AtomicBool>,
+    bindable: Arc<AtomicBool>,
 }
 
 impl Connector {
     /// Whether a TLS session was set up through this connector.
     pub(crate) fn was_used(&self) -> bool {
         self.used.load(Ordering::Acquire)
+    }
+
+    /// Why a login through this connector was not bound to its TLS session, when the server
+    /// accepted the login without channel binding.
+    pub(crate) fn binding_problem(&self) -> ChannelBindingProblem {
+        if !self.was_used() {
+            ChannelBindingProblem::NotEncrypted
+        } else if !self.bindable.load(Ordering::Acquire) {
+            ChannelBindingProblem::UnsupportedCertificate
+        } else {
+            ChannelBindingProblem::NotOfferedByServer
+        }
     }
 }
 
@@ -612,6 +665,7 @@ impl MakeTlsConnect<Socket> for Connector {
             config: self.config.clone(),
             name: ServerName::try_from(domain.to_owned()).map_err(|_| domain.to_owned()),
             used: self.used.clone(),
+            bindable: self.bindable.clone(),
         })
     }
 }
@@ -621,6 +675,7 @@ pub(crate) struct Handshake {
     config: Option<Arc<ClientConfig>>,
     name: Result<ServerName<'static>, String>,
     used: Arc<AtomicBool>,
+    bindable: Arc<AtomicBool>,
 }
 
 impl TlsConnect<Socket> for Handshake {
@@ -640,8 +695,18 @@ impl TlsConnect<Socket> for Handshake {
                 .connect(name, stream)
                 .await
                 .map_err(|err| HandshakeError(TlsErrorSource::Io(err)))?;
+            let binding = stream
+                .get_ref()
+                .1
+                .peer_certificates()
+                .and_then(<[_]>::first)
+                .and_then(|certificate| binding::tls_server_end_point(certificate));
+            self.bindable.store(binding.is_some(), Ordering::Release);
             self.used.store(true, Ordering::Release);
-            Ok(TlsStream(Box::new(stream)))
+            Ok(TlsStream {
+                stream: Box::new(stream),
+                binding,
+            })
         })
     }
 }
@@ -679,7 +744,12 @@ impl std::fmt::Display for HandshakeError {
 impl std::error::Error for HandshakeError {}
 
 /// An established TLS session.
-pub(crate) struct TlsStream(Box<tokio_rustls::client::TlsStream<Socket>>);
+pub(crate) struct TlsStream {
+    stream: Box<tokio_rustls::client::TlsStream<Socket>>,
+    /// The `tls-server-end-point` channel binding: a hash of the server's certificate. `None`
+    /// when its signature algorithm defines none.
+    binding: Option<Vec<u8>>,
+}
 
 impl AsyncRead for TlsStream {
     fn poll_read(
@@ -687,7 +757,7 @@ impl AsyncRead for TlsStream {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        Pin::new(&mut *self.0).poll_read(cx, buf)
+        Pin::new(&mut *self.stream).poll_read(cx, buf)
     }
 }
 
@@ -697,22 +767,24 @@ impl AsyncWrite for TlsStream {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut *self.0).poll_write(cx, buf)
+        Pin::new(&mut *self.stream).poll_write(cx, buf)
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut *self.0).poll_flush(cx)
+        Pin::new(&mut *self.stream).poll_flush(cx)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut *self.0).poll_shutdown(cx)
+        Pin::new(&mut *self.stream).poll_shutdown(cx)
     }
 }
 
 impl tokio_postgres::tls::TlsStream for TlsStream {
     fn channel_binding(&self) -> ChannelBinding {
-        // SCRAM channel binding is not offered yet; authentication uses plain SCRAM-SHA-256.
-        ChannelBinding::none()
+        match &self.binding {
+            Some(hash) => ChannelBinding::tls_server_end_point(hash.clone()),
+            None => ChannelBinding::none(),
+        }
     }
 }
 
@@ -1038,6 +1110,33 @@ mod tests {
             unconfigured.to_tls_error(),
             TlsError::Handshake(_)
         ));
+    }
+
+    #[test]
+    fn a_failed_binding_is_explained_by_the_session() {
+        let attempts = plan(&settings(SslMode::Require), "db.test", None).unwrap();
+        let connector = attempts[0].connector();
+        assert_eq!(
+            connector.binding_problem(),
+            ChannelBindingProblem::NotEncrypted
+        );
+        connector.used.store(true, Ordering::Release);
+        assert_eq!(
+            connector.binding_problem(),
+            ChannelBindingProblem::UnsupportedCertificate
+        );
+        connector.bindable.store(true, Ordering::Release);
+        assert_eq!(
+            connector.binding_problem(),
+            ChannelBindingProblem::NotOfferedByServer
+        );
+        for problem in [
+            ChannelBindingProblem::NotEncrypted,
+            ChannelBindingProblem::UnsupportedCertificate,
+            ChannelBindingProblem::NotOfferedByServer,
+        ] {
+            assert!(!problem.to_string().is_empty());
+        }
     }
 
     #[test]
