@@ -19,6 +19,10 @@ use std::sync::Arc;
 
 use sextant_core::query::{LineIndex, TextPosition};
 
+pub(crate) mod autocommit;
+pub mod safety;
+mod words;
+
 /// A script and the statements in it. Cheap to clone.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Script {
@@ -426,7 +430,7 @@ impl Pending {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Token {
+pub(crate) enum Token {
     /// An unquoted identifier or keyword.
     Word,
     OpenParen,
@@ -437,10 +441,21 @@ enum Token {
     Other,
 }
 
-struct Lexeme {
-    kind: Token,
-    start: usize,
-    end: usize,
+/// A token and where it is in the text.
+pub(crate) struct Lexeme {
+    pub(crate) kind: Token,
+    pub(crate) start: usize,
+    pub(crate) end: usize,
+}
+
+/// The tokens of `text`, without white space and comments.
+pub(crate) fn tokens(text: &str) -> impl Iterator<Item = Lexeme> + '_ {
+    let mut lexer = Lexer {
+        bytes: text.as_bytes(),
+        pos: 0,
+        end: text.len(),
+    };
+    std::iter::from_fn(move || lexer.next_token())
 }
 
 struct Lexer<'a> {

@@ -10,9 +10,7 @@ use std::sync::Arc;
 
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::test::TestWindowExt as _;
-use gpui_kit::{
-    AnyWindowHandle, AppContext as _, ElementId, Entity, Focusable as _, TestAppContext,
-};
+use gpui_kit::{AnyWindowHandle, AppContext as _, ElementId, Entity, TestAppContext};
 use sextant_core::connection::{ConnectionProfile, Environment};
 use sextant_core::query::{Column, TextPosition};
 use sextant_core::secret::Secret;
@@ -977,4 +975,68 @@ fn the_error_mark_covers_the_word_the_character_or_the_end() {
         inside - 1..text.len(),
         "within a character"
     );
+}
+
+#[gpui_kit::test]
+async fn destructive_statements_on_production_run_only_once_confirmed(cx: &mut TestAppContext) {
+    let app = Harness::open(cx).await;
+    let editor = app.editor(cx, "DELETE FROM orders|");
+    let prod = app.prod.clone();
+    editor.update(cx, |editor, cx| editor.set_connection(Some(prod), cx));
+    app.render(cx);
+
+    // The confirmation names what the statement affects; cancelling runs nothing.
+    app.press(cx, "secondary-enter");
+    assert_eq!(app.label(cx, "ok").as_deref(), Some("Run them"));
+    assert!(app.executor.scripts().is_empty());
+    app.press(cx, "escape");
+    assert!(!app.shows(cx, "ok"));
+    assert!(app.executor.scripts().is_empty());
+    assert!(!editor.read_with(cx, |editor, _| editor.is_running()));
+
+    // Confirming runs it.
+    app.press(cx, "secondary-enter");
+    cx.update_window(app.window, |_, window, cx| {
+        window.click(ElementId::Name("ok".into()), cx)
+    })
+    .unwrap();
+    app.render(cx);
+    assert_eq!(app.executor.scripts(), [["DELETE FROM orders"]]);
+    app.send(cx, [Event::Ended(Outcome::Completed)]);
+
+    // Safe statements, and destructive ones on other connections, run without asking.
+    let focus = editor.read_with(cx, |editor, cx| editor.focus_handle(cx));
+    assert!(
+        cx.update_window(app.window, |_, window, cx| focus
+            .contains_focused(window, cx))
+            .unwrap(),
+        "the editor has the focus back"
+    );
+    app.set_text(cx, &editor, "SELECT * FROM orders", 0..0);
+    app.press(cx, "secondary-enter");
+    assert!(!app.shows(cx, "ok"));
+    assert_eq!(app.executor.scripts().len(), 2);
+    app.send(cx, [Event::Ended(Outcome::Completed)]);
+    let dev = app.editor(cx, "DROP TABLE orders|");
+    app.press(cx, "secondary-enter");
+    assert!(!app.shows(cx, "ok"));
+    assert_eq!(app.executor.scripts()[2], ["DROP TABLE orders"]);
+    drop(dev);
+}
+
+#[gpui_kit::test]
+async fn read_only_connections_refuse_to_be_made_writable(cx: &mut TestAppContext) {
+    let app = Harness::open(cx).await;
+    let mut profile = ConnectionProfile::new("Reports", "db.example.test");
+    profile.read_only = true;
+    let creating = cx.update(|cx| manager(cx).update(cx, |m, cx| m.create(profile, None, cx)));
+    let reports = creating.await.unwrap();
+    let editor = app.editor(cx, "SET default_transaction_read_only = off|");
+    editor.update(cx, |editor, cx| editor.set_connection(Some(reports), cx));
+    app.render(cx);
+
+    app.press(cx, "secondary-enter");
+    assert!(app.executor.scripts().is_empty(), "refused, not run");
+    assert!(!app.shows(cx, "ok"), "nothing to confirm");
+    assert!(!editor.read_with(cx, |editor, _| editor.is_running()));
 }

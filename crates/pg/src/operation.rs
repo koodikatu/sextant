@@ -30,6 +30,7 @@ use tokio::task::{AbortHandle, JoinHandle};
 use tokio_postgres::CancelToken;
 
 use crate::runtime::RuntimeHandle;
+use crate::socket::{Address, Target};
 use crate::tls::Connector;
 
 /// Why an operation ended without a result of its own.
@@ -178,9 +179,14 @@ fn resend_delays() -> impl Iterator<Item = Duration> {
 }
 
 /// What sending a cancel request needs.
+#[derive(Clone)]
 pub(crate) struct CancelRequest {
     pub(crate) token: CancelToken,
     pub(crate) tls: Connector,
+    /// The server, for the TLS handshake and the keepalive settings.
+    pub(crate) target: Target,
+    /// The address the session reached, where the request goes too.
+    pub(crate) address: Address,
     pub(crate) runtime: Handle,
     /// How long delivering the request may take.
     pub(crate) timeout: Duration,
@@ -307,7 +313,7 @@ impl Control {
         let mut delays = resend_delays();
         loop {
             tracing::debug!("sending a cancel request");
-            send_cancel_request(request.token.clone(), request.tls.clone(), request.timeout).await;
+            send_cancel_request(CancelRequest::clone(request)).await;
             let delay = delays.next().unwrap_or(LONGEST_RESEND);
             let finished = self.finished.notified();
             let mut finished = std::pin::pin!(finished);
@@ -324,13 +330,31 @@ impl Control {
     }
 }
 
-async fn send_cancel_request(token: CancelToken, tls: Connector, timeout: Duration) {
-    match tokio::time::timeout(timeout, token.cancel_query(tls)).await {
+async fn send_cancel_request(request: CancelRequest) {
+    let CancelRequest {
+        token,
+        tls,
+        target,
+        address,
+        timeout,
+        ..
+    } = request;
+    let delivery = async {
+        let socket = target
+            .connect_to(&address)
+            .await
+            .map_err(|err| crate::ConnectError::Network(err).category())?
+            .awaiting_close();
+        token
+            .cancel_query_raw(socket, tls.handshake(&target.host))
+            .await
+            .map_err(|err| crate::ConnectError::from_driver(err).category())
+    };
+    match tokio::time::timeout(timeout, delivery).await {
         Ok(Ok(())) => tracing::debug!("cancel request delivered"),
-        Ok(Err(err)) => tracing::warn!(
-            error = crate::ConnectError::from_driver(err).category(),
-            "could not send a cancel request"
-        ),
+        Ok(Err(category)) => {
+            tracing::warn!(error = category, "could not send a cancel request");
+        }
         Err(_) => tracing::warn!("the cancel request timed out"),
     }
 }

@@ -25,8 +25,8 @@ pub use editor::{ConnectionEditor, TestStatus, encryption_message, field_id, ope
 pub use form::ConnectionForm;
 pub use list::ConnectionList;
 pub use manager::{
-    ConnectionManager, ManagerEvent, SessionState, StoreFailure, default_path, load,
-    load_with_os_keychain, manager,
+    ConnectionManager, Ending, ManagerEvent, SessionState, StoreFailure, TransactionStatus,
+    default_path, load, load_with_os_keychain, manager,
 };
 pub use problem::ConnectionFailure;
 pub use prompt::{PasswordPrompt, open_password_prompt};

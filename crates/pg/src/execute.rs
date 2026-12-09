@@ -28,6 +28,7 @@ use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, Stream};
 use sextant_core::query::{Column, Row, TextPosition};
+use sextant_core::transaction::TransactionState;
 use sextant_core::value::Value;
 use tokio::sync::mpsc;
 use tokio_postgres::types::{ToSql, Type};
@@ -35,7 +36,7 @@ use tokio_postgres::types::{ToSql, Type};
 use crate::error::{Notice, QueryError};
 use crate::operation::{CancelHandle, Control};
 use crate::session::{Notices, Place, Session};
-use crate::sql::{Script, Statement, StatementKind};
+use crate::sql::{Script, Statement, StatementKind, autocommit};
 use crate::value::RowDecoder;
 
 /// Events that fit in the channel before the engine waits for the UI to read them.
@@ -127,6 +128,23 @@ pub enum Outcome {
     Interrupted(QueryError),
 }
 
+/// How a script runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExecuteOptions {
+    /// With auto-commit on (the default), each statement commits on its own unless the script
+    /// opens a transaction block. With it off, a statement that starts while no block is open
+    /// opens one first, as `psql` does with `AUTOCOMMIT` off: the changes wait for a
+    /// [`Session::commit`]. Transaction control and the statements PostgreSQL refuses to run in a
+    /// block, such as `VACUUM`, never get one.
+    pub auto_commit: bool,
+}
+
+impl Default for ExecuteOptions {
+    fn default() -> Self {
+        Self { auto_commit: true }
+    }
+}
+
 /// A running script. Read its events with [`Execution::next`] until [`Event::Ended`].
 ///
 /// The engine waits while the UI doesn't read, which holds the session; keep reading, or
@@ -186,6 +204,11 @@ impl Session {
     /// session's turn, like any operation, and keeps it until it ends. The SQL is never
     /// logged.
     pub fn execute(&self, script: Script) -> Execution {
+        self.execute_with(script, ExecuteOptions::default())
+    }
+
+    /// Runs the statements of `script` like [`Session::execute`], with `options`.
+    pub fn execute_with(&self, script: Script, options: ExecuteOptions) -> Execution {
         let control = self.control();
         let (sender, events) = mpsc::channel(EVENT_CAPACITY);
         let session = self.clone();
@@ -194,7 +217,7 @@ impl Session {
         self.runtime().tokio().spawn(async move {
             let events = Events { sender };
             let outcome = session
-                .run_script(&task_control, place, &script, &events)
+                .run_script(&task_control, place, &script, options, &events)
                 .await;
             events.send(Event::Ended(outcome)).await;
         });
@@ -210,6 +233,7 @@ impl Session {
         control: &Control,
         place: Place,
         script: &Script,
+        options: ExecuteOptions,
         events: &Events,
     ) -> Outcome {
         let turn = match self.begin(control, place).await {
@@ -235,7 +259,10 @@ impl Session {
                 rows: 0,
                 batch_rows: script.batch_rows(),
             };
-            let result = run.statement(self, script, statement).await;
+            let result = match self.open_block(options, script.sql(statement)).await {
+                Ok(()) => run.statement(self, script, statement).await,
+                Err(err) => Err(err),
+            };
             // Notices raised at the very end are on their way.
             self.settled().await;
             run.forward_notices().await;
@@ -281,6 +308,26 @@ impl Session {
         self.end(control, turn).await;
         tracing::debug!(outcome = outcome_category(&outcome), "script ended");
         outcome
+    }
+}
+
+impl Session {
+    /// With auto-commit off, opens a transaction block for `sql` if it needs one and none is
+    /// open.
+    async fn open_block(
+        &self,
+        options: ExecuteOptions,
+        sql: &str,
+    ) -> Result<(), tokio_postgres::Error> {
+        if options.auto_commit || !autocommit::needs_begin(sql) {
+            return Ok(());
+        }
+        // The previous statement's `ReadyForQuery` may still be on its way.
+        self.answered().await;
+        if self.transaction() == TransactionState::Idle {
+            self.client().batch_execute("BEGIN").await?;
+        }
+        Ok(())
     }
 }
 

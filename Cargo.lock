@@ -7494,6 +7494,7 @@ dependencies = [
  "sextant-core",
  "sextant-pg",
  "sha2 0.11.3",
+ "socket2",
  "tempfile",
  "testcontainers-modules",
  "thiserror 2.0.21",

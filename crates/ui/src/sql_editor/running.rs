@@ -21,7 +21,8 @@ use gpui_kit::base::input::{
     TextDecorationCollection,
 };
 use gpui_kit::{
-    App, Context, HighlightStyle, SharedString, Task, UnderlineStyle, WeakEntity, Window,
+    App, Context, Focusable as _, HighlightStyle, SharedString, Task, UnderlineStyle, WeakEntity,
+    Window,
 };
 use jiff::tz::TimeZone;
 use sextant_core::connection::ProfileId;
@@ -104,11 +105,16 @@ impl ScriptExecutor for ManagerExecutor {
         });
     }
 
+    /// Runs with the connection's auto-commit setting: with it off, the first statement opens
+    /// a transaction that waits for a commit.
     fn execute(&self, connection: &ProfileId, script: Script, cx: &mut App) -> Option<Started> {
-        let connection = manager(cx).read(cx).connection(connection)?;
+        let manager = manager(cx);
+        let options = manager.read(cx).execute_options(connection);
+        let connection = manager.read(cx).connection(connection)?;
         let session = connection.user();
+        let script = crate::results::with_fetch_size(script, cx);
         Some(Started {
-            events: Box::new(session.execute(crate::results::with_fetch_size(script, cx))),
+            events: Box::new(session.execute_with(script, options)),
             time_zone: session.time_zone(),
         })
     }
@@ -436,6 +442,8 @@ impl SqlEditor {
     ) {
         let editor = cx.weak_entity();
         let checked = script.clone();
+        // A confirmation takes the focus: give it back to the editor once the script starts.
+        let had_focus = self.editor.focus_handle(cx).contains_focused(window, cx);
         super::guard_script(
             &connection.clone(),
             &checked,
@@ -446,7 +454,12 @@ impl SqlEditor {
             move |window, cx| {
                 window.defer(cx, move |window, cx| {
                     editor
-                        .update(cx, |this, cx| this.launch(connection, script, window, cx))
+                        .update(cx, |this, cx| {
+                            this.launch(connection, script, window, cx);
+                            if had_focus {
+                                this.editor.update(cx, |state, cx| state.focus(window, cx));
+                            }
+                        })
                         .ok();
                 });
             },

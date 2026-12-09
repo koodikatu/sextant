@@ -1,0 +1,9 @@
+---
+source: crates/ui/src/safety/tests.rs
+expression: "lines.join(\"\\n\")"
+---
+Statement 2 drops table public.orders, items.
+Statement 3 empties audit.
+Statement 4 deletes every row of sessions: it has no WHERE.
+Statement 5 updates every row of users: it has no WHERE.
+Statement 6 drops column total of invoices.

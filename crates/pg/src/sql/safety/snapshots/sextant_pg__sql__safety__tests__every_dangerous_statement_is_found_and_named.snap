@@ -1,0 +1,131 @@
+---
+source: crates/pg/src/sql/safety/tests.rs
+expression: "report.join(\"\\n\\n\")"
+---
+DROP TABLE orders
+  => drop TABLE: orders
+
+drop table if exists public.orders, "Order Items" cascade
+  => drop TABLE: public.orders | "Order Items"
+
+DROP VIEW v
+  => drop VIEW: v
+
+DROP MATERIALIZED VIEW IF EXISTS reports.daily
+  => drop MATERIALIZED VIEW: reports.daily
+
+DROP INDEX CONCURRENTLY IF EXISTS orders_pkey
+  => drop INDEX: orders_pkey
+
+DROP SCHEMA app CASCADE
+  => drop SCHEMA: app
+
+DROP DATABASE shop
+  => drop DATABASE: shop
+
+DROP FUNCTION f(integer), g(text, int) RESTRICT
+  => drop FUNCTION: f(integer) | g(text, int)
+
+DROP TEXT SEARCH CONFIGURATION english_custom
+  => drop TEXT SEARCH CONFIGURATION: english_custom
+
+DROP FOREIGN DATA WRAPPER w
+  => drop FOREIGN DATA WRAPPER: w
+
+DROP OWNED BY app_user
+  => drop OWNED BY: app_user
+
+DROP POLICY p ON orders
+  => drop POLICY: p ON orders
+
+DROP SEQUENCE s
+  => drop SEQUENCE: s
+
+DROP TYPE mood
+  => drop TYPE: mood
+
+DROP EXTENSION hstore
+  => drop EXTENSION: hstore
+
+DROP FROBNICATOR x
+  => drop FROBNICATOR: x
+
+TRUNCATE orders
+  => truncate: orders
+
+TRUNCATE TABLE ONLY public.orders, items * RESTART IDENTITY CASCADE
+  => truncate: public.orders | items
+
+DELETE FROM orders
+  => delete all: orders
+
+delete from only public.orders returning *
+  => delete all: public.orders
+
+DELETE FROM orders USING customers
+  => delete all: orders
+
+DELETE FROM orders o RETURNING (SELECT 1 FROM t WHERE t.id = o.id)
+  => delete all: orders
+
+UPDATE orders SET status = 'done'
+  => update all: orders
+
+UPDATE ONLY orders AS o SET total = (SELECT sum(x) FROM items WHERE items.o = o.id)
+  => update all: orders
+
+UPDATE orders SET total = 0 FROM customers
+  => update all: orders
+
+UPDATE "Orders" SET a = CASE WHEN b THEN 1 ELSE 2 END
+  => update all: "Orders"
+
+/* cleanup */ DELETE /* all of it */ FROM -- yes
+ orders
+  => delete all: orders
+
+-- WHERE id = 1
+DELETE FROM orders
+  => delete all: orders
+
+DELETE FROM orders -- WHERE id = 1
+  => delete all: orders
+
+WITH gone AS (DELETE FROM orders RETURNING id) SELECT count(*) FROM gone
+  => delete all: orders
+
+WITH a AS (SELECT 1 WHERE true) UPDATE orders SET x = 1
+  => update all: orders
+
+WITH a AS MATERIALIZED (UPDATE orders SET x = 1 RETURNING *), b AS (SELECT * FROM a WHERE x > 0) SELECT * FROM b
+  => update all: orders
+
+WITH RECURSIVE r AS (SELECT 1) DELETE FROM orders
+  => delete all: orders
+
+INSERT INTO archive WITH moved AS (DELETE FROM orders RETURNING *) SELECT * FROM moved
+  => delete all: orders
+
+EXPLAIN ANALYZE DELETE FROM orders
+  => delete all: orders
+
+EXPLAIN ANALYZE VERBOSE UPDATE orders SET a = 1
+  => update all: orders
+
+EXPLAIN (ANALYZE, BUFFERS) DELETE FROM orders
+  => delete all: orders
+
+EXPLAIN (FORMAT JSON, ANALYZE true) DELETE FROM orders
+  => delete all: orders
+
+ALTER TABLE orders DROP COLUMN total
+  => drop columns of orders: total
+
+ALTER TABLE IF EXISTS ONLY public.orders DROP total CASCADE, DROP COLUMN IF EXISTS note
+  => drop columns of public.orders: total | note
+
+ALTER TABLE orders ADD COLUMN x int, DROP COLUMN y
+  => drop columns of orders: y
+
+WITH a AS (DELETE FROM x) UPDATE y SET z = 1
+  => delete all: x; update all: y

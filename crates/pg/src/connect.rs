@@ -152,6 +152,9 @@ pub struct ConnectParams {
     pub target_session: TargetSession,
     /// Whether the password login is bound to the TLS session.
     pub channel_binding: ChannelBinding,
+    /// Whether the user's session starts with `default_transaction_read_only` on, so the server
+    /// refuses writes. The metadata session always does.
+    pub read_only: bool,
 }
 
 impl ConnectParams {
@@ -178,6 +181,7 @@ impl ConnectParams {
             keepalives: Keepalives::default(),
             target_session: TargetSession::Any,
             channel_binding: ChannelBinding::Prefer,
+            read_only: false,
         }
     }
 
@@ -197,6 +201,7 @@ impl ConnectParams {
         let mut params = Self::new(&profile.host, port, &profile.database, &profile.user);
         params.password = password;
         params.tls = profile.tls.clone();
+        params.read_only = profile.read_only;
         apply_options(&mut params, &profile.options)?;
         Ok(params)
     }
@@ -434,10 +439,13 @@ mod tests {
         assert_eq!(params.keepalives, Keepalives::default());
         assert_eq!(params.target_session, TargetSession::Any);
         assert_eq!(params.effective_application_name(), APP_NAME);
+        assert!(!params.read_only);
 
         profile.port = 0;
+        profile.read_only = true;
         let params = ConnectParams::from_profile(&profile, None).unwrap();
         assert_eq!(params.port, DEFAULT_PORT);
+        assert!(params.read_only);
         assert_eq!(params.password, None);
     }
 

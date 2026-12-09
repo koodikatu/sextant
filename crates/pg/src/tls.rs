@@ -52,9 +52,11 @@ use rustls::{
 };
 use sextant_core::connection::{SslMode, TlsSettings};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio_postgres::Socket;
 use tokio_postgres::config::SslMode as PgSslMode;
-use tokio_postgres::tls::{ChannelBinding, MakeTlsConnect, TlsConnect};
+use tokio_postgres::tls::{ChannelBinding, TlsConnect};
+
+use crate::socket::Socket;
+use crate::wire::Observer;
 
 /// The root certificate value that means "trust the operating system's certificate
 /// authorities", as in libpq.
@@ -691,22 +693,18 @@ impl Connector {
     }
 }
 
-impl MakeTlsConnect<Socket> for Connector {
-    type Stream = TlsStream;
-    type TlsConnect = Handshake;
-    type Error = HandshakeError;
-
-    fn make_tls_connect(&mut self, domain: &str) -> Result<Handshake, HandshakeError> {
-        // Called for every host, even when TLS is never attempted, so problems are only
-        // reported once a handshake actually starts.
-        Ok(Handshake {
+impl Connector {
+    /// A handshake with the server `domain`. Problems with the name are only reported once a
+    /// handshake actually starts: a connection that never uses TLS doesn't care.
+    pub(crate) fn handshake(&self, domain: &str) -> Handshake {
+        Handshake {
             config: self.config.clone(),
             name: ServerName::try_from(domain.to_owned()).map_err(|_| domain.to_owned()),
             opportunistic: self.opportunistic.clone(),
             used: self.used.clone(),
             verified: self.verified.clone(),
             bindable: self.bindable.clone(),
-        })
+        }
     }
 }
 
@@ -725,8 +723,10 @@ impl TlsConnect<Socket> for Handshake {
     type Error = HandshakeError;
     type Future = Pin<Box<dyn Future<Output = Result<TlsStream, HandshakeError>> + Send>>;
 
-    fn connect(self, stream: Socket) -> Self::Future {
+    fn connect(self, mut stream: Socket) -> Self::Future {
         Box::pin(async move {
+            // From here on the socket carries encrypted bytes; the messages are read above TLS.
+            let observer = stream.take_observer().map(|observer| observer.restart());
             let name = self
                 .name
                 .map_err(|name| HandshakeError(TlsErrorSource::InvalidName(name)))?;
@@ -750,6 +750,7 @@ impl TlsConnect<Socket> for Handshake {
             Ok(TlsStream {
                 stream: Box::new(stream),
                 binding,
+                observer,
             })
         })
     }
@@ -809,6 +810,8 @@ pub(crate) struct TlsStream {
     /// The `tls-server-end-point` channel binding: a hash of the server's certificate. `None`
     /// when its signature algorithm defines none.
     binding: Option<Vec<u8>>,
+    /// Reads along with the server's messages (ADR 0018).
+    observer: Option<Observer>,
 }
 
 impl AsyncRead for TlsStream {
@@ -817,7 +820,13 @@ impl AsyncRead for TlsStream {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        Pin::new(&mut *self.stream).poll_read(cx, buf)
+        let before = buf.filled().len();
+        let this = &mut *self;
+        let polled = Pin::new(&mut *this.stream).poll_read(cx, buf);
+        if let (Poll::Ready(Ok(())), Some(observer)) = (&polled, &mut this.observer) {
+            observer.read(&buf.filled()[before..]);
+        }
+        polled
     }
 }
 
@@ -827,7 +836,12 @@ impl AsyncWrite for TlsStream {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut *self.stream).poll_write(cx, buf)
+        let this = &mut *self;
+        let polled = Pin::new(&mut *this.stream).poll_write(cx, buf);
+        if let (Poll::Ready(Ok(written)), Some(observer)) = (&polled, &mut this.observer) {
+            observer.wrote(&buf[..*written]);
+        }
+        polled
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
