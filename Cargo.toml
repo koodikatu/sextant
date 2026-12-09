@@ -41,6 +41,9 @@ serde_json = "1"
 thiserror = "2"
 tokio = { version = "1", features = ["rt"] }
 tokio-postgres = "0.7"
+# Hashes for SCRAM channel binding (`sextant-pg`), independent of the TLS crypto provider. Already
+# in the tree through tokio-postgres.
+sha2 = "0.11"
 
 # TLS for PostgreSQL connections (`sextant-pg`). rustls with the aws-lc-rs provider, for
 # post-quantum key exchange (ADR 0012). AWS-LC is built from source with the C compiler; no
@@ -84,6 +87,14 @@ unimplemented = "deny"
 dbg_macro = "deny"
 print_stdout = "deny"
 print_stderr = "deny"
+
+# Debug builds (the dev and test profiles) keep full debug info only for the workspace's own
+# crates. Dependencies get line tables only: backtraces still show the file and line of every
+# frame, but a test binary that links gpui shrinks to a fraction of its size, and so does the
+# memory the linker needs for it. With full debug info, CI's 16 GB aarch64 runner ran out of
+# memory linking several such binaries at once.
+[profile.dev.package."*"]
+debug = "line-tables-only"
 
 [profile.release]
 lto = "thin"

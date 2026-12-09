@@ -12,8 +12,8 @@ use sextant_pg::{Connection, Event, Execution, Failure, Outcome, QueryError, Run
 /// that it is far below the statement's 60 seconds.
 const PROMPTLY: Duration = Duration::from_secs(10);
 
-/// The engine's largest batch.
-const BATCH_ROWS: usize = 1000;
+/// The engine's largest batch, unless a script asks for another size.
+const BATCH_ROWS: usize = sextant_pg::sql::DEFAULT_BATCH_ROWS;
 
 type TestResult<T> = Result<T, Box<dyn std::error::Error>>;
 
@@ -278,6 +278,32 @@ async fn streams_every_row_of_a_large_result_in_batches() {
     let done = result.as_ref().unwrap();
     assert_eq!(done.rows, COUNT as u64);
     assert_eq!(done.rows_affected, COUNT as u64);
+    assert_eq!(events.last(), Some(&Event::Ended(Outcome::Completed)));
+}
+
+#[tokio::test]
+async fn a_script_can_ask_for_smaller_batches() {
+    const COUNT: usize = 5_000;
+    const SIZE: usize = 7;
+    let db = TestDatabase::create().await.unwrap();
+    let (_runtime, connection) = connect(&db).await.unwrap();
+
+    let script =
+        Script::new(format!("SELECT g FROM generate_series(1, {COUNT}) g")).with_batch_rows(SIZE);
+    let events = events(connection.user().execute(script)).await;
+    let batches: Vec<usize> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::Rows { rows, .. } => Some(rows.len()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        batches.iter().all(|&len| (1..=SIZE).contains(&len)),
+        "{batches:?}"
+    );
+    assert!(batches.len() >= COUNT / SIZE, "{}", batches.len());
+    assert_eq!(batches.iter().sum::<usize>(), COUNT);
     assert_eq!(events.last(), Some(&Event::Ended(Outcome::Completed)));
 }
 

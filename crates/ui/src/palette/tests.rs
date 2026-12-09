@@ -226,16 +226,23 @@ async fn every_command_that_applies_is_listed_with_its_shortcut(cx: &mut TestApp
         crate::commands::commands(cx)
             .iter()
             .map(|command| command.name())
-            // Not handled yet: nothing would happen. The palette doesn't list itself, and the
-            // keymap file can only be opened once the app watches one.
+            // The palette doesn't list itself, the keymap file can only be opened once the app
+            // watches one, the connection commands apply in the connection list, the form and a
+            // connection's tab, not in the empty editor, and editing commands (other than Copy,
+            // which applies everywhere) need an editor.
             .filter(|name| {
                 !matches!(
                     *name,
-                    "workspace::NewConnection"
-                        | "workspace::OpenCommandPalette"
+                    "workspace::OpenCommandPalette"
                         | "sextant::OpenKeymapFile"
-                )
+                        | "sql_editor::Save"
+                        | "sql_editor::SaveAs"
+                        | "sql_editor::ToggleComment"
+                ) && !name.starts_with("connections::")
+                    && (!name.starts_with("input::") || *name == "input::Copy")
             })
+            // The results grid's commands apply only while it has focus, not in the editor.
+            .filter(|name| !name.starts_with("results::"))
             .collect()
     });
     let mut sorted = listed.clone();
