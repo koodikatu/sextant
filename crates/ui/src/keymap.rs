@@ -483,7 +483,7 @@ pub fn show_problems(window: &mut Window, cx: &mut App) {
 
 /// `note` with `title` and one line of text per entry of `lines`. The lines sit in an element
 /// with the id `id`, named after all of them for assistive technology. Stays until dismissed.
-fn notice(
+pub(crate) fn notice(
     note: Notification,
     title: SharedString,
     id: &'static str,

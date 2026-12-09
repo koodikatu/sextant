@@ -16,8 +16,11 @@ mod tokens;
 
 use std::rc::Rc;
 
+use gpui_kit::component::highlighter::HighlightThemeStyle;
 use gpui_kit::component::{ActiveTheme as _, Theme, ThemeConfig, ThemeMode};
-use gpui_kit::{App, Global, SharedString, Subscription, Window, WindowAppearance, actions};
+use gpui_kit::{
+    App, Global, Hsla, Rgba, SharedString, Subscription, Window, WindowAppearance, actions,
+};
 pub use sextant_core::theme::ThemePreference;
 
 pub use color::Color;
@@ -281,14 +284,46 @@ fn config(name: &'static str, tokens: &Tokens) -> ThemeConfig {
     colors.table_even = hex(tokens.grid_stripe);
     colors.table_row_border = hex(tokens.border_subtle);
 
+    config.highlight = highlight_style(tokens);
     config
+}
+
+/// The code editor's colors: its background, line numbers and the highlight of each kind of SQL
+/// token, by the names the SQL highlighter gives them (`sql_editor::Highlight::name`).
+///
+/// gpui-kit can only build a highlight style for a token from its theme file format, so the
+/// syntax colors are read from that format; the editor's own colors are set directly.
+fn highlight_style(tokens: &Tokens) -> Option<HighlightThemeStyle> {
+    let style = |color: Color| serde_json::json!({ "color": color.to_hex() });
+    let syntax = serde_json::json!({
+        "syntax": {
+            "keyword": style(tokens.syntax_keyword),
+            "string": style(tokens.syntax_string),
+            "number": style(tokens.syntax_number),
+            "comment": style(tokens.syntax_comment),
+            "operator": style(tokens.syntax_operator),
+            "type": style(tokens.syntax_type),
+            "function": style(tokens.syntax_function),
+            "variable.special": style(tokens.syntax_function),
+        },
+    });
+    let mut highlight: HighlightThemeStyle = serde_json::from_value(syntax)
+        .inspect_err(|err| tracing::warn!(%err, "cannot build the editor's highlight style"))
+        .ok()?;
+    let hsla = |color: Color| Some(Hsla::from(Rgba::from(color)));
+    highlight.editor_background = hsla(tokens.surface_pane);
+    highlight.editor_foreground = hsla(tokens.text_primary);
+    highlight.editor_active_line = hsla(tokens.state_hover);
+    highlight.editor_line_number = hsla(tokens.text_faint);
+    highlight.editor_active_line_number = hsla(tokens.text_muted);
+    Some(highlight)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use gpui_kit::test::TestWindowExt as _;
-    use gpui_kit::{AnyWindowHandle, AppContext as _, Hsla, Rgba, TestAppContext};
+    use gpui_kit::{AnyWindowHandle, AppContext as _, TestAppContext};
 
     /// A gpui color as 8-bit channels, so colors that took different routes compare exactly.
     fn channels(color: Hsla) -> [u8; 4] {
@@ -319,6 +354,41 @@ mod tests {
             assert_eq!(*cx.tokens(), Tokens::derive(&Palette::DAY));
             assert_eq!(cx.theme().theme_name().as_ref(), "Sextant Day");
         });
+    }
+
+    #[gpui_kit::test]
+    fn the_editor_highlights_sql_with_the_syntax_tokens(cx: &mut TestAppContext) {
+        use crate::sql_editor::Highlight;
+        use gpui_kit::base::input::HighlightStyleResolver as _;
+
+        start(cx);
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            cx.update(|cx| {
+                Theme::change(mode, None, cx);
+                let tokens = *cx.tokens();
+                let highlight = cx.theme().highlight_theme.clone();
+                let color_of = |kind: Highlight| {
+                    highlight
+                        .style(kind.name())
+                        .and_then(|style| style.color)
+                        .map(channels)
+                };
+                for (kind, token) in [
+                    (Highlight::Keyword, tokens.syntax_keyword),
+                    (Highlight::String, tokens.syntax_string),
+                    (Highlight::Number, tokens.syntax_number),
+                    (Highlight::Comment, tokens.syntax_comment),
+                    (Highlight::Operator, tokens.syntax_operator),
+                    (Highlight::Type, tokens.syntax_type),
+                    (Highlight::Parameter, tokens.syntax_function),
+                ] {
+                    assert_eq!(color_of(kind), Some(of(token)), "{kind:?} in {mode:?}");
+                }
+                let style = &highlight.style;
+                assert_eq!(style.editor_background.map(channels), Some(of(tokens.surface_pane)));
+                assert_eq!(style.editor_line_number.map(channels), Some(of(tokens.text_faint)));
+            });
+        }
     }
 
     #[gpui_kit::test]

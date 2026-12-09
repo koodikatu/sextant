@@ -22,6 +22,7 @@
 pub mod connect;
 mod error;
 pub mod introspect;
+pub mod lexer;
 mod operation;
 mod runtime;
 mod session;

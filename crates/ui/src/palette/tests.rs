@@ -226,15 +226,19 @@ async fn every_command_that_applies_is_listed_with_its_shortcut(cx: &mut TestApp
         crate::commands::commands(cx)
             .iter()
             .map(|command| command.name())
-            // Not handled yet: nothing would happen. The palette doesn't list itself, and the
-            // keymap file can only be opened once the app watches one.
+            // Not handled yet: nothing would happen. The palette doesn't list itself, the
+            // keymap file can only be opened once the app watches one, and editing commands
+            // (other than Copy, which applies everywhere) need an editor.
             .filter(|name| {
                 !matches!(
                     *name,
                     "workspace::NewConnection"
                         | "workspace::OpenCommandPalette"
                         | "sextant::OpenKeymapFile"
-                )
+                        | "sql_editor::Save"
+                        | "sql_editor::SaveAs"
+                        | "sql_editor::ToggleComment"
+                ) && (!name.starts_with("input::") || *name == "input::Copy")
             })
             .collect()
     });
