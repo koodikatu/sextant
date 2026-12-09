@@ -11,7 +11,7 @@ use crate::simple_query::SimpleQueryStream;
 #[cfg(feature = "runtime")]
 use crate::tls::MakeTlsConnect;
 use crate::tls::TlsConnect;
-use crate::types::{Oid, ToSql, Type};
+use crate::types::{Format, Oid, ToSql, Type};
 use crate::{
     CancelToken, CopyInSink, Error, Row, SimpleQueryMessage, Statement, ToStatement, Transaction,
     TransactionBuilder, copy_in, copy_out, prepare, query, simple_query, slice_iter,
@@ -428,6 +428,38 @@ impl Client {
     {
         let statement = statement.__convert().into_statement(&self.inner).await?;
         query::query(&self.inner, statement, params).await
+    }
+
+    /// Like [`query_raw`](Client::query_raw), but requests the result columns in the given wire
+    /// formats instead of all in binary.
+    ///
+    /// `result_formats` is passed to the server as the `Bind` message's result format codes: one
+    /// format per result column, a single format for all columns, or none, which requests text for
+    /// all columns.
+    ///
+    /// A value requested in [`Format::Text`] holds the type's text output, as `psql` shows it. This
+    /// is the only format for types without a binary output function, and the readable one for
+    /// types the caller can't decode. [`FromSql`](crate::types::FromSql) implementations generally
+    /// read the binary format, so read text values with one that accepts the raw bytes.
+    pub async fn query_raw_with_result_formats<T, P, I, F>(
+        &self,
+        statement: &T,
+        params: I,
+        result_formats: F,
+    ) -> Result<RowStream, Error>
+    where
+        T: ?Sized + ToStatement,
+        P: BorrowToSql,
+        I: IntoIterator<Item = P>,
+        I::IntoIter: ExactSizeIterator,
+        F: IntoIterator<Item = Format>,
+    {
+        let result_formats = result_formats
+            .into_iter()
+            .map(|format| format as i16)
+            .collect::<Vec<_>>();
+        let statement = statement.__convert().into_statement(&self.inner).await?;
+        query::query_with_result_formats(&self.inner, statement, params, &result_formats).await
     }
 
     /// Like `query`, but requires the types of query parameters to be explicitly specified.

@@ -30,10 +30,29 @@ where
     }
 }
 
+/// Result format codes that request every column in binary format: one code applies to all.
+const ALL_BINARY: &[i16] = &[1];
+
 pub async fn query<P, I>(
     client: &InnerClient,
     statement: Statement,
     params: I,
+) -> Result<RowStream, Error>
+where
+    P: BorrowToSql,
+    I: IntoIterator<Item = P>,
+    I::IntoIter: ExactSizeIterator,
+{
+    query_with_result_formats(client, statement, params, ALL_BINARY).await
+}
+
+/// Like `query`, with the result format codes of the `Bind` message: none (all text), one for
+/// every column, or one per column.
+pub async fn query_with_result_formats<P, I>(
+    client: &InnerClient,
+    statement: Statement,
+    params: I,
+    result_formats: &[i16],
 ) -> Result<RowStream, Error>
 where
     P: BorrowToSql,
@@ -47,9 +66,9 @@ where
             statement.name(),
             BorrowToSqlParamsDebug(params.as_slice()),
         );
-        encode(client, &statement, params)?
+        encode_with_result_formats(client, &statement, params, result_formats)?
     } else {
-        encode(client, &statement, params)?
+        encode_with_result_formats(client, &statement, params, result_formats)?
     };
     let responses = start(client, buf).await?;
     Ok(RowStream {
@@ -74,7 +93,7 @@ where
 
         client.with_buf(|buf| {
             frontend::parse("", query, param_oids, buf).map_err(Error::parse)?;
-            encode_bind_raw("", params, "", buf)?;
+            encode_bind_raw("", params, "", ALL_BINARY, buf)?;
             frontend::describe(b'S', "", buf).map_err(Error::encode)?;
             frontend::execute("", 0, buf).map_err(Error::encode)?;
             frontend::sync(buf);
@@ -135,7 +154,7 @@ where
 
         client.with_buf(|buf| {
             frontend::parse("", query, param_oids, buf).map_err(Error::parse)?;
-            encode_bind_raw("", params, "", buf)?;
+            encode_bind_raw("", params, "", ALL_BINARY, buf)?;
             frontend::describe(b'S', "", buf).map_err(Error::encode)?;
             frontend::execute("", 0, buf).map_err(Error::encode)?;
             frontend::sync(buf);
@@ -259,8 +278,22 @@ where
     I: IntoIterator<Item = P>,
     I::IntoIter: ExactSizeIterator,
 {
+    encode_with_result_formats(client, statement, params, ALL_BINARY)
+}
+
+fn encode_with_result_formats<P, I>(
+    client: &InnerClient,
+    statement: &Statement,
+    params: I,
+    result_formats: &[i16],
+) -> Result<Bytes, Error>
+where
+    P: BorrowToSql,
+    I: IntoIterator<Item = P>,
+    I::IntoIter: ExactSizeIterator,
+{
     client.with_buf(|buf| {
-        encode_bind(statement, params, "", buf)?;
+        encode_bind_with_result_formats(statement, params, "", result_formats, buf)?;
         frontend::execute("", 0, buf).map_err(Error::encode)?;
         frontend::sync(buf);
         Ok(buf.split().freeze())
@@ -278,6 +311,21 @@ where
     I: IntoIterator<Item = P>,
     I::IntoIter: ExactSizeIterator,
 {
+    encode_bind_with_result_formats(statement, params, portal, ALL_BINARY, buf)
+}
+
+fn encode_bind_with_result_formats<P, I>(
+    statement: &Statement,
+    params: I,
+    portal: &str,
+    result_formats: &[i16],
+    buf: &mut BytesMut,
+) -> Result<(), Error>
+where
+    P: BorrowToSql,
+    I: IntoIterator<Item = P>,
+    I::IntoIter: ExactSizeIterator,
+{
     let params = params.into_iter();
     if params.len() != statement.params().len() {
         return Err(Error::parameters(params.len(), statement.params().len()));
@@ -287,6 +335,7 @@ where
         statement.name(),
         params.zip(statement.params().iter().cloned()),
         portal,
+        result_formats,
         buf,
     )
 }
@@ -295,6 +344,7 @@ fn encode_bind_raw<P, I>(
     statement_name: &str,
     params: I,
     portal: &str,
+    result_formats: &[i16],
     buf: &mut BytesMut,
 ) -> Result<(), Error>
 where
@@ -321,7 +371,7 @@ where
                 Err(e)
             }
         },
-        Some(1),
+        result_formats.iter().copied(),
         buf,
     );
     match r {
