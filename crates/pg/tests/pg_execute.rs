@@ -12,10 +12,6 @@ use sextant_pg::{Connection, Event, Execution, Failure, Outcome, QueryError, Run
 /// that it is far below the statement's 60 seconds.
 const PROMPTLY: Duration = Duration::from_secs(10);
 
-/// How long the first rows of a huge result may take: "a fraction of a second". They take a few
-/// milliseconds; the margin is for loaded CI machines and coverage builds.
-const FIRST_ROWS_WITHIN: Duration = Duration::from_secs(1);
-
 /// The engine's largest batch, unless a script asks for another size.
 const BATCH_ROWS: usize = sextant_pg::sql::DEFAULT_BATCH_ROWS;
 
@@ -132,6 +128,17 @@ async fn wait_for(admin: &tokio_postgres::Client, pid: i32, wait_event: &str) ->
         tokio::task::yield_now().await;
     }
     Err(format!("server process {pid} never waited on {wait_event}").into())
+}
+
+/// Whether the server process `pid` is still running a statement, rather than idle after it.
+async fn is_active(admin: &tokio_postgres::Client, pid: i32) -> TestResult<bool> {
+    Ok(admin
+        .query_one(
+            "SELECT count(*) > 0 FROM pg_stat_activity WHERE pid = $1 AND state = 'active'",
+            &[&pid],
+        )
+        .await?
+        .get(0))
 }
 
 /// Reads events until `stop` matches one, and returns them all.
@@ -307,24 +314,29 @@ async fn a_huge_result_streams_at_once_and_waits_for_the_reader() {
     let (_runtime, connection) = connect(&db).await.unwrap();
     let pid = backend_pid(connection.user()).await.unwrap();
 
-    let started = Instant::now();
     // `generate_series` in the select list produces rows one at a time; in `FROM` the server
-    // would build all of them before sending the first.
-    let mut execution = connection.user().execute(Script::new(
-        "SELECT g, repeat('x', 100) FROM (SELECT generate_series(1, 10000000) AS g) AS s",
-    ));
+    // would build all of them before sending the first. The whole result is about a gigabyte:
+    // far more than the socket and the engine's channels hold, so the server cannot finish it
+    // before the reader has taken most of it.
+    const TOTAL: usize = 10_000_000;
+    let mut execution = connection.user().execute(Script::new(format!(
+        "SELECT g, repeat('x', 100) FROM (SELECT generate_series(1, {TOTAL}) AS g) AS s"
+    )));
     let first = until(&mut execution, |e| matches!(e, Event::Rows { .. }))
         .await
         .unwrap();
-    let first_rows = started.elapsed();
-    assert!(
-        first_rows < FIRST_ROWS_WITHIN,
-        "first rows after {first_rows:?}"
-    );
     let Some(Event::Rows { rows, .. }) = first.last() else {
         panic!("{first:?}");
     };
     assert_eq!(rows[0][0], Value::Int4(1));
+    assert!(rows.len() <= BATCH_ROWS, "{} rows", rows.len());
+    // The first rows are here while the server is still producing the result. Nothing here
+    // depends on how fast the machine is: had the engine held the rows back until the result
+    // was complete, the server would be idle by now.
+    assert!(
+        is_active(&admin, pid).await.unwrap(),
+        "the server finished the result before the first rows arrived"
+    );
 
     // Nobody reads: the server must end up waiting for room to send, rather than the rows
     // piling up in memory.
