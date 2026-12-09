@@ -53,7 +53,27 @@ if [ "$(jq 'length' <<<"$others")" -eq 0 ]; then
   failed=1
 fi
 
-bad_jobs=$(jq -r '.[] | select(.conclusion != "success")
+# A job that GitHub cancelled because no runner ever picked it up (it has no runner and no steps)
+# is a capacity problem, not a test result. It still fails the gate, because nothing was built or
+# tested there, but the message says so and what to do next (see scripts/ci-retry.sh).
+jq_defs='def not_acquired: .status == "completed" and .conclusion == "cancelled"
+  and (.runner_name // "") == "" and ((.steps // []) | length) == 0;'
+if [ "${GITHUB_EVENT_NAME:-}" = "merge_group" ]; then
+  next_step="The merge queue removes the PR: add it to the queue again."
+else
+  next_step="CI retry re-runs it automatically, at most twice; after that, use \"Re-run failed jobs\"."
+fi
+starved=$(jq -r "$jq_defs"' .[] | select(not_acquired) | .name' <<<"$others")
+if [ -n "$starved" ]; then
+  while IFS= read -r name; do
+    echo "::error::job never got a runner: $name. GitHub had no free runner for it, so nothing" \
+      "was built or tested there. $next_step See \"When a job never gets a runner\" in" \
+      "CONTRIBUTING.md."
+  done <<<"$starved"
+  failed=1
+fi
+
+bad_jobs=$(jq -r "$jq_defs"' .[] | select(.conclusion != "success" and (not_acquired | not))
   | "\(.name): \(if .status == "completed" then .conclusion else .status end)"' <<<"$others")
 if [ -n "$bad_jobs" ]; then
   while IFS= read -r line; do
