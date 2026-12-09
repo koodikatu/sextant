@@ -7470,6 +7470,8 @@ dependencies = [
 name = "sextant-core"
 version = "0.1.0"
 dependencies = [
+ "criterion",
+ "insta",
  "jiff 1.1.0",
  "proptest",
  "ryu",
@@ -7523,18 +7525,24 @@ dependencies = [
 name = "sextant-ui"
 version = "0.1.0"
 dependencies = [
+ "criterion",
  "fluent-bundle",
  "fluent-langneg",
  "fluent-syntax",
+ "futures-util",
  "gpui-kit",
+ "insta",
  "proptest",
+ "serde_json",
  "sextant-core",
  "sextant-pg",
  "sextant-store",
  "skrifa 0.44.0",
  "sys-locale",
  "tempfile",
+ "tokio",
  "tracing",
+ "tracing-subscriber",
  "unic-langid",
 ]
 
