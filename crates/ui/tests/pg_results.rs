@@ -139,7 +139,8 @@ async fn a_huge_result_pauses_at_the_fetch_limit_and_fetches_more_on_request(
     cx: &mut TestAppContext,
 ) {
     let ws = Harness::open(cx).await;
-    ws.panel.update(cx, |panel, _| panel.set_fetch_limit(2500));
+    // The fetch limit setting applies to queries started after it changes.
+    cx.update(|cx| sextant_ui::settings::update(cx, |settings| settings.fetch_limit = 2500));
     // Small batches: the limit falls inside one, and the rest of it is held back.
     cx.update(|cx| sextant_ui::settings::update(cx, |settings| settings.fetch_size = 300));
     // Far more rows than the limit: streaming them all would take minutes. In the select list,

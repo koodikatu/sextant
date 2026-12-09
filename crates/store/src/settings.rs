@@ -61,6 +61,10 @@ pub const EDITOR_FONT_SIZE_RANGE: RangeInclusive<u32> = 6..=72;
 pub const DEFAULT_FETCH_SIZE: u32 = 1000;
 /// The numbers of rows that can be fetched at a time.
 pub const FETCH_SIZE_RANGE: RangeInclusive<u32> = 1..=100_000;
+/// The default number of rows a result holds before fetching pauses.
+pub const DEFAULT_FETCH_LIMIT: u32 = 100_000;
+/// The numbers of rows a result can hold before fetching pauses.
+pub const FETCH_LIMIT_RANGE: RangeInclusive<u32> = 1_000..=10_000_000;
 /// The default number of statements the query history keeps.
 pub const DEFAULT_HISTORY_MAX_ENTRIES: u32 = 50_000;
 /// The numbers of statements the query history can keep.
@@ -89,6 +93,8 @@ pub enum SettingKey {
     EditorFontSize,
     /// [`Settings::fetch_size`].
     FetchSize,
+    /// [`Settings::fetch_limit`].
+    FetchLimit,
     /// [`Settings::confirm_destructive_statements`].
     ConfirmDestructiveStatements,
     /// [`Settings::history_max_entries`].
@@ -103,10 +109,11 @@ pub enum SettingKey {
 
 impl SettingKey {
     /// Every setting, in the order of the file and the interface.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Theme,
         Self::EditorFontSize,
         Self::FetchSize,
+        Self::FetchLimit,
         Self::ConfirmDestructiveStatements,
         Self::HistoryMaxEntries,
         Self::HistoryMaxAgeDays,
@@ -119,7 +126,7 @@ impl SettingKey {
         match self {
             Self::Theme => "appearance",
             Self::EditorFontSize => "editor",
-            Self::FetchSize => "results",
+            Self::FetchSize | Self::FetchLimit => "results",
             Self::ConfirmDestructiveStatements => "safety",
             Self::HistoryMaxEntries | Self::HistoryMaxAgeDays => "history",
             Self::SidebarWidth | Self::ResultsHeight => "layout",
@@ -132,6 +139,7 @@ impl SettingKey {
             Self::Theme => "theme",
             Self::EditorFontSize => "font_size",
             Self::FetchSize => "fetch_size",
+            Self::FetchLimit => "fetch_limit",
             Self::ConfirmDestructiveStatements => "confirm_destructive_statements",
             Self::HistoryMaxEntries => "max_entries",
             Self::HistoryMaxAgeDays => "max_age_days",
@@ -151,6 +159,7 @@ impl SettingKey {
             Self::Theme => SettingKind::Theme,
             Self::EditorFontSize => SettingKind::Number(EDITOR_FONT_SIZE_RANGE),
             Self::FetchSize => SettingKind::Number(FETCH_SIZE_RANGE),
+            Self::FetchLimit => SettingKind::Number(FETCH_LIMIT_RANGE),
             Self::ConfirmDestructiveStatements => SettingKind::Switch,
             Self::HistoryMaxEntries => SettingKind::Number(HISTORY_MAX_ENTRIES_RANGE),
             Self::HistoryMaxAgeDays => SettingKind::Number(HISTORY_MAX_AGE_DAYS_RANGE),
@@ -208,6 +217,9 @@ pub struct Settings {
     /// How many rows are fetched from the server at a time while results stream in, within
     /// [`FETCH_SIZE_RANGE`].
     pub fetch_size: u32,
+    /// How many rows a result holds before fetching pauses, and how many more each "fetch more"
+    /// adds, within [`FETCH_LIMIT_RANGE`].
+    pub fetch_limit: u32,
     /// Whether destructive statements (`DROP`, `TRUNCATE`, `UPDATE` or `DELETE` without `WHERE`)
     /// need confirmation on protected connections.
     pub confirm_destructive_statements: bool,
@@ -229,6 +241,7 @@ impl Default for Settings {
             theme: ThemePreference::System,
             editor_font_size: DEFAULT_EDITOR_FONT_SIZE,
             fetch_size: DEFAULT_FETCH_SIZE,
+            fetch_limit: DEFAULT_FETCH_LIMIT,
             confirm_destructive_statements: true,
             history_max_entries: DEFAULT_HISTORY_MAX_ENTRIES,
             history_max_age_days: DEFAULT_HISTORY_MAX_AGE_DAYS,
@@ -245,6 +258,7 @@ impl Settings {
             SettingKey::Theme => SettingValue::Theme(self.theme),
             SettingKey::EditorFontSize => SettingValue::Number(self.editor_font_size),
             SettingKey::FetchSize => SettingValue::Number(self.fetch_size),
+            SettingKey::FetchLimit => SettingValue::Number(self.fetch_limit),
             SettingKey::ConfirmDestructiveStatements => {
                 SettingValue::Switch(self.confirm_destructive_statements)
             }
@@ -274,6 +288,7 @@ impl Settings {
                 match key {
                     SettingKey::EditorFontSize => self.editor_font_size = number,
                     SettingKey::FetchSize => self.fetch_size = number,
+                    SettingKey::FetchLimit => self.fetch_limit = number,
                     SettingKey::HistoryMaxEntries => self.history_max_entries = number,
                     SettingKey::HistoryMaxAgeDays => self.history_max_age_days = number,
                     SettingKey::SidebarWidth => self.sidebar_width = number,

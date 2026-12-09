@@ -30,7 +30,7 @@ mod viewer;
 use gpui_kit::{App, actions};
 
 pub use grid::ResultGrid;
-pub use panel::{DEFAULT_FETCH_LIMIT, ResultsPanel, with_fetch_size};
+pub use panel::{ResultsPanel, with_fetch_size};
 pub use selection::{Cell, Motion, Selection, SelectionKind};
 pub use set::{
     ApplyFailure, CopyJob, FetchState, MAX_ROWS, OrderDone, OrderJob, ResultSet, StagedCell,

@@ -499,6 +499,88 @@ async fn fetching_pauses_at_the_limit_until_more_rows_are_fetched(cx: &mut TestA
     assert_eq!(ws.fetched(cx), 9);
 }
 
+/// Sends `rows` more rows of the people result, in batches of 500, starting after row `after`.
+fn send_people(script: &Script, after: i32, rows: i32) {
+    for first in (after + 1..=after + rows).step_by(500) {
+        script.send(Event::Rows {
+            statement: 0,
+            rows: people(first, 500.min(after + rows + 1 - first)),
+        });
+    }
+}
+
+#[gpui_kit::test]
+async fn a_query_started_after_the_fetch_limit_setting_changes_pauses_at_the_new_limit(
+    cx: &mut TestAppContext,
+) {
+    let ws = Harness::open(cx).await;
+    let limit = |cx: &mut TestAppContext| ws.panel(cx, |panel, cx| panel.fetch_limit(cx));
+    assert_eq!(limit(cx), 100_000, "the default");
+    assert_eq!(ws.panel(cx, |panel, _| panel.running_fetch_limit()), None);
+
+    cx.update(|cx| crate::settings::update(cx, |settings| settings.fetch_limit = 1_000));
+    assert_eq!(limit(cx), 1_000);
+    let first = ws.stream_people(cx, 500);
+    send_people(&first, 500, 3_000);
+    ws.render(cx);
+    assert_eq!(ws.fetched(cx), 1_000);
+    assert!(ws.panel(cx, |panel, _| panel.is_paused()));
+    assert_eq!(
+        ws.panel(cx, |panel, _| panel.running_fetch_limit()),
+        Some(1_000)
+    );
+
+    // A query already running keeps its limit: "fetch more" adds the limit it started with.
+    cx.update(|cx| crate::settings::update(cx, |settings| settings.fetch_limit = 2_000));
+    assert_eq!(limit(cx), 2_000, "for the next query");
+    ws.press(cx, "alt-m");
+    assert_eq!(ws.fetched(cx), 2_000);
+    assert!(ws.panel(cx, |panel, _| panel.is_paused()));
+    assert_eq!(
+        ws.panel(cx, |panel, _| panel.running_fetch_limit()),
+        Some(1_000)
+    );
+
+    // The next query pauses at the new limit, and fetches as many again on request.
+    let second = ws.stream_people(cx, 500);
+    assert!(first.canceled(), "showing a new query cancels the old one");
+    send_people(&second, 500, 4_500);
+    ws.render(cx);
+    assert_eq!(ws.fetched(cx), 2_000);
+    assert!(ws.panel(cx, |panel, _| panel.is_paused()));
+    assert_eq!(
+        ws.panel(cx, |panel, _| panel.running_fetch_limit()),
+        Some(2_000)
+    );
+    ws.press(cx, "alt-m");
+    assert_eq!(ws.fetched(cx), 4_000);
+    ws.press(cx, "alt-m");
+    assert_eq!(ws.fetched(cx), 5_000);
+    assert!(!ws.panel(cx, |panel, _| panel.is_paused()));
+    ws.finish(cx, &second, 5_000);
+    assert_eq!(ws.fetched(cx), 5_000);
+}
+
+#[gpui_kit::test]
+async fn a_fetch_limit_set_on_the_panel_takes_the_place_of_the_setting(cx: &mut TestAppContext) {
+    let ws = Harness::open(cx).await;
+    cx.update(|cx| crate::settings::update(cx, |settings| settings.fetch_limit = 1_000));
+    ws.panel.update(cx, |panel, _| panel.set_fetch_limit(0));
+    assert_eq!(
+        ws.panel(cx, |panel, cx| panel.fetch_limit(cx)),
+        1,
+        "at least one row"
+    );
+    ws.panel.update(cx, |panel, _| panel.set_fetch_limit(3));
+    cx.update(|cx| crate::settings::update(cx, |settings| settings.fetch_limit = 5_000));
+    let _script = ws.stream_people(cx, 10);
+    assert_eq!(ws.fetched(cx), 3);
+    assert_eq!(
+        ws.panel(cx, |panel, _| panel.running_fetch_limit()),
+        Some(3)
+    );
+}
+
 #[gpui_kit::test]
 async fn escape_cancels_the_running_query_and_keeps_the_rows(cx: &mut TestAppContext) {
     let ws = Harness::open(cx).await;
