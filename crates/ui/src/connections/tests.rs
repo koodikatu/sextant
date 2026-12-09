@@ -356,6 +356,7 @@ async fn the_environment_and_read_only_mark_a_connection_everywhere(cx: &mut Tes
     assert!(app.shows(cx, "connection-production-warning"));
     app.click(cx, "connection-read-only");
     app.click(cx, "connection-save-password");
+    app.click(cx, "connection-keep-history");
     app.click(cx, "connection-save");
 
     let profiles = app.profiles(cx);
@@ -365,6 +366,10 @@ async fn the_environment_and_read_only_mark_a_connection_everywhere(cx: &mut Tes
     assert_eq!(saved.environment, Some(Environment::Production));
     assert!(saved.read_only);
     assert!(!saved.save_password);
+    assert!(
+        !saved.keep_history,
+        "the switch turns the query history off"
+    );
 
     // The list row carries the tags.
     let row = format!("connection-{id}");
