@@ -352,7 +352,7 @@ impl ResultsPanel {
             let done = cx
                 .background_spawn(async move { job.run(&time_zone) })
                 .await;
-            let _ = table.update(cx, |table, cx| {
+            table.update(cx, |table, cx| {
                 table.delegate_mut().set_mut().finish_order(done);
                 cx.notify();
             });

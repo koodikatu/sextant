@@ -62,7 +62,7 @@ fn events() -> Vec<Event> {
                     Value::Int8(id as i64),
                     Value::Text(format!("customer {id}")),
                     Value::Float8(id as f64 / 3.0),
-                    if id % 4 == 0 {
+                    if id.is_multiple_of(4) {
                         Value::Null
                     } else {
                         Value::Text("a note".into())
@@ -77,10 +77,9 @@ fn events() -> Vec<Event> {
 }
 
 fn frame(c: &mut Criterion) {
-    let cx = TestAppContext::single();
-    let mut cx = cx;
+    let mut cx = TestAppContext::single();
     cx.update(sextant_ui::init);
-    let window = cx.add_window(|window, cx| ResultsPanel::new(window, cx));
+    let window = cx.add_window(ResultsPanel::new);
     let panel = window.root(&mut cx).unwrap();
     window
         .update(&mut cx, |panel, window, cx| {

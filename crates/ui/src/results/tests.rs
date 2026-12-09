@@ -298,7 +298,7 @@ async fn the_panel_says_where_results_will_show_before_a_query_runs(cx: &mut Tes
     assert_eq!(ws.focused(cx), Some(Area::Results));
     // Nothing to cancel: escape goes on to whatever else handles it, without effect here.
     ws.press(cx, "escape");
-    assert_eq!(ws.panel(cx, |panel, _| panel.is_running()), false);
+    assert!(!ws.panel(cx, |panel, _| panel.is_running()));
 }
 
 #[gpui_kit::test]

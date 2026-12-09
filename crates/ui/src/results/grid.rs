@@ -167,7 +167,7 @@ impl ResultGrid {
         let text = single_line(rendered.text);
         Some(match rendered.byte_len {
             Some(bytes) => (
-                crate::t!(cx, "results-cell-bytes", value = text, bytes = bytes).into(),
+                crate::t!(cx, "results-cell-bytes", value = text, bytes = bytes),
                 false,
             ),
             None => (text.into(), false),

@@ -48,13 +48,13 @@ fn row(id: usize) -> Row {
         Value::Int8(id as i64),
         Value::Text(format!("customer {key:07}")),
         Value::Float8(key as f64 / 7.0),
-        Value::Bool(id % 2 == 0),
-        if id % 5 == 0 {
+        Value::Bool(id.is_multiple_of(2)),
+        if id.is_multiple_of(5) {
             Value::Null
         } else {
             Value::Text("a longer note that runs past the width of its column ".repeat(3))
         },
-        if id % 3 == 0 {
+        if id.is_multiple_of(3) {
             Value::Null
         } else {
             Value::Int4((key % 1000) as i32)

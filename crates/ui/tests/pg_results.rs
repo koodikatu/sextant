@@ -2,6 +2,9 @@
 //! pauses at the fetch limit with the server waiting, more rows are fetched on request, and a
 //! cancel stops the query. Runs against every supported major version.
 
+// The harness's helpers aren't tests themselves, but a failure in them is a test failure.
+#![allow(clippy::unwrap_used)]
+
 use futures_util::StreamExt as _;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AnyWindowHandle, App, AppContext as _, Entity, TestAppContext};
