@@ -166,6 +166,24 @@ impl Introspector {
         )
     }
 
+    /// The schemas the user's own sessions search for unqualified names, in order: the
+    /// `search_path` that the role's or the database's settings, or the server's
+    /// configuration, give a new session, with `$user` replaced by the user's name. Schemas that
+    /// don't exist are listed too. `pg_catalog` is only listed where the setting puts it,
+    /// although PostgreSQL searches it first otherwise.
+    pub fn search_path(&self) -> Operation<Vec<String>, QueryError> {
+        let catalog = self.catalog.clone();
+        self.session.run(move |client| async move {
+            let rows = fetch(&client, &catalog, Query::SearchPath, &Args::None).await?;
+            let row = rows
+                .first()
+                .ok_or_else(|| LoadError::Unexpected("no search_path setting".into()))?;
+            let setting: String = row.try_get(0)?;
+            let user: String = row.try_get(1)?;
+            Ok::<_, LoadError>(crate::complete::parse_search_path(&setting, &user))
+        })
+    }
+
     /// The columns of a table, view, materialized view or composite type, in order. Empty if
     /// the relation does not exist (any more).
     pub fn columns(&self, relation: Oid) -> Operation<Vec<Column>, QueryError> {

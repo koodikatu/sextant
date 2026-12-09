@@ -343,6 +343,11 @@ command-add-cursor-above = Add cursor above
 command-add-cursor-below = Add cursor below
 command-indent = Indent
 command-outdent = Outdent
+# Opens the autocomplete list at the cursor, without typing anything.
+command-show-completions = Show suggestions
+# Loads the schema that autocomplete suggests tables, columns and functions from again, after
+# the database changed.
+command-refresh-completions = Refresh autocomplete
 # Runs the selected SQL, or the statement the cursor is on when nothing is selected.
 command-run-statement = Run statement
 # Runs every statement of the editor's script, one after another.
@@ -512,6 +517,24 @@ run-error-statement = { $total ->
 # Variables:
 #   $place (String) - where the error was, such as "Line 3, column 8".
 run-error-changed = { $place }, before the script was edited
+
+## Autocomplete: what each suggestion is, shown next to its name in the list
+
+completion-kind-keyword = keyword
+completion-kind-schema = schema
+completion-kind-table = table
+completion-kind-foreign-table = foreign table
+completion-kind-view = view
+completion-kind-materialized-view = materialized view
+# A query named in the statement's WITH clause (a common table expression).
+completion-kind-cte = WITH query
+# A table's alias, or a table's name, to qualify a column with: "o" in "FROM orders o".
+completion-kind-alias = alias
+completion-kind-column = column
+completion-kind-function = function
+completion-kind-aggregate = aggregate
+completion-kind-window-function = window function
+completion-kind-procedure = procedure
 
 ## Status bar: the line at the bottom of the window that shows the active tab's connection
 

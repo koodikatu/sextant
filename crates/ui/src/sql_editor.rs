@@ -13,13 +13,18 @@
 //! Each editor works on one saved connection, chosen with [`ChooseConnection`]. It runs the
 //! statement at the cursor, the selection or the whole script there ([`running`]), shows the
 //! run's progress in its status line, and shows an error inline, marked in the text.
+//!
+//! Completion suggests key words, schemas, tables, columns and functions from that
+//! connection's schema ([`completion`]).
 
 mod comment;
+pub mod completion;
 mod highlight;
 pub mod picker;
 pub mod run;
 pub mod running;
 
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -27,9 +32,9 @@ use std::sync::{Arc, Mutex};
 
 use gpui_kit::base::input::language_config::LanguageConfig;
 use gpui_kit::base::input::{
-    AddCursorAbove, AddCursorBelow, AutoClosingPair, BracketPair, Copy, Cut, EditorState, Indent,
-    InputEvent, Outdent, Paste, Redo, Replace, Rope, Search, SelectAll, SyntaxContext, Undo,
-    set_language_config,
+    AddCursorAbove, AddCursorBelow, AutoClosingPair, BracketPair, Copy, Cut, EditorState, Enter,
+    Indent, IndentInline, InputEvent, Outdent, Paste, Redo, Replace, Rope, Search, SelectAll,
+    ShowCompletions, SyntaxContext, Undo, set_language_config,
 };
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -79,6 +84,9 @@ actions!(
         /// Comment out the lines the selections touch, or uncomment them when they all are
         /// comments.
         ToggleComment,
+        /// Load the schema that autocompletion suggests from again, from the editor's
+        /// connection.
+        RefreshCompletions,
         /// Run the selected text, or the statement at the cursor when nothing is selected.
         RunStatement,
         /// Run every statement of the script.
@@ -135,6 +143,14 @@ pub(crate) fn init(cx: &mut App) {
                 crate::t!(cx, "command-toggle-comment")
             }))
             .default_keys(&["secondary-/"]),
+            editor(CommandSpec::new(ShowCompletions, |cx| {
+                crate::t!(cx, "command-show-completions")
+            }))
+            .default_keys(&["ctrl-space"]),
+            editor(CommandSpec::new(RefreshCompletions, |cx| {
+                crate::t!(cx, "command-refresh-completions")
+            }))
+            .default_keys(&["f5"]),
             editor(CommandSpec::new(RunStatement, |cx| {
                 crate::t!(cx, "command-run-statement")
             }))
@@ -203,6 +219,7 @@ pub(crate) fn init(cx: &mut App) {
             .default_keys(&["secondary-["]),
         ],
     );
+    completion::init(cx);
 }
 
 /// How many untitled editors have been opened, to number the next one.
@@ -263,6 +280,9 @@ pub struct SqlEditor {
     picker: Option<WeakEntity<ConnectionPicker>>,
     /// The workspace the editor is open in, whose results panel shows what its scripts return.
     workspace: Option<WeakEntity<Workspace>>,
+    /// The editor's connection, for the completion provider, which can't read the editor while
+    /// it updates.
+    completion_connection: Rc<RefCell<Option<ProfileId>>>,
     _changes: Subscription,
     _settings: Subscription,
     _connections: Subscription,
@@ -296,9 +316,15 @@ impl SqlEditor {
     ) -> Self {
         let encoding = script.encoding();
         let text = script.into_text();
+        let completion_connection = Rc::new(RefCell::new(None));
+        let provider = completion::SqlCompletions::new(completion_connection.clone());
         let editor = cx.new(|cx| {
             let mut state = EditorState::new(window, cx).language(LANGUAGE);
             state.set_highlighter_factory(Rc::new(|_| Some(Box::new(SqlHighlighter::new()))), cx);
+            let lsp = state.lsp_mut();
+            lsp.completion_provider = Some(Rc::new(provider));
+            lsp.set_completion_highlighter(Rc::new(completion::matched_ranges));
+            lsp.completion_menu.max_width = scale::SIZE_COMPLETION_MENU;
             state.set_value(text, window, cx);
             state
         });
@@ -326,7 +352,7 @@ impl SqlEditor {
                     && !manager.read(cx).is_loading()
                     && manager.read(cx).profile(id).is_none()
                 {
-                    this.connection = None;
+                    this.assign_connection(None, cx);
                 }
                 this.resume_pending(window, cx);
                 cx.notify();
@@ -342,6 +368,7 @@ impl SqlEditor {
             saves: Arc::default(),
             font_size: font_size(cx),
             connection: None,
+            completion_connection,
             executor: Rc::new(ManagerExecutor),
             runs: running::Runs::default(),
             picker: None,
@@ -360,10 +387,20 @@ impl SqlEditor {
     /// Makes the script run on the saved connection `connection`, or on none.
     pub fn set_connection(&mut self, connection: Option<ProfileId>, cx: &mut Context<Self>) {
         if self.connection != connection {
-            self.connection = connection;
+            self.assign_connection(connection, cx);
             self.runs.notice = None;
             cx.notify();
         }
+    }
+
+    /// Sets the connection, and the one completion suggests from. Completion starts loading
+    /// that connection's schema if it is open.
+    fn assign_connection(&mut self, connection: Option<ProfileId>, cx: &mut Context<Self>) {
+        if let Some(id) = &connection {
+            completion::schema_cache(id, cx);
+        }
+        self.connection.clone_from(&connection);
+        *self.completion_connection.borrow_mut() = connection;
     }
 
     /// Makes the editor run its scripts through `executor`, such as a scripted one in tests.
@@ -390,6 +427,33 @@ impl SqlEditor {
     /// The editing state: the text, the selections and the undo history.
     pub fn editor(&self) -> &Entity<EditorState> {
         &self.editor
+    }
+
+    /// Loads the schema that completion suggests from again, from the editor's connection.
+    pub fn refresh_completions(&mut self, cx: &mut Context<Self>) {
+        if let Some(id) = &self.connection {
+            completion::schema_cache(id, cx).update(cx, |cache, cx| cache.refresh(cx));
+        }
+    }
+
+    /// Whether the completion popup is open.
+    pub fn is_completing(&self, cx: &App) -> bool {
+        self.editor.read(cx).completion_menu_state().open
+    }
+
+    /// Accepts the suggestion selected in the completion popup; false if it isn't open.
+    fn accept_completion(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !self.is_completing(cx) {
+            return false;
+        }
+        let accept = Box::new(Enter {
+            secondary: false,
+            shift: false,
+        });
+        self.editor.update(cx, |state, cx| {
+            state.route_overlay_action(accept, window, cx);
+        });
+        true
     }
 
     /// The script's text.
@@ -579,6 +643,21 @@ impl Render for SqlEditor {
             }))
             .on_action(cx.listener(|this, _: &ToggleComment, window, cx| {
                 this.toggle_comment(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &RefreshCompletions, _, cx| {
+                this.refresh_completions(cx);
+            }))
+            // While the completion popup is open, Enter and Tab accept the suggestion. The popup
+            // would let Enter go on to the text as a line break; this stops it.
+            .capture_action(cx.listener(|this, action: &Enter, window, cx| {
+                if !action.secondary && this.accept_completion(window, cx) {
+                    cx.stop_propagation();
+                }
+            }))
+            .capture_action(cx.listener(|this, _: &IndentInline, window, cx| {
+                if this.accept_completion(window, cx) {
+                    cx.stop_propagation();
+                }
             }))
             .child(
                 div().flex_1().min_h_0().child(
@@ -891,7 +970,7 @@ pub(crate) fn new_editor(
     let opener = cx.weak_entity();
     let editor = cx.new(|cx| {
         let mut editor = SqlEditor::new(window, cx);
-        editor.connection = connection;
+        editor.assign_connection(connection, cx);
         editor.workspace = Some(opener);
         editor
     });
@@ -949,7 +1028,7 @@ pub fn open_file(path: PathBuf, window: &mut Window, cx: &mut Context<Workspace>
                         let opener = cx.weak_entity();
                         let editor = cx.new(|cx| {
                             let mut editor = SqlEditor::for_file(file, script, window, cx);
-                            editor.connection = connection;
+                            editor.assign_connection(connection, cx);
                             editor.workspace = Some(opener);
                             editor
                         });

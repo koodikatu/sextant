@@ -36,6 +36,7 @@
 //! # }
 //! ```
 
+pub mod complete;
 pub mod connect;
 pub mod ddl;
 mod error;

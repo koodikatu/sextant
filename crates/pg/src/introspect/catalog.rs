@@ -42,6 +42,8 @@ pub(crate) enum Query {
     Indexes,
     /// The constraints of a table: `$1` table OID.
     Constraints,
+    /// The `search_path` a new session of the user gets, and the user's name. No parameters.
+    SearchPath,
     /// The keywords an identifier must be quoted for. No parameters.
     Keywords,
     /// For DDL: what kind of relation `$1` is, its name, options, comment and definition.
@@ -59,7 +61,7 @@ pub(crate) enum Query {
 impl Query {
     /// Every query, for tests.
     #[cfg(test)]
-    pub(crate) const ALL: [Query; 17] = [
+    pub(crate) const ALL: [Query; 18] = [
         Query::Databases,
         Query::Schemas,
         Query::Tables,
@@ -71,6 +73,7 @@ impl Query {
         Query::Columns,
         Query::Indexes,
         Query::Constraints,
+        Query::SearchPath,
         Query::Keywords,
         Query::DdlRelation,
         Query::DdlColumns,
@@ -139,6 +142,7 @@ impl Catalog {
             Query::Columns => COLUMNS.to_owned(),
             Query::Indexes => INDEXES.replace("{nulls_not_distinct}", nulls_not_distinct),
             Query::Constraints => CONSTRAINTS.replace("{enforced}", enforced),
+            Query::SearchPath => SEARCH_PATH.to_owned(),
             Query::Keywords => KEYWORDS.to_owned(),
             Query::DdlRelation => DDL_RELATION.to_owned(),
             Query::DdlColumns => {
@@ -155,6 +159,14 @@ impl Catalog {
         }
     }
 }
+
+/// `reset_val` is the value the session started with, from the role's and the database's
+/// settings or the server's configuration: what the user's own sessions use, unaffected by the
+/// `SET` in [`PREPARE_SESSION`].
+const SEARCH_PATH: &str = "\
+SELECT reset_val, current_user::text
+FROM pg_settings
+WHERE name = 'search_path'";
 
 const DATABASES: &str = "\
 SELECT d.oid, d.datname::text, pg_get_userbyid(d.datdba)::text,
