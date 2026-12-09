@@ -25,6 +25,7 @@ fluent-syntax.workspace = true
 futures-util.workspace = true
 proptest.workspace = true
 sextant-pg = { workspace = true, features = ["test-support"] }
+skrifa.workspace = true
 tempfile = "3"
 tokio = { workspace = true, features = ["rt", "net", "time"] }
 
