@@ -4,22 +4,22 @@
 
 pub mod i18n;
 pub mod theme;
+pub mod workspace;
 
 use gpui_kit::{
-    AnyWindowHandle, App, Bounds, Context, Entity, FocusHandle, KeyBinding, SharedString, Task,
-    TitlebarOptions, Window, WindowBounds, WindowOptions, actions, div, prelude::*, px, size,
+    AnyWindowHandle, App, AppContext as _, Bounds, Entity, KeyBinding, Task, TitlebarOptions,
+    WindowBounds, WindowOptions, actions, px, size,
 };
 use sextant_core::APP_NAME;
 
-use crate::theme::ActiveTokens as _;
+pub use crate::workspace::Workspace;
+use crate::workspace::main_window_title;
 
 actions!(
     sextant,
     [
         /// Quit the application.
-        Quit,
-        /// Close the active window.
-        CloseWindow
+        Quit
     ]
 );
 
@@ -29,64 +29,16 @@ pub fn init(cx: &mut App) {
     gpui_kit::init(cx);
     i18n::init(cx);
     theme::init(cx);
+    workspace::init(cx);
     cx.on_action(|_: &Quit, cx| cx.quit());
-    // gpui resolves `secondary-` only for bindings loaded at runtime, so the static defaults name
+    // gpui resolves `secondary-` only for bindings loaded at runtime, so the static default names
     // the platform's main modifier: Command on macOS, Control elsewhere.
-    let (quit, close_window) = if cfg!(target_os = "macos") {
-        ("cmd-q", "cmd-w")
+    let quit = if cfg!(target_os = "macos") {
+        "cmd-q"
     } else {
-        ("ctrl-q", "ctrl-w")
+        "ctrl-q"
     };
-    cx.bind_keys([
-        KeyBinding::new(quit, Quit, None),
-        KeyBinding::new(close_window, CloseWindow, None),
-    ]);
-}
-
-/// The root view of a Sextant window.
-pub struct RootView {
-    title: SharedString,
-    focus_handle: FocusHandle,
-}
-
-impl RootView {
-    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let focus_handle = cx.focus_handle();
-        focus_handle.focus(window, cx);
-        let title = main_window_title(cx);
-        window.set_window_title(&title);
-        Self {
-            title,
-            focus_handle,
-        }
-    }
-
-    /// The text shown in the window's title bar.
-    pub fn title(&self) -> &SharedString {
-        &self.title
-    }
-}
-
-impl Render for RootView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let tokens = cx.tokens();
-        div()
-            .track_focus(&self.focus_handle)
-            .on_action(|_: &CloseWindow, window, _| window.remove_window())
-            .size_full()
-            .flex()
-            .justify_center()
-            .items_center()
-            .bg(tokens.surface_canvas)
-            .text_color(tokens.text_primary)
-            .text_xl()
-            .child(self.title.clone())
-    }
-}
-
-/// The main window's title: the product name, through the message catalog.
-fn main_window_title(cx: &App) -> SharedString {
-    crate::t!(cx, "main-window-title", app = APP_NAME)
+    cx.bind_keys([KeyBinding::new(quit, Quit, None)]);
 }
 
 /// The options for the main window: titled with the app name and centered on screen.
@@ -108,17 +60,17 @@ pub fn main_window_options(cx: &App) -> WindowOptions {
 
 /// Opens the main window. Call [`init`] first.
 ///
-/// The window opens asynchronously: the task resolves to the window and its [`RootView`] once it
-/// is open. gpui-kit mounts the view inside its own root, which hosts dialogs, menus and
+/// The window opens asynchronously: the task resolves to the window and its [`Workspace`] once
+/// it is open. gpui-kit mounts the view inside its own root, which hosts dialogs, menus and
 /// notifications.
 pub fn open_main_window(
     cx: &mut App,
-) -> Task<gpui_kit::Result<(AnyWindowHandle, Entity<RootView>)>> {
+) -> Task<gpui_kit::Result<(AnyWindowHandle, Entity<Workspace>)>> {
     let options = main_window_options(cx);
     tracing::info!("opening the main window");
     gpui_kit::open_window(options, cx, |window, cx| {
         theme::follow_system(window, cx);
-        cx.new(|cx| RootView::new(window, cx))
+        cx.new(|cx| Workspace::new(window, cx))
     })
 }
 
@@ -127,7 +79,7 @@ mod tests {
     use super::*;
     use gpui_kit::{Keystroke, TestAppContext, VisualTestContext};
 
-    async fn open(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<RootView>) {
+    async fn open(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<Workspace>) {
         cx.update(init);
         cx.update(open_main_window).await.unwrap()
     }
@@ -156,7 +108,7 @@ mod tests {
         let (window, _) = open(cx).await;
         assert_eq!(cx.windows().len(), 1);
 
-        cx.simulate_keystrokes(window, "secondary-w");
+        cx.simulate_keystrokes(window, "secondary-shift-w");
         cx.run_until_parked();
 
         assert!(cx.windows().is_empty());

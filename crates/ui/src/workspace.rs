@@ -1,0 +1,1183 @@
+//! The workspace: the main window's fixed layout of a sidebar, tabs and a results panel, and
+//! where keyboard focus is.
+//!
+//! ```text
+//! ┌─────────┬──────────────────────────┐
+//! │         │ tab │ tab │ tab          │
+//! │ sidebar │                          │
+//! │         │ editor (active tab)      │
+//! │         ├──────────────────────────┤
+//! │         │ results                  │
+//! └─────────┴──────────────────────────┘
+//! ```
+//!
+//! [`Workspace`] owns the layout state: which panels are shown, their sizes, the open tabs and
+//! which area has focus. Every change goes through its methods, which the actions call; `render`
+//! only draws that state. Features plug their views in as tabs ([`TabItem`]).
+
+mod area;
+mod tabs;
+
+use gpui_kit::base::ObservedElement;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::kbd::Kbd;
+use gpui_kit::component::tab::{Tab, TabBar};
+use gpui_kit::component::{
+    IconName, ResizableState, Sizable as _, h_flex, h_resizable, resizable_panel, v_flex,
+    v_resizable,
+};
+use gpui_kit::{
+    Action, AnyElement, AnyView, App, AppContext as _, Context, Div, ElementId, Entity, EntityId,
+    FocusHandle, Focusable, KeyBinding, Pixels, Role, SharedString, Stateful, Subscription,
+    TestSupportExt as _, Window, actions, div, prelude::*,
+};
+use sextant_core::APP_NAME;
+
+pub use area::Area;
+pub use tabs::TabSet;
+
+use crate::theme::{ActiveTokens as _, scale};
+
+/// The key context of the workspace. Its bindings apply wherever focus is in the main window.
+pub const KEY_CONTEXT: &str = "Workspace";
+
+actions!(
+    workspace,
+    [
+        /// Move focus to the sidebar, showing it if it is hidden.
+        FocusSidebar,
+        /// Move focus to the active tab, or to the editor area when no tab is open.
+        FocusEditor,
+        /// Move focus to the results panel, showing it if it is hidden.
+        FocusResults,
+        /// Move focus to the next visible area: sidebar, editor, results.
+        FocusNextArea,
+        /// Move focus to the previous visible area.
+        FocusPreviousArea,
+        /// Activate the tab to the right of the active one, wrapping around.
+        NextTab,
+        /// Activate the tab to the left of the active one, wrapping around.
+        PreviousTab,
+        /// Close the active tab.
+        CloseTab,
+        /// Show or hide the sidebar.
+        ToggleSidebar,
+        /// Show or hide the results panel.
+        ToggleResults,
+        /// Close the main window.
+        CloseWindow,
+        /// Start creating a connection. Handled by the connection manager.
+        NewConnection,
+        /// Open the command palette. Handled by the command palette.
+        OpenCommandPalette,
+    ]
+);
+
+/// A binding with the platform's main modifier: Command on macOS, Control elsewhere. gpui resolves
+/// `secondary-` only for bindings loaded at runtime, so the static defaults name it.
+macro_rules! main_key {
+    ($keys:literal) => {
+        if cfg!(target_os = "macos") {
+            concat!("cmd-", $keys)
+        } else {
+            concat!("ctrl-", $keys)
+        }
+    };
+}
+
+/// Registers the workspace's default key bindings. Called by [`crate::init`].
+pub(crate) fn init(cx: &mut App) {
+    let context = Some(KEY_CONTEXT);
+    cx.bind_keys([
+        KeyBinding::new(main_key!("1"), FocusSidebar, context),
+        KeyBinding::new(main_key!("2"), FocusEditor, context),
+        KeyBinding::new(main_key!("3"), FocusResults, context),
+        KeyBinding::new("f6", FocusNextArea, context),
+        KeyBinding::new("shift-f6", FocusPreviousArea, context),
+        KeyBinding::new("ctrl-tab", NextTab, context),
+        KeyBinding::new("ctrl-pagedown", NextTab, context),
+        KeyBinding::new("ctrl-shift-tab", PreviousTab, context),
+        KeyBinding::new("ctrl-pageup", PreviousTab, context),
+        KeyBinding::new(main_key!("w"), CloseTab, context),
+        KeyBinding::new(main_key!("b"), ToggleSidebar, context),
+        KeyBinding::new(main_key!("j"), ToggleResults, context),
+        KeyBinding::new(main_key!("shift-w"), CloseWindow, context),
+    ]);
+}
+
+/// A view that can be opened as a tab: a SQL editor, a table's data, and so on.
+pub trait TabItem: Render + Focusable {
+    /// The text on the tab.
+    fn tab_title(&self, cx: &App) -> SharedString;
+}
+
+/// An open tab: its view, and how to read its title and focus handle without knowing its type.
+struct OpenTab {
+    id: EntityId,
+    view: AnyView,
+    title: Box<dyn Fn(&App) -> SharedString>,
+    focus_handle: Box<dyn Fn(&App) -> FocusHandle>,
+}
+
+/// The root view of the main window: sidebar, tabs and results panel.
+pub struct Workspace {
+    title: SharedString,
+    /// The whole window; focus falls back here only if every area is gone.
+    focus_handle: FocusHandle,
+    sidebar_focus: FocusHandle,
+    /// The editor area itself: focused when it shows the empty state.
+    editor_focus: FocusHandle,
+    results_focus: FocusHandle,
+    sidebar_visible: bool,
+    results_visible: bool,
+    tabs: TabSet<OpenTab>,
+    /// The split between the sidebar and the rest. Lives as long as the window, so a size the
+    /// user dragged survives hiding and showing the panel.
+    sidebar_split: Entity<ResizableState>,
+    /// The split between the editor and the results panel.
+    results_split: Entity<ResizableState>,
+    _focus_lost: Subscription,
+}
+
+impl Workspace {
+    /// A workspace with both panels shown, no tab open, and focus on the editor area.
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let title = main_window_title(cx);
+        window.set_window_title(&title);
+        let focus_lost = cx.on_focus_lost(window, |this, window, cx| {
+            // The focused element is gone (a closed tab, a hidden panel): keep focus visible by
+            // moving it to the closest area that is still drawn.
+            let target = window
+                .focus_lost_restore_target(cx)
+                .unwrap_or_else(|| this.editor_focus.clone());
+            target.focus(window, cx);
+        });
+        let this = Self {
+            title,
+            focus_handle: cx.focus_handle(),
+            sidebar_focus: cx.focus_handle(),
+            editor_focus: cx.focus_handle(),
+            results_focus: cx.focus_handle(),
+            sidebar_visible: true,
+            results_visible: true,
+            tabs: TabSet::new(),
+            sidebar_split: cx.new(|_| ResizableState::default()),
+            results_split: cx.new(|_| ResizableState::default()),
+            _focus_lost: focus_lost,
+        };
+        this.editor_focus.focus(window, cx);
+        this
+    }
+
+    /// The text shown in the window's title bar.
+    pub fn title(&self) -> &SharedString {
+        &self.title
+    }
+
+    /// Whether the sidebar is shown.
+    pub fn sidebar_visible(&self) -> bool {
+        self.sidebar_visible
+    }
+
+    /// Whether the results panel is shown.
+    pub fn results_visible(&self) -> bool {
+        self.results_visible
+    }
+
+    /// Whether `area` is shown. The editor always is.
+    pub fn is_visible(&self, area: Area) -> bool {
+        match area {
+            Area::Sidebar => self.sidebar_visible,
+            Area::Editor => true,
+            Area::Results => self.results_visible,
+        }
+    }
+
+    /// The number of open tabs.
+    pub fn tab_count(&self) -> usize {
+        self.tabs.len()
+    }
+
+    /// The titles of the open tabs, in order.
+    pub fn tab_titles(&self, cx: &App) -> Vec<SharedString> {
+        self.tabs.iter().map(|tab| (tab.title)(cx)).collect()
+    }
+
+    /// The index of the active tab, or `None` when no tab is open.
+    pub fn active_tab_index(&self) -> Option<usize> {
+        self.tabs.active_index()
+    }
+
+    /// The width the sidebar has, or had before it was hidden. `None` before the first layout.
+    pub fn sidebar_width(&self, cx: &App) -> Option<Pixels> {
+        self.sidebar_split.read(cx).sizes().first().copied()
+    }
+
+    /// The height the results panel has, or had before it was hidden. `None` before the first
+    /// layout.
+    pub fn results_height(&self, cx: &App) -> Option<Pixels> {
+        self.results_split.read(cx).sizes().get(1).copied()
+    }
+
+    /// The area that contains keyboard focus, if any.
+    pub fn focused_area(&self, window: &Window, cx: &App) -> Option<Area> {
+        Area::ALL
+            .into_iter()
+            .find(|area| self.area_focus(*area).contains_focused(window, cx))
+    }
+
+    fn area_focus(&self, area: Area) -> &FocusHandle {
+        match area {
+            Area::Sidebar => &self.sidebar_focus,
+            Area::Editor => &self.editor_focus,
+            Area::Results => &self.results_focus,
+        }
+    }
+
+    /// Moves focus into `area`, showing it first if it is hidden. In the editor, focus goes to
+    /// the active tab.
+    pub fn focus_area(&mut self, area: Area, window: &mut Window, cx: &mut Context<Self>) {
+        match area {
+            Area::Sidebar => self.sidebar_visible = true,
+            Area::Results => self.results_visible = true,
+            Area::Editor => {}
+        }
+        let target = match (area, self.tabs.active()) {
+            (Area::Editor, Some(tab)) => (tab.focus_handle)(cx),
+            _ => self.area_focus(area).clone(),
+        };
+        target.focus(window, cx);
+        cx.notify();
+    }
+
+    /// Moves focus to the next (`forward`) or previous visible area.
+    pub fn cycle_focus(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let from = self.focused_area(window, cx);
+        let is_visible = |area| self.is_visible(area);
+        let to = if forward {
+            Area::next(from, is_visible)
+        } else {
+            Area::previous(from, is_visible)
+        };
+        self.focus_area(to, window, cx);
+    }
+
+    /// Shows or hides the sidebar. Hiding it while it has focus moves focus to the editor.
+    pub fn toggle_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_panel(Area::Sidebar, window, cx);
+    }
+
+    /// Shows or hides the results panel. Hiding it while it has focus moves focus to the
+    /// editor.
+    pub fn toggle_results(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_panel(Area::Results, window, cx);
+    }
+
+    fn toggle_panel(&mut self, area: Area, window: &mut Window, cx: &mut Context<Self>) {
+        let had_focus = self.focused_area(window, cx) == Some(area);
+        let visible = match area {
+            Area::Sidebar => &mut self.sidebar_visible,
+            Area::Results => &mut self.results_visible,
+            Area::Editor => return,
+        };
+        *visible = !*visible;
+        if !*visible && had_focus {
+            self.focus_area(Area::Editor, window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Opens `item` in a tab right after the active one, activates it and focuses it. An item
+    /// that is already open is activated instead of opened twice.
+    pub fn open_tab<T: TabItem>(
+        &mut self,
+        item: Entity<T>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let id = item.entity_id();
+        match self.tabs.position(|tab| tab.id == id) {
+            Some(index) => {
+                self.tabs.activate(index);
+            }
+            None => {
+                let title_item = item.clone();
+                let focus_item = item.clone();
+                self.tabs.open(OpenTab {
+                    id,
+                    view: item.into(),
+                    title: Box::new(move |cx| title_item.read(cx).tab_title(cx)),
+                    focus_handle: Box::new(move |cx| focus_item.read(cx).focus_handle(cx)),
+                });
+            }
+        }
+        self.focus_area(Area::Editor, window, cx);
+    }
+
+    /// Activates the tab at `index` and focuses it.
+    pub fn activate_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tabs.activate(index) {
+            self.focus_area(Area::Editor, window, cx);
+        }
+    }
+
+    /// Activates the next (`forward`) or previous tab, wrapping around, and focuses it.
+    pub fn cycle_tab(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let changed = if forward {
+            self.tabs.activate_next()
+        } else {
+            self.tabs.activate_previous()
+        };
+        if changed.is_some() {
+            self.focus_area(Area::Editor, window, cx);
+        }
+    }
+
+    /// Closes the tab at `index`. If focus was in the editor, it moves to the tab that becomes
+    /// active, or to the empty editor area when it was the last tab.
+    pub fn close_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let had_focus = self.focused_area(window, cx) == Some(Area::Editor);
+        if self.tabs.close(index).is_none() {
+            return;
+        }
+        if had_focus {
+            self.focus_area(Area::Editor, window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Closes the active tab, if there is one.
+    pub fn close_active_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(index) = self.tabs.active_index() {
+            self.close_tab(index, window, cx);
+        }
+    }
+}
+
+impl Focusable for Workspace {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl Render for Workspace {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let tokens = *cx.tokens();
+        let focused = self.focused_area(window, cx);
+
+        let editor_and_results = v_resizable("workspace-results-split")
+            .with_state(&self.results_split)
+            .child(
+                resizable_panel()
+                    .p(scale::SPACE_XXS)
+                    .child(self.render_editor(focused == Some(Area::Editor), window, cx)),
+            )
+            .child(
+                resizable_panel()
+                    .size(scale::SIZE_RESULTS)
+                    .size_range(scale::SIZE_RESULTS_MIN..Pixels::MAX)
+                    .visible(self.results_visible)
+                    .p(scale::SPACE_XXS)
+                    .child(self.render_results(focused == Some(Area::Results), cx)),
+            );
+
+        div()
+            .id("workspace")
+            .key_context(KEY_CONTEXT)
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(|this, _: &FocusSidebar, window, cx| {
+                this.focus_area(Area::Sidebar, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &FocusEditor, window, cx| {
+                this.focus_area(Area::Editor, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &FocusResults, window, cx| {
+                this.focus_area(Area::Results, window, cx)
+            }))
+            .on_action(
+                cx.listener(|this, _: &FocusNextArea, window, cx| {
+                    this.cycle_focus(true, window, cx)
+                }),
+            )
+            .on_action(cx.listener(|this, _: &FocusPreviousArea, window, cx| {
+                this.cycle_focus(false, window, cx)
+            }))
+            .on_action(
+                cx.listener(|this, _: &NextTab, window, cx| this.cycle_tab(true, window, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &PreviousTab, window, cx| this.cycle_tab(false, window, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &CloseTab, window, cx| this.close_active_tab(window, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &ToggleSidebar, window, cx| this.toggle_sidebar(window, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &ToggleResults, window, cx| this.toggle_results(window, cx)),
+            )
+            .on_action(|_: &CloseWindow, window, _| window.remove_window())
+            .size_full()
+            .p(scale::SPACE_XXS)
+            .bg(tokens.surface_canvas)
+            .text_color(tokens.text_primary)
+            .text_size(scale::TEXT_UI)
+            .child(
+                h_resizable("workspace-sidebar-split")
+                    .with_state(&self.sidebar_split)
+                    .child(
+                        resizable_panel()
+                            .size(scale::SIZE_SIDEBAR)
+                            .size_range(scale::SIZE_SIDEBAR_MIN..scale::SIZE_SIDEBAR_MAX)
+                            .visible(self.sidebar_visible)
+                            .p(scale::SPACE_XXS)
+                            .child(self.render_sidebar(focused == Some(Area::Sidebar), cx)),
+                    )
+                    .child(resizable_panel().child(editor_and_results)),
+            )
+    }
+}
+
+impl Workspace {
+    fn render_sidebar(&self, focused: bool, cx: &mut Context<Self>) -> impl IntoElement {
+        let tokens = *cx.tokens();
+        pane("workspace-sidebar", &self.sidebar_focus, cx)
+            .aria_label(crate::t!(cx, "workspace-sidebar-title"))
+            .bg(tokens.surface_chrome)
+            .child(pane_header(crate::t!(cx, "workspace-sidebar-title"), cx))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .gap(scale::SPACE_SM)
+                    .p(scale::SPACE_MD)
+                    .text_color(tokens.text_muted)
+                    .child(crate::t!(cx, "workspace-sidebar-empty"))
+                    .child(action_button(
+                        "workspace-sidebar-new-connection",
+                        crate::t!(cx, "workspace-new-connection"),
+                        &NewConnection,
+                        &self.sidebar_focus,
+                    )),
+            )
+            .children(focus_ring(focused, cx))
+    }
+
+    fn render_editor(
+        &self,
+        focused: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let tokens = *cx.tokens();
+        let content: AnyElement = match self.tabs.active() {
+            Some(tab) => div()
+                .flex_1()
+                .min_h_0()
+                .overflow_hidden()
+                .child(tab.view.clone())
+                .into_any_element(),
+            None => self.render_empty_state(window, cx).into_any_element(),
+        };
+        pane("workspace-editor", &self.editor_focus, cx)
+            .aria_label(crate::t!(cx, "workspace-editor-title"))
+            .bg(tokens.surface_pane)
+            .when(!self.tabs.is_empty(), |pane| {
+                pane.child(self.render_tab_bar(cx))
+            })
+            .child(content)
+            .children(focus_ring(focused, cx))
+    }
+
+    fn render_tab_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let tabs = self.tabs.iter().map(|tab| {
+            let id = tab.id;
+            Tab::new().label((tab.title)(cx)).suffix(
+                Button::new(ElementId::NamedInteger(
+                    "workspace-tab-close".into(),
+                    id.as_u64(),
+                ))
+                .ghost()
+                .xsmall()
+                .icon(IconName::Close)
+                .tooltip(crate::t!(cx, "workspace-tab-close"))
+                .tab_stop(false)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    if let Some(index) = this.tabs.position(|tab| tab.id == id) {
+                        this.close_tab(index, window, cx);
+                    }
+                })),
+            )
+        });
+        TabBar::new("workspace-tabs")
+            .children(tabs)
+            .when_some(self.tabs.active_index(), TabBar::selected_index)
+            .on_click(
+                cx.listener(|this, index: &usize, window, cx| {
+                    this.activate_tab(*index, window, cx)
+                }),
+            )
+    }
+
+    fn render_empty_state(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let tokens = *cx.tokens();
+        let shortcut = |label: SharedString, action: &dyn Action| {
+            h_flex()
+                .gap(scale::SPACE_SM)
+                .justify_between()
+                .child(label)
+                .children(Kbd::binding_for_action(action, Some(KEY_CONTEXT), window))
+        };
+        v_flex()
+            .id("workspace-empty")
+            .flex_1()
+            .items_center()
+            .justify_center()
+            .gap(scale::SPACE_LG)
+            .p(scale::SPACE_XXL)
+            .child(div().text_color(tokens.text_primary).child(crate::t!(
+                cx,
+                "workspace-empty-title",
+                app = APP_NAME
+            )))
+            .child(
+                h_flex()
+                    .gap(scale::SPACE_SM)
+                    .child(
+                        action_button(
+                            "workspace-empty-new-connection",
+                            crate::t!(cx, "workspace-new-connection"),
+                            &NewConnection,
+                            &self.editor_focus,
+                        )
+                        .primary(),
+                    )
+                    .child(action_button(
+                        "workspace-empty-command-palette",
+                        crate::t!(cx, "workspace-command-palette"),
+                        &OpenCommandPalette,
+                        &self.editor_focus,
+                    )),
+            )
+            .child(
+                v_flex()
+                    .gap(scale::SPACE_XS)
+                    .text_color(tokens.text_muted)
+                    .child(shortcut(
+                        crate::t!(cx, "workspace-shortcut-next-area"),
+                        &FocusNextArea,
+                    ))
+                    .child(shortcut(
+                        crate::t!(cx, "workspace-shortcut-toggle-sidebar"),
+                        &ToggleSidebar,
+                    ))
+                    .child(shortcut(
+                        crate::t!(cx, "workspace-shortcut-toggle-results"),
+                        &ToggleResults,
+                    )),
+            )
+    }
+
+    fn render_results(&self, focused: bool, cx: &mut Context<Self>) -> impl IntoElement {
+        let tokens = *cx.tokens();
+        pane("workspace-results", &self.results_focus, cx)
+            .aria_label(crate::t!(cx, "workspace-results-title"))
+            .bg(tokens.surface_pane)
+            .child(pane_header(crate::t!(cx, "workspace-results-title"), cx))
+            .child(
+                div()
+                    .flex_1()
+                    .p(scale::SPACE_MD)
+                    .text_color(tokens.text_muted)
+                    .child(crate::t!(cx, "workspace-results-empty")),
+            )
+            .children(focus_ring(focused, cx))
+    }
+}
+
+/// One of the three areas: a rounded pane that tracks the area's focus handle. Callers add
+/// [`focus_ring`] as its last child.
+fn pane(id: &'static str, focus_handle: &FocusHandle, cx: &App) -> ObservedElement<Stateful<Div>> {
+    let tokens = *cx.tokens();
+    v_flex()
+        .id(id)
+        .test_support()
+        .role(Role::Group)
+        .track_focus(focus_handle)
+        .relative()
+        .size_full()
+        .rounded(scale::RADIUS_LG)
+        .border(scale::SIZE_BORDER)
+        .border_color(tokens.border_subtle)
+}
+
+/// The focus outline, drawn over the edge of the pane that contains focus. It is the pane's
+/// last child, so the pane's content never paints over it.
+fn focus_ring(focused: bool, cx: &App) -> Option<impl IntoElement> {
+    let tokens = *cx.tokens();
+    focused.then(|| {
+        div()
+            .id("workspace-focus-ring")
+            .test_support()
+            .absolute()
+            .top(-scale::SIZE_BORDER)
+            .left(-scale::SIZE_BORDER)
+            .right(-scale::SIZE_BORDER)
+            .bottom(-scale::SIZE_BORDER)
+            .rounded(scale::RADIUS_LG)
+            .border(scale::SIZE_FOCUS_RING)
+            .border_color(tokens.border_focus)
+    })
+}
+
+/// The title row at the top of the sidebar and the results panel.
+fn pane_header(title: SharedString, cx: &App) -> impl IntoElement {
+    let tokens = *cx.tokens();
+    h_flex()
+        .flex_none()
+        .h(scale::SIZE_PANE_HEADER)
+        .px(scale::SPACE_MD)
+        .border_b(scale::SIZE_BORDER)
+        .border_color(tokens.border_subtle)
+        .text_color(tokens.text_muted)
+        .child(title)
+}
+
+/// A button that dispatches `action` from `focus_handle`, so the handler that applies where the
+/// button is runs it.
+fn action_button(
+    id: &'static str,
+    label: SharedString,
+    action: &dyn Action,
+    focus_handle: &FocusHandle,
+) -> Button {
+    let action = action.boxed_clone();
+    let focus_handle = focus_handle.clone();
+    Button::new(id)
+        .label(label)
+        .small()
+        .on_click(move |_, window, cx| {
+            focus_handle.dispatch_action(action.as_ref(), window, cx);
+        })
+}
+
+/// The main window's title: the product name, through the message catalog.
+pub(crate) fn main_window_title(cx: &App) -> SharedString {
+    crate::t!(cx, "main-window-title", app = APP_NAME)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::{AnyWindowHandle, TestAppContext, px};
+
+    use super::*;
+
+    /// A tab for the tests: a title, and an inner element that can take focus and disappear.
+    struct TestTab {
+        title: SharedString,
+        focus_handle: FocusHandle,
+        inner_focus: FocusHandle,
+        show_inner: bool,
+    }
+
+    impl TestTab {
+        fn new(title: &'static str, cx: &mut Context<Self>) -> Self {
+            Self {
+                title: title.into(),
+                focus_handle: cx.focus_handle(),
+                inner_focus: cx.focus_handle(),
+                show_inner: true,
+            }
+        }
+    }
+
+    impl Render for TestTab {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .track_focus(&self.focus_handle)
+                .size_full()
+                .child(self.title.clone())
+                .when(self.show_inner, |el| {
+                    el.child(div().track_focus(&self.inner_focus).child("inner"))
+                })
+        }
+    }
+
+    impl Focusable for TestTab {
+        fn focus_handle(&self, _: &App) -> FocusHandle {
+            self.focus_handle.clone()
+        }
+    }
+
+    impl TabItem for TestTab {
+        fn tab_title(&self, _: &App) -> SharedString {
+            self.title.clone()
+        }
+    }
+
+    struct Harness {
+        window: AnyWindowHandle,
+        workspace: Entity<Workspace>,
+    }
+
+    impl Harness {
+        async fn open(cx: &mut TestAppContext) -> Self {
+            cx.update(crate::init);
+            let (window, workspace) = cx.update(crate::open_main_window).await.unwrap();
+            let harness = Self { window, workspace };
+            harness.render(cx);
+            harness
+        }
+
+        fn update<R>(
+            &self,
+            cx: &mut TestAppContext,
+            f: impl FnOnce(&mut Workspace, &mut Window, &mut Context<Workspace>) -> R,
+        ) -> R {
+            let workspace = self.workspace.clone();
+            let result = cx
+                .update_window(self.window, |_, window, cx| {
+                    workspace.update(cx, |workspace, cx| f(workspace, window, cx))
+                })
+                .unwrap();
+            self.render(cx);
+            result
+        }
+
+        fn read<R>(
+            &self,
+            cx: &mut TestAppContext,
+            f: impl FnOnce(&Workspace, &Window, &App) -> R,
+        ) -> R {
+            let workspace = self.workspace.clone();
+            cx.update_window(self.window, |_, window, cx| {
+                f(workspace.read(cx), window, cx)
+            })
+            .unwrap()
+        }
+
+        fn render(&self, cx: &mut TestAppContext) {
+            cx.run_until_parked();
+            cx.update_window(self.window, |_, window, cx| window.render_frame(cx))
+                .unwrap();
+        }
+
+        fn press(&self, cx: &mut TestAppContext, keys: &str) {
+            cx.simulate_keystrokes(self.window, keys);
+            self.render(cx);
+        }
+
+        fn focused(&self, cx: &mut TestAppContext) -> Option<Area> {
+            self.read(cx, |workspace, window, cx| {
+                workspace.focused_area(window, cx)
+            })
+        }
+
+        fn open_tab(&self, cx: &mut TestAppContext, title: &'static str) -> Entity<TestTab> {
+            let tab = cx.new(|cx| TestTab::new(title, cx));
+            let item = tab.clone();
+            self.update(cx, |workspace, window, cx| {
+                workspace.open_tab(item, window, cx)
+            });
+            tab
+        }
+
+        fn titles(&self, cx: &mut TestAppContext) -> Vec<String> {
+            self.read(cx, |workspace, _, cx| {
+                workspace
+                    .tab_titles(cx)
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect()
+            })
+        }
+
+        fn active_title(&self, cx: &mut TestAppContext) -> Option<String> {
+            let titles = self.titles(cx);
+            self.read(cx, |workspace, _, _| workspace.active_tab_index())
+                .map(|index| titles[index].clone())
+        }
+
+        fn tab_has_focus(&self, cx: &mut TestAppContext, tab: &Entity<TestTab>) -> bool {
+            let tab = tab.clone();
+            self.read(cx, |_, window, cx| {
+                tab.read(cx).focus_handle.contains_focused(window, cx)
+            })
+        }
+
+        /// The number of focus outlines drawn, and whether the one drawn is inside `area`.
+        fn focus_ring_in(&self, cx: &mut TestAppContext, area: &'static str) -> (usize, bool) {
+            cx.update_window(self.window, |_, window, _| {
+                let rings = window.find_all("workspace-focus-ring");
+                let pane = window.find(area).bounds();
+                let inside = rings.first().is_some_and(|ring| {
+                    let ring = ring.bounds();
+                    pane.contains(&ring.center())
+                });
+                (rings.len(), inside)
+            })
+            .unwrap()
+        }
+    }
+
+    #[gpui_kit::test]
+    async fn the_window_opens_with_focus_on_the_empty_editor(cx: &mut TestAppContext) {
+        let ws = Harness::open(cx).await;
+        assert_eq!(ws.focused(cx), Some(Area::Editor));
+        assert_eq!(ws.focus_ring_in(cx, "workspace-editor"), (1, true));
+        ws.read(cx, |workspace, window, _| {
+            assert_eq!(workspace.tab_count(), 0);
+            assert!(workspace.sidebar_visible() && workspace.results_visible());
+            assert!(window.try_find("workspace-empty-new-connection").is_some());
+            assert!(window.try_find("workspace-empty-command-palette").is_some());
+            assert!(window.try_find("workspace-tabs").is_none());
+        });
+    }
+
+    #[gpui_kit::test]
+    async fn shortcuts_move_focus_to_each_area(cx: &mut TestAppContext) {
+        let ws = Harness::open(cx).await;
+
+        ws.press(cx, "secondary-1");
+        assert_eq!(ws.focused(cx), Some(Area::Sidebar));
+        assert_eq!(ws.focus_ring_in(cx, "workspace-sidebar"), (1, true));
+
+        ws.press(cx, "secondary-3");
+        assert_eq!(ws.focused(cx), Some(Area::Results));
+        assert_eq!(ws.focus_ring_in(cx, "workspace-results"), (1, true));
+
+        ws.press(cx, "secondary-2");
+        assert_eq!(ws.focused(cx), Some(Area::Editor));
+        assert_eq!(ws.focus_ring_in(cx, "workspace-editor"), (1, true));
+    }
+
+    #[gpui_kit::test]
+    async fn f6_cycles_through_the_visible_areas(cx: &mut TestAppContext) {
+        let ws = Harness::open(cx).await;
+
+        ws.press(cx, "f6");
+        assert_eq!(ws.focused(cx), Some(Area::Results));
+        ws.press(cx, "f6");
+        assert_eq!(ws.focused(cx), Some(Area::Sidebar));
+        ws.press(cx, "shift-f6");
+        assert_eq!(ws.focused(cx), Some(Area::Results));
+
+        // Hidden areas are skipped.
+        ws.press(cx, "secondary-b");
+        ws.press(cx, "f6");
+        assert_eq!(ws.focused(cx), Some(Area::Editor));
+        ws.press(cx, "f6");
+        assert_eq!(ws.focused(cx), Some(Area::Results));
+    }
+
+    #[gpui_kit::test]
+    async fn hiding_a_focused_panel_moves_focus_to_the_editor(cx: &mut TestAppContext) {
+        let ws = Harness::open(cx).await;
+
+        ws.press(cx, "secondary-1");
+        ws.press(cx, "secondary-b");
+        assert!(!ws.read(cx, |workspace, _, _| workspace.sidebar_visible()));
+        assert_eq!(ws.focused(cx), Some(Area::Editor));
+        assert!(ws.read(cx, |_, window, _| {
+            window.try_find("workspace-sidebar").is_none()
+        }));
+
+        ws.press(cx, "secondary-3");
+        ws.press(cx, "secondary-j");
+        assert!(!ws.read(cx, |workspace, _, _| workspace.results_visible()));
+        assert_eq!(ws.focused(cx), Some(Area::Editor));
+
+        // Hiding a panel without focus leaves focus where it is.
+        ws.press(cx, "secondary-j");
+        ws.press(cx, "secondary-3");
+        ws.press(cx, "secondary-b");
+        assert!(ws.read(cx, |workspace, _, _| workspace.sidebar_visible()));
+        assert_eq!(ws.focused(cx), Some(Area::Results));
+    }
+
+    #[gpui_kit::test]
+    async fn focusing_a_hidden_panel_shows_it(cx: &mut TestAppContext) {
+        let ws = Harness::open(cx).await;
+        ws.press(cx, "secondary-b");
+        ws.press(cx, "secondary-j");
+
+        ws.press(cx, "secondary-1");
+        assert!(ws.read(cx, |workspace, _, _| workspace.sidebar_visible()));
+        assert_eq!(ws.focused(cx), Some(Area::Sidebar));
+
+        ws.press(cx, "secondary-3");
+        assert!(ws.read(cx, |workspace, _, _| workspace.results_visible()));
+        assert_eq!(ws.focused(cx), Some(Area::Results));
+    }
+
+    #[gpui_kit::test]
+    async fn opened_tabs_are_active_focused_and_open_next_to_the_active_one(
+        cx: &mut TestAppContext,
+    ) {
+        let ws = Harness::open(cx).await;
+        let first = ws.open_tab(cx, "first");
+        assert!(ws.tab_has_focus(cx, &first));
+        assert_eq!(ws.focused(cx), Some(Area::Editor));
+
+        ws.open_tab(cx, "second");
+        ws.press(cx, "ctrl-shift-tab");
+        assert_eq!(ws.active_title(cx).as_deref(), Some("first"));
+        let third = ws.open_tab(cx, "third");
+
+        assert_eq!(ws.titles(cx), ["first", "third", "second"]);
+        assert_eq!(ws.active_title(cx).as_deref(), Some("third"));
+        assert!(ws.tab_has_focus(cx, &third));
+        assert!(ws.read(cx, |_, window, _| {
+            window.try_find("workspace-empty-new-connection").is_none()
+        }));
+    }
+
+    #[gpui_kit::test]
+    async fn opening_an_open_item_activates_its_tab(cx: &mut TestAppContext) {
+        let ws = Harness::open(cx).await;
+        let first = ws.open_tab(cx, "first");
+        ws.open_tab(cx, "second");
+
+        let item = first.clone();
+        ws.update(cx, |workspace, window, cx| {
+            workspace.open_tab(item, window, cx)
+        });
+        assert_eq!(ws.titles(cx), ["first", "second"]);
+        assert_eq!(ws.active_title(cx).as_deref(), Some("first"));
+        assert!(ws.tab_has_focus(cx, &first));
+    }
+
+    #[gpui_kit::test]
+    async fn tab_shortcuts_cycle_in_both_directions(cx: &mut TestAppContext) {
+        let ws = Harness::open(cx).await;
+        for title in ["a", "b", "c"] {
+            ws.open_tab(cx, title);
+        }
+
+        ws.press(cx, "ctrl-tab");
+        assert_eq!(ws.active_title(cx).as_deref(), Some("a"));
+        ws.press(cx, "ctrl-pagedown");
+        assert_eq!(ws.active_title(cx).as_deref(), Some("b"));
+        ws.press(cx, "ctrl-pageup");
+        assert_eq!(ws.active_title(cx).as_deref(), Some("a"));
+        ws.press(cx, "ctrl-shift-tab");
+        assert_eq!(ws.active_title(cx).as_deref(), Some("c"));
+
+        // Switching tabs from another area brings focus to the tab shown.
+        ws.press(cx, "secondary-1");
+        ws.press(cx, "ctrl-tab");
+        assert_eq!(ws.active_title(cx).as_deref(), Some("a"));
+        assert_eq!(ws.focused(cx), Some(Area::Editor));
+    }
+
+    #[gpui_kit::test]
+    async fn closing_tabs_keeps_focus_in_the_editor(cx: &mut TestAppContext) {
+        let ws = Harness::open(cx).await;
+        ws.open_tab(cx, "a");
+        ws.open_tab(cx, "b");
+        let c = ws.open_tab(cx, "c");
+        ws.press(cx, "ctrl-pageup");
+
+        ws.press(cx, "secondary-w");
+        assert_eq!(ws.titles(cx), ["a", "c"]);
+        assert_eq!(ws.active_title(cx).as_deref(), Some("c"));
+        assert!(ws.tab_has_focus(cx, &c));
+
+        ws.press(cx, "secondary-w");
+        ws.press(cx, "secondary-w");
+        assert_eq!(ws.titles(cx), Vec::<String>::new());
+        assert_eq!(ws.focused(cx), Some(Area::Editor));
+        assert!(ws.read(cx, |_, window, _| {
+            window.try_find("workspace-empty-new-connection").is_some()
+        }));
+
+        // With no tab open, closing a tab does nothing, and never closes the window.
+        ws.press(cx, "secondary-w");
+        assert_eq!(cx.windows().len(), 1);
+        assert_eq!(ws.focused(cx), Some(Area::Editor));
+    }
+
+    #[gpui_kit::test]
+    async fn closing_a_tab_from_another_area_leaves_focus_there(cx: &mut TestAppContext) {
+        let ws = Harness::open(cx).await;
+        ws.open_tab(cx, "a");
+        ws.open_tab(cx, "b");
+        ws.press(cx, "secondary-1");
+
+        ws.press(cx, "secondary-w");
+        assert_eq!(ws.titles(cx), ["a"]);
+        assert_eq!(ws.focused(cx), Some(Area::Sidebar));
+
+        assert!(!ws.update(cx, |workspace, window, cx| {
+            workspace.close_tab(5, window, cx);
+            workspace.activate_tab(5, window, cx);
+            workspace.focused_area(window, cx) == Some(Area::Editor)
+        }));
+    }
+
+    #[gpui_kit::test]
+    async fn tabs_respond_to_the_mouse(cx: &mut TestAppContext) {
+        let ws = Harness::open(cx).await;
+        let a = ws.open_tab(cx, "a");
+        let b = ws.open_tab(cx, "b");
+
+        let close_b = ElementId::NamedInteger("workspace-tab-close".into(), b.entity_id().as_u64());
+        cx.update_window(ws.window, |_, window, cx| window.click(close_b, cx))
+            .unwrap();
+        ws.render(cx);
+        assert_eq!(ws.titles(cx), ["a"]);
+        assert!(ws.tab_has_focus(cx, &a));
+
+        ws.open_tab(cx, "c");
+        ws.press(cx, "secondary-1");
+        cx.update_window(ws.window, |_, window, cx| {
+            window
+                .within("workspace-tabs")
+                .click(ElementId::Integer(0), cx)
+        })
+        .unwrap();
+        ws.render(cx);
+        assert_eq!(ws.active_title(cx).as_deref(), Some("a"));
+        assert!(ws.tab_has_focus(cx, &a));
+    }
+
+    #[gpui_kit::test]
+    async fn a_renamed_tab_shows_its_new_title(cx: &mut TestAppContext) {
+        let ws = Harness::open(cx).await;
+        let tab = ws.open_tab(cx, "draft");
+        tab.update(cx, |tab, cx| {
+            tab.title = "renamed".into();
+            cx.notify();
+        });
+        ws.render(cx);
+        assert_eq!(ws.titles(cx), ["renamed"]);
+        let label = cx
+            .update_window(ws.window, |_, window, _| {
+                window
+                    .within("workspace-tabs")
+                    .find(ElementId::Integer(0))
+                    .label()
+                    .map(String::from)
+            })
+            .unwrap();
+        assert_eq!(label.as_deref(), Some("renamed"));
+    }
+
+    #[gpui_kit::test]
+    async fn focus_returns_to_the_area_when_the_focused_element_disappears(
+        cx: &mut TestAppContext,
+    ) {
+        let ws = Harness::open(cx).await;
+        let tab = ws.open_tab(cx, "a");
+        let inner = tab.read_with(cx, |tab, _| tab.inner_focus.clone());
+        ws.update(cx, |_, window, cx| inner.focus(window, cx));
+        assert!(ws.read(cx, |_, window, _| inner.is_focused(window)));
+
+        tab.update(cx, |tab, cx| {
+            tab.show_inner = false;
+            cx.notify();
+        });
+        ws.render(cx);
+        ws.render(cx);
+        assert_eq!(ws.focused(cx), Some(Area::Editor));
+        assert!(ws.tab_has_focus(cx, &tab));
+    }
+
+    #[gpui_kit::test]
+    async fn panel_sizes_are_kept_while_panels_are_hidden(cx: &mut TestAppContext) {
+        let ws = Harness::open(cx).await;
+        assert_eq!(
+            ws.read(cx, |workspace, _, cx| workspace.sidebar_width(cx)),
+            Some(scale::SIZE_SIDEBAR)
+        );
+        assert_eq!(
+            ws.read(cx, |workspace, _, cx| workspace.results_height(cx)),
+            Some(scale::SIZE_RESULTS)
+        );
+
+        ws.update(cx, |workspace, window, cx| {
+            workspace
+                .sidebar_split
+                .update(cx, |split, cx| split.resize_panel(0, px(320.), window, cx));
+            workspace
+                .results_split
+                .update(cx, |split, cx| split.resize_panel(1, px(200.), window, cx));
+        });
+        ws.press(cx, "secondary-b");
+        ws.press(cx, "secondary-j");
+        ws.press(cx, "secondary-b");
+        ws.press(cx, "secondary-j");
+
+        assert_eq!(
+            ws.read(cx, |workspace, _, cx| workspace.sidebar_width(cx)),
+            Some(px(320.))
+        );
+        assert_eq!(
+            ws.read(cx, |workspace, _, cx| workspace.results_height(cx)),
+            Some(px(200.))
+        );
+        let sidebar = ws.read(cx, |_, window, _| window.find("workspace-sidebar").bounds());
+        assert!((sidebar.size.width - px(320.)).abs() < px(8.));
+    }
+
+    #[gpui_kit::test]
+    async fn the_empty_state_buttons_dispatch_their_actions(cx: &mut TestAppContext) {
+        let ws = Harness::open(cx).await;
+        let new_connection = Rc::new(Cell::new(0));
+        let palette = Rc::new(Cell::new(0));
+        cx.update(|cx| {
+            let count = new_connection.clone();
+            cx.on_action(move |_: &NewConnection, _| count.set(count.get() + 1));
+            let count = palette.clone();
+            cx.on_action(move |_: &OpenCommandPalette, _| count.set(count.get() + 1));
+        });
+
+        for id in [
+            "workspace-empty-new-connection",
+            "workspace-sidebar-new-connection",
+        ] {
+            cx.update_window(ws.window, |_, window, cx| window.click(id, cx))
+                .unwrap();
+        }
+        cx.update_window(ws.window, |_, window, cx| {
+            window.click("workspace-empty-command-palette", cx)
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(new_connection.get(), 2);
+        assert_eq!(palette.get(), 1);
+    }
+
+    #[gpui_kit::test]
+    fn every_workspace_action_has_a_default_binding(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let actions: [&dyn Action; 11] = [
+            &FocusSidebar,
+            &FocusEditor,
+            &FocusResults,
+            &FocusNextArea,
+            &FocusPreviousArea,
+            &NextTab,
+            &PreviousTab,
+            &CloseTab,
+            &ToggleSidebar,
+            &ToggleResults,
+            &CloseWindow,
+        ];
+        cx.update(|cx| {
+            let keymap = cx.key_bindings();
+            let keymap = keymap.borrow();
+            for action in actions {
+                assert!(
+                    keymap.bindings_for_action(action).next().is_some(),
+                    "{} has no binding",
+                    action.name()
+                );
+            }
+        });
+    }
+}
