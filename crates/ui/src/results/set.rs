@@ -137,6 +137,11 @@ impl ResultSet {
         self.rows.len()
     }
 
+    /// How many rows arrived past the fetch limit and wait to be shown.
+    pub fn held(&self) -> usize {
+        self.held.len()
+    }
+
     /// How many rows the result holds before fetching pauses.
     pub fn limit(&self) -> usize {
         self.limit
@@ -307,6 +312,16 @@ impl ResultSet {
     /// The fetched row shown at `position`; `None` for a new row.
     pub fn shown_row(&self, position: usize) -> Option<RowRef<'_>> {
         self.rows.row(self.order.row(position, self.rows.len())?)
+    }
+
+    /// The fetched rows shown, as a snapshot to export away from the UI thread: the fetched
+    /// rows, and the buffer indexes of the rows shown, in the order shown. Staged changes are
+    /// not part of it: an export writes the data as the server returned it.
+    pub fn shown_rows(&self) -> (RowBuffer, Vec<usize>) {
+        let positions = (0..self.shown_fetched())
+            .filter_map(|position| self.order.row(position, self.rows.len()))
+            .collect();
+        (self.rows.clone(), positions)
     }
 
     /// The row shown at `position`: a fetched row, or one of the new rows after them.
@@ -873,19 +888,24 @@ mod tests {
         assert_eq!(set.fetch_state(), FetchState::Streaming);
         set.push(rows(0..3));
         assert_eq!(set.fetched(), 3);
+        assert_eq!(set.held(), 0);
         assert!(!set.is_paused());
         set.push(rows(3..8));
         assert_eq!(set.fetched(), 5, "memory stays bounded by the limit");
+        assert_eq!(set.held(), 3);
         assert!(set.is_paused());
         set.push(rows(8..10));
         assert_eq!(set.fetched(), 5);
+        assert_eq!(set.held(), 5);
 
         // Fetching more shows what was held back, then keeps going.
         assert!(!set.fetch_more(2), "three more rows still don't fit");
         assert_eq!(set.fetched(), 7);
+        assert_eq!(set.held(), 3);
         assert_eq!(set.limit(), 7);
         assert!(set.fetch_more(10));
         assert_eq!(set.fetched(), 10);
+        assert_eq!(set.held(), 0);
         assert_eq!(ids(&set), (0..10).collect::<Vec<_>>());
         set.push(rows(10..11));
         set.finish(FetchState::Complete {
@@ -1030,5 +1050,20 @@ mod tests {
 
         let empty = ResultSet::new(1, columns(&["x"]), 10);
         assert!(empty.copy_job(CopyFormat::Tsv).is_none());
+    }
+
+    #[test]
+    fn exports_take_the_rows_shown_in_shown_order() {
+        let mut set = set(100);
+        set.push(rows(0..12));
+        let (buffer, positions) = set.shown_rows();
+        assert_eq!(buffer.len(), 12);
+        assert_eq!(positions, (0..12).collect::<Vec<_>>());
+        set.cycle_sort(0);
+        set.cycle_sort(0);
+        set.set_filter("r1");
+        order_now(&mut set);
+        let (_, positions) = set.shown_rows();
+        assert_eq!(positions, [11, 10, 1]);
     }
 }

@@ -313,6 +313,109 @@ results-viewer-truncated = Showing the first { $chars } characters. Copy value c
 # Button in the cell viewer that copies the whole value.
 results-viewer-copy = Copy value
 
+## Exporting results to a file.
+
+# Title of the export dialog.
+results-export-title = Export results
+# Label of the choice of file format.
+results-export-format = Format
+results-export-format-csv = CSV
+results-export-format-json = JSON
+results-export-format-insert = SQL INSERT
+# Label of the choice of CSV field delimiter, and the delimiters.
+results-export-delimiter = Delimiter
+results-export-delimiter-comma = Comma
+results-export-delimiter-semicolon = Semicolon
+results-export-delimiter-tab = Tab
+results-export-delimiter-pipe = Pipe
+# Switch: whether the CSV file starts with a line of column names.
+results-export-header = Column names in the first line
+# Label of the choice of JSON layout, and the layouts.
+results-export-json-style = Layout
+results-export-json-array = One array
+results-export-json-lines = JSON Lines, one row per line
+# Field: the table the SQL INSERT statements insert into.
+results-export-table = Table
+# Field: the most rows one INSERT statement inserts.
+results-export-batch = Rows per INSERT
+# Label of the choice of rows, shown when not every row was fetched.
+results-export-rows = Rows
+# The rows fetched into the grid.
+# Variables:
+#   $rows (Number) - how many.
+results-export-rows-fetched = { $rows ->
+    [one] The row fetched
+   *[other] The { $rows } rows fetched
+}
+# The rows the grid shows through its filter.
+# Variables:
+#   $rows (Number) - how many.
+results-export-rows-shown = { $rows ->
+    [one] The row shown
+   *[other] The { $rows } rows shown
+}
+# Every row of the query, which runs again for the export.
+results-export-rows-all = All rows (runs the query again)
+# Note when the statement may change data, so only the fetched rows can be exported.
+results-export-rows-no-rerun = This statement may change data, so it doesn't run again: only the fetched rows are exported.
+# Label of the file to export to.
+results-export-file = File
+# Button that opens the system's save dialog to choose the file.
+results-export-browse = Browse…
+# The file name an export suggests when the result doesn't come from one table.
+results-export-file-name = results
+# Buttons of the export dialog.
+results-export-cancel = Cancel
+results-export-start = Export
+# Problems that keep the export from starting.
+results-export-problem-file = Choose the file to export to.
+results-export-problem-table = Enter the table the INSERT statements insert into.
+# Variables:
+#   $max (Number) - the most rows an INSERT statement may hold.
+results-export-problem-batch = Enter the rows per INSERT, a number from 1 to { $max }.
+# Shown when the system's save dialog could not open.
+# Variables:
+#   $reason (String) - the system's reason.
+results-export-browse-failed = The save dialog could not open: { $reason }
+# Shown when "export" is chosen while an export runs.
+results-export-busy = An export is already running. Wait for it, or cancel it first.
+# Shown when "export" is chosen and no result is shown.
+results-export-nothing = There are no results to export. Run a query first.
+# The progress of an export of the rows fetched, in the results header.
+# Variables:
+#   $rows (Number) - rows written so far.
+#   $total (Number) - rows to write.
+results-export-progress-of = Exporting… { $rows } of { $total } rows
+# The progress of an export of all rows of a query, in the results header.
+# Variables:
+#   $rows (Number) - rows written so far.
+results-export-progress = { $rows ->
+    [one] Exporting… 1 row
+   *[other] Exporting… { $rows } rows
+}
+# The results header after the export was canceled, until it stops.
+results-export-canceling = Canceling the export…
+# Button in the results header that cancels the running export.
+results-export-stop = Cancel export
+# Notification when an export is done.
+# Variables:
+#   $rows (Number) - rows written.
+#   $file (String) - the file's name.
+results-export-done = { $rows ->
+    [one] Exported 1 row to { $file }.
+   *[other] Exported { $rows } rows to { $file }.
+}
+# Button of that notification: shows the file in the system's file manager.
+results-export-show-in-folder = Show in folder
+# Notification when an export was canceled.
+results-export-canceled = Export canceled. The partly written file was removed.
+# Notification when an export failed.
+# Variables:
+#   $reason (String) - why, such as the system's or the server's message.
+results-export-failed = Export failed: { $reason }
+# Why an export failed: the statement returned no rows to write.
+results-export-no-result = the statement returned no rows to export.
+
 ## Commands: the names of actions in the command palette and in the keymap file
 
 command-quit = Quit
@@ -464,6 +567,10 @@ command-results-discard-row-changes = Results: discard the changes of the select
 command-results-discard-all-changes = Results: discard all changes
 # Shows the SQL of the staged changes, to apply them.
 command-results-review-changes = Results: review and apply changes
+# Opens the dialog that exports the result shown to a CSV, JSON or SQL file.
+command-results-export = Results: export…
+# Cancels the export that runs, and removes its partly written file.
+command-results-cancel-export = Results: cancel the export
 command-new-sql-editor = New SQL editor
 command-open-sql-file = Open SQL file
 command-save = Save
@@ -760,6 +867,10 @@ connection-field-sslmode = TLS (sslmode)
 connection-field-environment = Environment
 connection-field-read-only = Read-only
 connection-field-save-password = Save password in the system keychain
+# The switch that turns the query history on or off for one connection.
+connection-field-keep-history = Keep query history
+# The tooltip of that switch.
+connection-field-keep-history-tooltip = Record the statements you run on this connection in the query history, on this computer only. Turn it off for connections whose queries shouldn't be kept, such as production.
 # Placeholders of the form's fields.
 connection-field-name-placeholder = Named after the server if left empty
 connection-field-host-placeholder = Host name, IP address or socket directory
@@ -1027,6 +1138,12 @@ setting-fetch-size-keywords = rows batch page limit query grid
 setting-confirm-destructive = Confirm destructive statements
 setting-confirm-destructive-description = On protected connections, ask before running DROP, TRUNCATE, or UPDATE or DELETE without WHERE.
 setting-confirm-destructive-keywords = safety protect production prod warn drop truncate delete update
+setting-history-max-entries = Query history size
+setting-history-max-entries-description = The most statements the query history keeps. When it is full, the oldest are removed first.
+setting-history-max-entries-keywords = retention limit entries statements queries log keep
+setting-history-max-age = Query history age
+setting-history-max-age-description = How many days the query history keeps a statement before removing it.
+setting-history-max-age-keywords = retention days old expire keep queries log
 setting-sidebar-width = Sidebar width
 setting-sidebar-width-description = The width of the connections sidebar, in pixels. Saved when you resize it.
 setting-sidebar-width-keywords = layout panel pane size connections
@@ -1243,3 +1360,99 @@ safety-update-all = Statement { $statement } updates every row of { $table }: it
 safety-drop-columns = Statement { $statement } drops column { $columns } of { $table }.
 # Shown instead of running statements that would make a read-only connection writable.
 safety-read-only-refused = "{ $name }" is read-only: statement { $statement } would make it writable, so nothing ran.
+
+## Query history and saved queries. $connection holds a connection's name.
+
+# Commands.
+command-search-queries = Search query history and saved queries
+command-show-query-history = Show query history
+command-show-saved-queries = Show saved queries
+command-clear-query-history = Clear query history
+command-save-query = Save query
+command-open-query-in-new-editor = Open in new editor
+command-delete-query = Delete
+command-save-entry-as-query = Save as query
+command-edit-saved-query = Rename and tag
+# The button that puts the selected query into the editor worked in last.
+queries-insert = Insert into editor
+# Shown in place of a connection's name when the connection was deleted.
+queries-deleted-connection = Deleted connection
+
+# "Search queries", the palette-style dialog over saved queries and the history.
+search-queries-placeholder = Search saved queries and history
+search-queries-label = Search queries
+search-queries-no-match = No saved query or history entry matches
+# The second line of a saved query's row. $tags (String) - its tags, each with a leading #, or nothing;
+# $text (String) - the start of its text.
+search-saved-note = { $tags } { $text }
+
+# The query history tab.
+history-title = Query history
+history-search-placeholder = Search the history: every word you type, in any order
+history-search-label = Search the query history
+history-empty = No statement in the history matches
+# $reason (String) - why the history database could not be opened.
+history-unavailable = The query history is not available: { $reason }
+# How many entries are listed. $count (Number) - the number.
+history-count = { $count ->
+    [one] 1 statement
+   *[other] { $count } statements
+}
+# When more entries match than are listed. $count (Number) - how many are listed.
+history-more = The latest { $count } matching statements. Narrow the search to see older ones.
+# The second line of an entry's row. $time (String) - when it ran; $duration (String) - how long
+# it took; $outcome (String) - its row count or status.
+history-entry-note = { $connection } · { $time } · { $duration } · { $outcome }
+# $rows (Number) - rows returned or changed.
+history-rows = { $rows ->
+    [one] 1 row
+   *[other] { $rows } rows
+}
+history-status-succeeded = Succeeded
+history-status-failed = Failed
+history-status-canceled = Canceled
+# The filters' choices and names.
+history-status-any = All statuses
+history-connection-any = All connections
+history-period-any = Any time
+history-period-day = Last 24 hours
+history-period-week = Last 7 days
+history-period-month = Last 30 days
+history-filter-connection = Connection
+history-filter-status = Status
+history-filter-period = Period
+# The labels of the selected entry's details.
+history-detail-connection = Connection
+history-detail-time = Ran at
+history-detail-duration = Duration
+history-detail-status = Status
+history-detail-rows = Rows
+history-detail-error = Error
+# The button that clears the history: of the connection the filter shows, or all of it.
+history-clear-connection = Clear history of { $connection }
+history-clear-all = Clear all history
+# The confirmation before the history is cleared.
+history-clear-connection-prompt = Clear the query history of "{ $connection }"?
+history-clear-all-prompt = Clear the whole query history?
+history-clear-detail = The statements are removed from this computer. Saved queries are kept.
+history-clear-confirm = Clear history
+
+# The saved queries tab.
+saved-title = Saved queries
+saved-search-placeholder = Search saved queries by name, tag or text
+saved-search-label = Search saved queries
+saved-empty = No saved query matches. Save one from an editor with "Save query".
+saved-no-connection = Any connection
+saved-no-tags = None
+saved-detail-updated = Last changed
+
+# The dialog that names and tags a query.
+save-query-title = Save query
+edit-query-title = Rename and tag query
+save-query-name = Name
+save-query-name-placeholder = What the query is for
+save-query-name-missing = Give the query a name.
+save-query-tags = Tags
+save-query-tags-placeholder = Separated by commas or spaces, such as report, finance
+save-query-save = Save
+save-query-cancel = Cancel

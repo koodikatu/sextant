@@ -265,13 +265,23 @@ async fn every_command_that_applies_is_listed_with_its_shortcut(cx: &mut TestApp
                         | "sql_editor::GoToError"
                         | "sql_editor::DismissError"
                         | "sql_editor::ChooseConnection"
+                        // An editor's, and the query lists'.
+                        | "queries::SaveQuery"
+                        | "queries::OpenQueryInNewEditor"
+                        | "queries::DeleteQuery"
+                        | "queries::SaveEntryAsQuery"
+                        | "queries::EditSavedQuery"
                 ) && !name.starts_with("connections::")
                     && (!name.starts_with("input::") || *name == "input::Copy")
                     && (!name.starts_with("schema_browser::")
                         || *name == "schema_browser::GoToObject")
             })
-            // The results grid's commands apply only while it has focus, not in the editor.
-            .filter(|name| !name.starts_with("results::"))
+            // The results grid's commands apply only while it has focus, not in the editor,
+            // except exporting, which applies everywhere.
+            .filter(|name| {
+                !name.starts_with("results::")
+                    || matches!(*name, "results::ExportResults" | "results::CancelExport")
+            })
             .collect()
     });
     let mut sorted = listed.clone();
@@ -282,7 +292,10 @@ async fn every_command_that_applies_is_listed_with_its_shortcut(cx: &mut TestApp
 
     // Labels come from the catalog and are listed alphabetically before anything is run.
     let labels = palette.read_with(cx, |palette, _| palette.labels());
-    assert_eq!(labels.first().map(AsRef::as_ref), Some("Close tab"));
+    assert_eq!(
+        labels.first().map(AsRef::as_ref),
+        Some("Clear query history")
+    );
     let mut sorted_labels = labels.clone();
     sorted_labels.sort_by_key(|label| label.to_lowercase());
     assert_eq!(labels, sorted_labels);
@@ -614,7 +627,7 @@ async fn a_corrupted_state_file_gives_an_empty_list_and_is_logged(cx: &mut TestA
     // The palette works as before, and the next command replaces the file.
     let palette = ws.open_palette(cx);
     let labels = palette.read_with(cx, |palette, _| palette.labels());
-    assert_eq!(labels[0].as_ref(), "Close tab");
+    assert_eq!(labels[0].as_ref(), "Clear query history");
     ws.press(cx, "escape");
     ws.run_command(cx, "Focus the results");
     let saved = state::parse(&fs::read_to_string(&path).unwrap());

@@ -9,6 +9,7 @@ pub mod import;
 pub mod keychain;
 pub mod keymap;
 pub mod profiles;
+pub mod queries;
 pub mod script;
 pub mod settings;
 pub mod state;

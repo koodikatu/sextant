@@ -352,6 +352,9 @@ struct RecordV1 {
     environment: Option<String>,
     #[serde(default)]
     read_only: bool,
+    /// Written only when off, so files of users who never turn it off stay as they were.
+    #[serde(default = "keep_history_default", skip_serializing_if = "is_true")]
+    history: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     color: Option<String>,
     #[serde(default)]
@@ -387,6 +390,16 @@ impl Default for TlsV1 {
     }
 }
 
+fn keep_history_default() -> bool {
+    true
+}
+
+// serde's `skip_serializing_if` passes a reference.
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_true(value: &bool) -> bool {
+    *value
+}
+
 fn default_sslmode() -> String {
     SslMode::default().as_str().to_owned()
 }
@@ -404,6 +417,7 @@ impl From<&SavedProfile> for RecordV1 {
             save_password: p.save_password,
             environment: p.environment.map(|env| env.key().to_owned()),
             read_only: p.read_only,
+            history: p.keep_history,
             color: p.color.map(|color| color.key().to_owned()),
             tls: TlsV1 {
                 sslmode: p.tls.mode.as_str().to_owned(),
@@ -450,6 +464,7 @@ impl TryFrom<RecordV1> for SavedProfile {
             },
             environment,
             read_only: record.read_only,
+            keep_history: record.history,
             color,
             options: record.options,
         };

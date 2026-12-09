@@ -21,6 +21,8 @@ use super::grid::{cell_id, row_id};
 use super::*;
 use crate::workspace::{Area, Workspace};
 
+mod export;
+
 /// What the scripted query has sent and been asked.
 #[derive(Default)]
 struct Feed {
@@ -140,6 +142,14 @@ struct Harness {
 }
 
 impl Harness {
+    /// How many notifications the window shows.
+    fn notifications(&self, cx: &mut TestAppContext) -> usize {
+        cx.update_window(self.window, |_, window, cx| {
+            gpui_kit::component::WindowExt::notifications(window, cx).len()
+        })
+        .unwrap()
+    }
+
     async fn open(cx: &mut TestAppContext) -> Self {
         cx.update(crate::init);
         let (window, workspace) = cx.update(crate::open_main_window).await.unwrap();

@@ -14,7 +14,7 @@
 use std::cell::Cell;
 use std::ops::Range;
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime};
 
 use gpui_kit::base::input::{
     RangeDecoration, RangeDecorationCollection, RangeDecorationStyle, Rope, TextDecoration,
@@ -26,14 +26,16 @@ use gpui_kit::{
 };
 use jiff::tz::TimeZone;
 use sextant_core::connection::ProfileId;
-use sextant_pg::Event;
 use sextant_pg::sql::Script;
+use sextant_pg::{Event, QueryError};
 
 use super::SqlEditor;
 use super::run::{Observed, RunModel, ScriptEvents, StatementError, read_to_end};
 use crate::connections::{SessionState, manager};
+use crate::queries::{StatementOutcome, record_statement};
 use crate::results::ResultsPanel;
 use crate::results::editing::{EditBackend, ManagerBackend};
+use crate::results::export::Rerun;
 use crate::safety::Stopped;
 use crate::t;
 use crate::theme::{ActiveTokens as _, scale};
@@ -178,6 +180,8 @@ pub(super) struct ActiveRun {
     shown_in: Option<(WeakEntity<ResultsPanel>, Rc<Cell<bool>>)>,
     /// The editor's text when the run started.
     text: Rope,
+    /// What the query history learns about the run.
+    history: RunHistory,
     /// Redraws the elapsed time while the script runs.
     _ticker: Option<Task<()>>,
     /// Reads the events when the editor is not in a workspace, so no results panel does.
@@ -190,6 +194,62 @@ impl Drop for ActiveRun {
     fn drop(&mut self) {
         if !self.model.is_ended() {
             (self.cancel)();
+        }
+    }
+}
+
+/// What the query history needs to know about a run's statements as they go.
+struct RunHistory {
+    /// The connection the script runs on.
+    connection: ProfileId,
+    /// Each statement's text.
+    sql: Vec<String>,
+    /// When the running statement started, by the executor's clock and the wall clock.
+    started: Option<(Instant, SystemTime)>,
+    /// Whether the running statement returns rows (columns came), rather than only a count.
+    returns_rows: bool,
+}
+
+impl RunHistory {
+    /// Follows `event`; when a statement finished, records it. `now` is when it happened.
+    fn follow(&mut self, event: &Event, now: Instant, cx: &mut App) {
+        match event {
+            Event::Started { .. } => {
+                self.started = Some((now, SystemTime::now()));
+                self.returns_rows = false;
+            }
+            Event::Columns { .. } => self.returns_rows = true,
+            Event::Finished { statement, result } => {
+                let (began, executed_at) = self
+                    .started
+                    .take()
+                    .unwrap_or_else(|| (now, SystemTime::now()));
+                let (duration, outcome) = match result {
+                    Ok(done) => (
+                        done.duration,
+                        StatementOutcome::Succeeded {
+                            rows: if self.returns_rows {
+                                done.rows
+                            } else {
+                                done.rows_affected
+                            },
+                        },
+                    ),
+                    Err(failure) => (
+                        now.saturating_duration_since(began),
+                        match &failure.error {
+                            QueryError::Canceled => StatementOutcome::Canceled,
+                            error => StatementOutcome::Failed {
+                                error: super::run::error_message(error, cx).to_string(),
+                            },
+                        },
+                    ),
+                };
+                if let Some(sql) = self.sql.get(*statement) {
+                    record_statement(&self.connection, sql, executed_at, duration, outcome, cx);
+                }
+            }
+            Event::Rows { .. } | Event::Notice { .. } | Event::Ended(_) => {}
         }
     }
 }
@@ -552,6 +612,16 @@ impl SqlEditor {
         let Some(started) = self.executor.execute(&connection, script.clone(), cx) else {
             return self.notify_run(RunNotice::NothingToRun, cx);
         };
+        let history = RunHistory {
+            sql: script
+                .statements()
+                .iter()
+                .map(|statement| script.sql(statement).to_owned())
+                .collect(),
+            connection: connection.clone(),
+            started: None,
+            returns_rows: false,
+        };
         self.runs.next_id += 1;
         let id = self.runs.next_id;
         let now = cx.background_executor().now();
@@ -577,6 +647,17 @@ impl SqlEditor {
                 let panel = workspace.update(cx, |workspace, cx| {
                     workspace.show_results(events, started.time_zone, started.edits, window, cx)
                 });
+                // An export of all rows runs its statement again, on the same connection.
+                let executor = self.executor.clone();
+                let on = connection.clone();
+                let rerun: Rerun = Rc::new(move |script, cx| {
+                    executor
+                        .execute(&on, script, cx)
+                        .map(|started| started.events)
+                });
+                if let Some(shown) = panel.upgrade() {
+                    shown.update(cx, |panel, _| panel.set_rerun(script.clone(), rerun));
+                }
                 (Some((panel, held)), None)
             }
             // Not in a workspace: the editor reads the events itself.
@@ -609,6 +690,7 @@ impl SqlEditor {
             cancel,
             shown_in,
             text: self.editor.read(cx).text().clone(),
+            history,
             _ticker: Some(ticker),
             _reader: reader,
         });
@@ -622,6 +704,7 @@ impl SqlEditor {
             return;
         };
         run.model.apply(event, now, clock);
+        run.history.follow(event, now, cx);
         if matches!(event, Event::Ended(_)) {
             run._ticker = None;
         }

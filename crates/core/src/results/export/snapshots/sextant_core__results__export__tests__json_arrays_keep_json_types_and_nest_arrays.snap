@@ -1,0 +1,9 @@
+---
+source: crates/core/src/results/export/tests.rs
+assertion_line: 214
+expression: "export(ExportFormat::Json(JsonStyle::Array))"
+---
+[
+  {"bool": true, "int2": -32768, "int4": 42, "int8": 9223372036854775807, "numeric": 12345678901234567890.000000001, "float4": 1.5, "float8": 1e+100, "text": "O'Brien, \"Bob\"\r\nline 2\ttab|pipe;semi\\back", "bytea": "\\xdead00ff", "date": "2024-02-29", "time": "12:34:56.789", "timetz": "12:00:00+05:30", "timestamp": "2024-01-02 03:04:05.6", "timestamptz": "2024-07-01 14:00:00+02", "interval": "1 year 2 mons 3 days 04:05:06", "uuid": "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11", "json": {"a": [1, 2], "b": null}, "jsonb": {"k": "v's"}, "int_array": [1, null, 3], "text_matrix": [["a b", "NULL"], ["q\"x", null]], "enum": "happy", "range": "[1,10)", "multirange": "{[1,3),[5,7)}", "inet": "192.168.0.1/24", "cidr": "10.0.0.0/8", "macaddr": "08:00:2b:01:02:03", "macaddr8": "08:00:2b:01:02:03:04:05", "point": "(1,2)"},
+  {"bool": null, "int2": 0, "int4": null, "int8": -9223372036854775808, "numeric": "NaN", "float4": "NaN", "float8": -0, "text": "", "bytea": "\\x", "date": "infinity", "time": null, "timetz": null, "timestamp": "-infinity", "timestamptz": "0044-03-15 14:00:00+02 BC", "interval": "-1 days", "uuid": null, "json": "just a string", "jsonb": [], "int_array": [], "text_matrix": ["Infinity", "-Infinity"], "enum": null, "range": "empty", "multirange": "{}", "inet": null, "cidr": null, "macaddr": null, "macaddr8": null, "point": ""}
+]

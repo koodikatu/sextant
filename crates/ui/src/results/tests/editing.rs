@@ -245,11 +245,6 @@ impl Harness {
         .unwrap()
     }
 
-    fn notifications(&self, cx: &mut TestAppContext) -> usize {
-        cx.update_window(self.window, |_, window, cx| window.notifications(cx).len())
-            .unwrap()
-    }
-
     /// Whether a dialog is open, once a closing one has had time to leave.
     fn has_dialog(&self, cx: &mut TestAppContext) -> bool {
         cx.executor().advance_clock(Duration::from_secs(1));

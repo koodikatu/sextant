@@ -42,6 +42,10 @@ app remembers between runs, such as the commands recently run from the command p
 `state.toml`: in the same directory on macOS, and in `~/.local/state/sextant/` on Linux. Deleting
 it only resets that list.
 
+The query history and saved queries are in `queries.sqlite`: in the same directory on macOS, and
+in `~/.local/share/sextant/` on Linux. They never leave your computer. Each connection can stop
+recording its history, and the history can be cleared from the command palette.
+
 ### Packages
 
 `cargo xtask package` builds the release packages for the platform it runs on into
