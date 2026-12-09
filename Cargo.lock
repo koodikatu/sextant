@@ -7534,6 +7534,7 @@ dependencies = [
  "sys-locale",
  "tempfile",
  "tracing",
+ "tracing-subscriber",
  "unic-langid",
 ]
 

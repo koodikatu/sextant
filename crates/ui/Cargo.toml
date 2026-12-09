@@ -24,6 +24,7 @@ fluent-syntax.workspace = true
 proptest.workspace = true
 skrifa.workspace = true
 tempfile = "3"
+tracing-subscriber.workspace = true
 
 [lints]
 workspace = true

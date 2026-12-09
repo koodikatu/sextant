@@ -35,6 +35,12 @@ fn main() {
                 Some(path) => sextant_ui::keymap::watch(path, cx),
                 None => tracing::warn!("no home directory: using the default shortcuts only"),
             }
+            // Read in the background: the window doesn't wait for it, and commands run before it
+            // is read stay first.
+            match sextant_ui::palette::default_state_path() {
+                Some(path) => sextant_ui::palette::load_recent(path, cx).detach(),
+                None => tracing::warn!("no home directory: recent commands are not remembered"),
+            }
 
             cx.on_window_closed(|cx, _| {
                 if cx.windows().is_empty() {
