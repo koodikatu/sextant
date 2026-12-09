@@ -570,7 +570,7 @@ impl SqlEditor {
                 .iter()
                 .map(|statement| script.sql(statement).to_owned())
                 .collect(),
-            connection,
+            connection: connection.clone(),
             started: None,
             returns_rows: false,
         };
