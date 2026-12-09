@@ -21,9 +21,11 @@
 
 pub mod connect;
 mod error;
+mod execute;
 mod operation;
 mod runtime;
 mod session;
+pub mod sql;
 pub mod tls;
 pub mod value;
 
@@ -31,7 +33,8 @@ pub mod value;
 pub mod test_support;
 
 pub use connect::{ConfigError, ConnectParams};
-pub use error::{ConnectError, LostReason, QueryError, ServerError};
+pub use error::{ConnectError, LostReason, Notice, QueryError, ServerError};
+pub use execute::{Completion, Event, Execution, Failure, Outcome};
 pub use operation::{CancelHandle, Operation};
 pub use runtime::Runtime;
 pub use session::{Connection, Health, Session, SessionKind, TextRow};

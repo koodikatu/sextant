@@ -89,6 +89,10 @@ pub struct CancelHandle {
 }
 
 impl CancelHandle {
+    pub(crate) fn new(control: Arc<Control>) -> Self {
+        Self { control }
+    }
+
     /// Stops the operation, and returns at once without waiting for it to stop.
     ///
     /// - Still waiting for its turn on the session: it never runs, and ends as canceled.
@@ -172,6 +176,12 @@ impl Control {
         })
     }
 
+    /// Control for an operation that runs nothing, for tests.
+    #[cfg(test)]
+    pub(crate) fn for_test() -> Arc<Self> {
+        Self::new(Stop::Abort(OnceLock::new()))
+    }
+
     /// Control for an operation on a session, stopped by a cancel request.
     pub(crate) fn for_session(request: CancelRequest) -> Arc<Self> {
         Self::new(Stop::Request(request))
@@ -189,6 +199,7 @@ impl Control {
             return;
         }
         state.canceled = true;
+        self.wake.notify_waiters();
         match &self.stop {
             Stop::Abort(task) => {
                 if let Some(task) = task.get() {
@@ -196,7 +207,7 @@ impl Control {
                 }
             }
             Stop::Request(request) => match state.phase {
-                Phase::Queued => self.wake.notify_one(),
+                Phase::Queued | Phase::Finished => {}
                 Phase::Running => {
                     tracing::debug!("sending a cancel request");
                     state.request = Some(request.runtime.spawn(send_cancel_request(
@@ -205,7 +216,6 @@ impl Control {
                         request.timeout,
                     )));
                 }
-                Phase::Finished => {}
             },
         }
     }
@@ -215,13 +225,17 @@ impl Control {
         self.state().canceled
     }
 
-    /// Resolves once the operation is canceled.
+    /// Resolves once the operation is canceled, whether it is queued or running.
     pub(crate) async fn canceled(&self) {
         loop {
+            let notified = self.wake.notified();
+            let mut notified = std::pin::pin!(notified);
+            // Registered before the check, so a cancel in between still wakes it.
+            notified.as_mut().enable();
             if self.is_canceled() {
                 return;
             }
-            self.wake.notified().await;
+            notified.await;
         }
     }
 

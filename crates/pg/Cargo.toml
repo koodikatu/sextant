@@ -19,6 +19,7 @@ test-support = [
 
 [dependencies]
 sextant-core.workspace = true
+futures-util.workspace = true
 tracing.workspace = true
 
 # The system's time zone database, to show timestamps in the session's time zone. On platforms
@@ -47,6 +48,10 @@ tokio = { workspace = true, features = ["macros"] }
 
 [[bench]]
 name = "decode"
+harness = false
+
+[[bench]]
+name = "split"
 harness = false
 
 [lints]

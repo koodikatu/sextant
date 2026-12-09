@@ -7411,6 +7411,7 @@ name = "sextant-pg"
 version = "0.1.0"
 dependencies = [
  "criterion",
+ "futures-util",
  "jiff 1.1.0",
  "proptest",
  "rcgen",

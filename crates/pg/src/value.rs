@@ -107,21 +107,22 @@ impl Decoder {
     }
 }
 
-/// Decodes whole rows from the driver, whose rows are always in binary format.
+/// Decodes whole rows from the driver, each column in the format it was requested in.
 #[derive(Clone, Debug)]
 pub struct RowDecoder {
     columns: Vec<Decoder>,
+    formats: Vec<Format>,
 }
 
 impl RowDecoder {
     /// Decoders for these result columns.
     pub fn new(columns: &[tokio_postgres::Column]) -> RowDecoder {
-        RowDecoder {
-            columns: columns
-                .iter()
-                .map(|column| Decoder::new(column.type_()))
-                .collect(),
-        }
+        let columns: Vec<Decoder> = columns
+            .iter()
+            .map(|column| Decoder::new(column.type_()))
+            .collect();
+        let formats = requested_formats(&columns);
+        RowDecoder { columns, formats }
     }
 
     /// The decoder of each column.
@@ -129,17 +130,33 @@ impl RowDecoder {
         &self.columns
     }
 
+    /// The format each column's values arrive in.
+    pub fn formats(&self) -> &[Format] {
+        &self.formats
+    }
+
     /// Decodes every value of `row`, which must have the columns this decoder was made for.
     pub fn decode(&self, row: &tokio_postgres::Row) -> Vec<Value> {
         self.columns
             .iter()
+            .zip(&self.formats)
             .enumerate()
-            .map(|(i, decoder)| {
+            .map(|(i, (decoder, format))| {
                 let raw = row.try_get::<_, Raw<'_>>(i).map_or(None, |raw| raw.0);
-                decoder.decode(Format::Binary, raw)
+                decoder.decode(*format, raw)
             })
             .collect()
     }
+}
+
+/// The wire format the query engine requests for each result column.
+///
+/// This is the one place that decides it. `tokio-postgres` binds every result column in
+/// binary and can't ask for text format per column, so every column is requested, and arrives,
+/// in binary, even when its decoder prefers text ([`Decoder::format`]): such values show as hex.
+/// Requesting [`Decoder::format`] for each column is #55.
+fn requested_formats(columns: &[Decoder]) -> Vec<Format> {
+    vec![Format::Binary; columns.len()]
 }
 
 /// A value's bytes as they came from the server, whatever its type.
