@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use sextant_core::connection::SslMode;
 use sextant_core::secret::Secret;
-use sextant_pg::test_support::TestDatabase;
+use sextant_pg::test_support::{HoldingRelay, TestDatabase};
 use sextant_pg::{
     ChannelBinding, ChannelBindingProblem, ConnectError, ConnectParams, ConnectProblem, Encryption,
     Health, LostReason, QueryError, Runtime, Session, SessionKind, TlsError,
@@ -223,6 +223,42 @@ async fn cancelling_a_running_statement_returns_promptly_and_keeps_the_session()
         value(user, "SELECT pg_backend_pid()").await.unwrap(),
         pid,
         "reconnected"
+    );
+    assert_eq!(connection.health(), Health::Open);
+}
+
+#[tokio::test]
+async fn a_cancel_that_reaches_the_server_before_the_statement_still_stops_it() {
+    let db = TestDatabase::create().await.unwrap();
+    let relay = HoldingRelay::start(&db).await.unwrap();
+    let runtime = Runtime::new().unwrap();
+    let connection = runtime.connect(relay.connect_params(&db)).await.unwrap();
+    let user = connection.user();
+
+    // The statement waits in the relay, so the first cancel request reaches a server process
+    // that is still waiting for it, and the server ignores the request.
+    relay.hold();
+    let sleeping = user.query_text("SELECT pg_sleep(60)");
+    relay.holds_something().await;
+    sleeping.cancel();
+    relay.cancel_requests_delivered(1).await;
+    let released = Instant::now();
+    relay.release();
+
+    let result = tokio::time::timeout(PROMPTLY, sleeping).await;
+    assert_eq!(
+        result,
+        Ok(Err(QueryError::Canceled)),
+        "after {:?}",
+        released.elapsed()
+    );
+    // The requests stopped with the operation: none hits the next statement, which runs longer
+    // than the longest wait between two requests.
+    assert_eq!(
+        value(user, "SELECT pg_sleep(2.5)::text || 'next'")
+            .await
+            .unwrap(),
+        "next"
     );
     assert_eq!(connection.health(), Health::Open);
 }

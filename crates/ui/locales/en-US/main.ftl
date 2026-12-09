@@ -335,6 +335,18 @@ command-add-cursor-above = Add cursor above
 command-add-cursor-below = Add cursor below
 command-indent = Indent
 command-outdent = Outdent
+# Runs the selected SQL, or the statement the cursor is on when nothing is selected.
+command-run-statement = Run statement
+# Runs every statement of the editor's script, one after another.
+command-run-script = Run script
+# Stops the running query on the server.
+command-cancel-run = Cancel query
+# Moves the cursor to where the last run's error is in the script.
+command-go-to-error = Go to error
+# Hides the last run's error.
+command-dismiss-error = Dismiss error
+# Opens a list of saved connections to choose the one the editor runs its SQL on.
+command-choose-connection = Choose connection
 
 ## SQL editor
 
@@ -352,6 +364,146 @@ sql-editor-open-failed = { $file } could not be opened
 sql-editor-save-failed = { $file } could not be saved
 # Shown under the open error when the file isn't UTF-8 text.
 sql-editor-not-utf8 = The file is not UTF-8 text, the only encoding the editor reads.
+# In the editor's status line when no connection is chosen for it.
+sql-editor-no-connection = No connection
+
+## Connection picker: chooses the connection a SQL editor runs on
+
+# Placeholder of the picker's search field.
+connection-picker-placeholder = Choose a connection…
+# Accessible name of the picker's search field.
+connection-picker-label = Connection for this editor
+# Shown when there is no saved connection to choose.
+connection-picker-empty = No saved connections. Create one first.
+
+## Running SQL from the editor: the status line under the text and the inline error
+
+# Variables:
+#   $name (String) - the connection's name.
+run-status-connecting = Connecting to { $name }…
+# A run started but waits for the session, which is busy.
+# Variables:
+#   $elapsed (String) - how long it has waited, such as "1.2 s".
+run-status-waiting = Waiting for the session… { $elapsed }
+# Variables:
+#   $statement (Number) - the running statement, counted from 1.
+#   $total (Number) - how many statements run.
+#   $rows (Number) - rows the statement returned so far.
+#   $elapsed (String) - how long the run has taken so far, such as "1.2 s".
+run-status-running = { $total ->
+    [one] Running
+   *[other] Running statement { $statement } of { $total }
+}{ $rows ->
+    [0] {""}
+    [one] {" "}· 1 row so far
+   *[other] {" "}· { $rows } rows so far
+} · { $elapsed }
+# The cancel request was sent; the server is stopping the statement.
+# Variables:
+#   $elapsed (String) - how long the run has taken so far.
+run-status-canceling = Canceling… { $elapsed }
+# The statement returned rows.
+# Variables:
+#   $rows (Number) - how many rows it returned.
+#   $elapsed (String) - how long it took, such as "35 ms".
+#   $at (String) - the time of day it finished, such as "14:03:12".
+run-status-rows = { $rows ->
+    [one] 1 row
+   *[other] { $rows } rows
+} in { $elapsed } · at { $at }
+# The statement changed rows or did something else, such as creating a table.
+# Variables:
+#   $rows (Number) - how many rows it inserted, updated, deleted or copied; 0 for others.
+#   $elapsed (String) - how long it took.
+#   $at (String) - the time of day it finished.
+run-status-affected = { $rows ->
+    [0] Done
+    [one] 1 row affected
+   *[other] { $rows } rows affected
+} in { $elapsed } · at { $at }
+# Variables:
+#   $total (Number) - how many statements ran.
+#   $elapsed (String) - how long they took together.
+#   $at (String) - the time of day the last one finished.
+run-status-script-done = { $total } statements done in { $elapsed } · at { $at }
+# The script ended without running a statement.
+# Variables:
+#   $at (String) - the time of day it ended.
+run-status-nothing = Nothing ran · at { $at }
+# Variables:
+#   $statement (Number) - the statement that failed, counted from 1.
+#   $total (Number) - how many statements the script had.
+#   $elapsed (String) - how long the run took.
+#   $at (String) - the time of day it failed.
+run-status-failed = { $total ->
+    [one] Failed
+   *[other] Statement { $statement } of { $total } failed
+} after { $elapsed } · at { $at }
+# Variables:
+#   $elapsed (String) - how long the run took until it stopped.
+#   $at (String) - the time of day it stopped.
+run-status-canceled = Canceled after { $elapsed } · at { $at }
+# The run stopped because the connection broke.
+# Variables:
+#   $reason (String) - why, such as "The connection to the server was lost."
+#   $at (String) - the time of day it stopped.
+run-status-interrupted = Stopped: { $reason } · at { $at }
+# Variables:
+#   $ms (Number) - milliseconds.
+run-duration-ms = { $ms } ms
+# Variables:
+#   $seconds (String) - seconds with one decimal, such as "1.2".
+run-duration-s = { $seconds } s
+# Variables:
+#   $minutes (Number) - whole minutes.
+#   $seconds (Number) - the seconds after them.
+run-duration-min = { $minutes } min { $seconds } s
+run-notice-no-connection = Choose a connection for this editor first.
+run-notice-no-statement = The cursor isn't on a statement. Put it on one, or select what to run.
+run-notice-nothing-to-run = There is no statement to run, only comments or blank lines.
+run-notice-already-running = A query is still running. Cancel it first with Escape.
+run-notice-connection-missing = This editor's connection was deleted. Choose another one.
+# Variables:
+#   $name (String) - the connection's name.
+run-connection-lost = The connection to { $name } was lost.
+run-error-canceled = The query was canceled.
+run-error-connection-lost = The connection to the server was lost.
+run-error-runtime-stopped = Sextant is shutting down.
+# Variables:
+#   $detail (String) - what the server sent, untranslated.
+run-error-protocol = The server sent an unexpected response: { $detail }
+run-error-other = The query failed.
+# The first line of an error from the server.
+# Variables:
+#   $severity (String) - the server's severity, such as ERROR, untranslated.
+#   $code (String) - the SQLSTATE code, such as 42703.
+#   $message (String) - the server's message, untranslated.
+run-error-headline = { $severity } { $code }: { $message }
+# Labels of the further lines of an error from the server.
+run-error-detail = Detail
+run-error-hint = Hint
+# Where the error happened, such as a line of a function.
+run-error-context = Where
+# Variables:
+#   $statement (Number) - the statement that failed, counted from 1.
+#   $total (Number) - how many statements the run had.
+#   $line (Number) - the error's line in the script, counted from 1.
+#   $column (Number) - its column, counted from 1.
+run-error-place = { $total ->
+    [one] Line { $line }, column { $column }
+   *[other] Statement { $statement } of { $total }, line { $line }, column { $column }
+}
+# Variables:
+#   $statement (Number) - the statement that failed, counted from 1.
+#   $total (Number) - how many statements the run had.
+run-error-statement = { $total ->
+    [one] In the statement that ran
+   *[other] In statement { $statement } of { $total }
+}
+# The failed statement was edited or deleted since it ran, so its error isn't marked.
+# Variables:
+#   $place (String) - where the error was, such as "Line 3, column 8".
+run-error-changed = { $place }, before the script was edited
 
 ## Status bar: the line at the bottom of the window that shows the active tab's connection
 

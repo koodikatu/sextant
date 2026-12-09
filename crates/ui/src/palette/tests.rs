@@ -258,6 +258,12 @@ async fn every_command_that_applies_is_listed_with_its_shortcut(cx: &mut TestApp
                         | "sql_editor::Save"
                         | "sql_editor::SaveAs"
                         | "sql_editor::ToggleComment"
+                        | "sql_editor::RunStatement"
+                        | "sql_editor::RunScript"
+                        | "sql_editor::CancelRun"
+                        | "sql_editor::GoToError"
+                        | "sql_editor::DismissError"
+                        | "sql_editor::ChooseConnection"
                 ) && !name.starts_with("connections::")
                     && (!name.starts_with("input::") || *name == "input::Copy")
                     && (!name.starts_with("schema_browser::")
