@@ -17,7 +17,7 @@ use gpui_kit::{
     Role, SharedString, Subscription, TestSupportExt as _, Window, div, prelude::*,
 };
 use sextant_store::settings::{
-    SETTINGS_FILE, SettingKey, SettingKind, SettingValue, Settings, ThemeChoice,
+    SETTINGS_FILE, SettingKey, SettingKind, SettingValue, Settings, ThemePreference,
 };
 
 use super::{ActiveSettings, OpenSettingsFile};
@@ -425,13 +425,15 @@ impl SettingsView {
 
     fn theme_control(
         &self,
-        choice: ThemeChoice,
+        choice: ThemePreference,
         label: &SharedString,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
-        let selected = ThemeChoice::ALL.iter().position(|other| *other == choice);
+        let selected = ThemePreference::ALL
+            .iter()
+            .position(|other| *other == choice);
         let group = RadioGroup::horizontal(part_id("choice", SettingKey::Theme))
-            .children(ThemeChoice::ALL.map(|option| {
+            .children(ThemePreference::ALL.map(|option| {
                 Radio::new(ElementId::Name(
                     format!("setting-theme-{}", option.key()).into(),
                 ))
@@ -439,7 +441,7 @@ impl SettingsView {
             }))
             .selected_index(selected)
             .on_click(cx.listener(|this, index: &usize, _, cx| {
-                if let Some(choice) = ThemeChoice::ALL.get(*index) {
+                if let Some(choice) = ThemePreference::ALL.get(*index) {
                     this.set(SettingKey::Theme, SettingValue::Theme(*choice), cx);
                 }
             }));

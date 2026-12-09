@@ -12,7 +12,7 @@ fn comments() -> FileComments {
 
 fn custom() -> Settings {
     Settings {
-        theme: ThemeChoice::Dark,
+        theme: ThemePreference::Dark,
         editor_font_size: 16,
         fetch_size: 250,
         confirm_destructive_statements: false,
@@ -31,7 +31,7 @@ fn document_from(text: &str) -> SettingsDocument {
 #[test]
 fn defaults() {
     let settings = Settings::default();
-    assert_eq!(settings.theme, ThemeChoice::System);
+    assert_eq!(settings.theme, ThemePreference::System);
     assert_eq!(settings.editor_font_size, DEFAULT_EDITOR_FONT_SIZE);
     assert_eq!(settings.fetch_size, DEFAULT_FETCH_SIZE);
     assert!(settings.confirm_destructive_statements);
@@ -52,11 +52,11 @@ fn defaults() {
 
 #[test]
 fn theme_choices_have_keys() {
-    for choice in ThemeChoice::ALL {
-        assert_eq!(ThemeChoice::from_key(choice.key()), Some(choice));
+    for choice in ThemePreference::ALL {
+        assert_eq!(ThemePreference::from_key(choice.key()), Some(choice));
     }
-    assert_eq!(ThemeChoice::from_key("Dark"), None);
-    assert_eq!(ThemeChoice::default(), ThemeChoice::System);
+    assert_eq!(ThemePreference::from_key("Dark"), None);
+    assert_eq!(ThemePreference::default(), ThemePreference::System);
 }
 
 #[test]
@@ -114,7 +114,7 @@ fn set_checks_the_kind_and_the_range() {
     }
     assert_eq!(settings, custom());
     settings.reset(SettingKey::Theme);
-    assert_eq!(settings.theme, ThemeChoice::System);
+    assert_eq!(settings.theme, ThemePreference::System);
     for key in SettingKey::ALL {
         settings.reset(key);
     }
@@ -125,7 +125,7 @@ fn set_checks_the_kind_and_the_range() {
 #[test]
 fn writes_defaults_as_comments_and_changes_as_values() {
     let settings = Settings {
-        theme: ThemeChoice::Dark,
+        theme: ThemePreference::Dark,
         sidebar_width: 312,
         ..Settings::default()
     };
@@ -320,7 +320,7 @@ fn older_files_are_upgraded_step_by_step() {
     let parsed = parse_with(v1, HISTORY);
     let expected = Settings {
         fetch_size: 50,
-        theme: ThemeChoice::Dark,
+        theme: ThemePreference::Dark,
         ..Settings::default()
     };
     assert_eq!(parsed.settings, expected);
@@ -331,13 +331,13 @@ fn older_files_are_upgraded_step_by_step() {
     let v2 = "version = 2\n[results]\nfetch_size = 70\n[appearance]\ndark = false\n";
     let parsed = parse_with(v2, HISTORY);
     assert_eq!(parsed.settings.fetch_size, 70);
-    assert_eq!(parsed.settings.theme, ThemeChoice::Light);
+    assert_eq!(parsed.settings.theme, ThemePreference::Light);
     assert!(parsed.upgraded);
 
     // The current version goes through none.
     let v3 = "version = 3\n[appearance]\ntheme = \"light\"\n";
     let parsed = parse_with(v3, HISTORY);
-    assert_eq!(parsed.settings.theme, ThemeChoice::Light);
+    assert_eq!(parsed.settings.theme, ThemePreference::Light);
     assert!(!parsed.upgraded);
     assert_eq!(parsed.problems, []);
 
@@ -590,8 +590,8 @@ fn settings_survive_a_restart() {
     );
 }
 
-fn any_theme() -> impl Strategy<Value = ThemeChoice> {
-    prop::sample::select(ThemeChoice::ALL.to_vec())
+fn any_theme() -> impl Strategy<Value = ThemePreference> {
+    prop::sample::select(ThemePreference::ALL.to_vec())
 }
 
 prop_compose! {

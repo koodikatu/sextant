@@ -21,7 +21,7 @@ use gpui_kit::component::notification::{Notification, NotificationType};
 use gpui_kit::{App, AppContext as _, Global, SharedString, Task, Window, actions};
 use sextant_store::settings::{
     FileComments, FileRead, PendingWrite, SETTINGS_FILE, SettingKey, SettingKind, Settings,
-    SettingsDocument, SettingsProblem, ThemeChoice,
+    SettingsDocument, SettingsProblem, ThemePreference,
 };
 
 pub use search::matches;
@@ -69,6 +69,8 @@ struct SettingsState {
     /// Counts the writes started, so a read that began before one of them is ignored.
     writes_started: u64,
     _watcher: Option<Task<()>>,
+    /// Saves the theme preference when it changes outside the settings: from the palette.
+    _theme: Option<gpui_kit::Subscription>,
 }
 
 impl Global for SettingsState {}
@@ -84,8 +86,15 @@ pub(crate) fn init(cx: &mut App) {
         pending_writes: 0,
         writes_started: 0,
         _watcher: None,
+        _theme: None,
     });
     cx.set_global(ActiveSettings::default());
+    // The palette's theme commands and the theme setting are one preference: a command saves the
+    // setting, and a changed setting sets the preference (see `publish`).
+    let theme = crate::theme::observe_preference(cx, |preference, cx| {
+        update(cx, |settings| settings.theme = preference)
+    });
+    cx.global_mut::<SettingsState>()._theme = Some(theme);
     cx.on_action(|_: &OpenSettingsFile, cx| open_settings_file(cx));
     commands::register(
         cx,
@@ -268,8 +277,9 @@ fn publish(by_layout: bool, cx: &mut App) {
     });
     // Deferred: this can run while a window is being updated, which can't be updated again.
     cx.defer(move |cx| {
-        if theme_changed {
-            crate::theme::refresh(cx);
+        let theme = get(cx).theme;
+        if theme_changed && crate::theme::preference(cx) != theme {
+            crate::theme::set_preference(theme, cx);
         }
         if problems_changed {
             for window in cx.windows() {
@@ -413,11 +423,11 @@ pub fn problem_message(problem: &SettingsProblem, cx: &App) -> SharedString {
 }
 
 /// The name of a theme choice in the interface.
-pub fn theme_label(choice: ThemeChoice, cx: &App) -> SharedString {
+pub fn theme_label(choice: ThemePreference, cx: &App) -> SharedString {
     match choice {
-        ThemeChoice::System => t!(cx, "settings-theme-system"),
-        ThemeChoice::Light => t!(cx, "settings-theme-light"),
-        ThemeChoice::Dark => t!(cx, "settings-theme-dark"),
+        ThemePreference::System => t!(cx, "settings-theme-system"),
+        ThemePreference::Light => t!(cx, "settings-theme-light"),
+        ThemePreference::Dark => t!(cx, "settings-theme-dark"),
     }
 }
 

@@ -1,4 +1,4 @@
-# ADR 0012: Settings in a versioned TOML file that the app never overwrites when in doubt
+# ADR 0014: Settings in a versioned TOML file that the app never overwrites when in doubt
 
 - Status: accepted
 - Date: 2026-12-09
@@ -42,6 +42,10 @@ dialog with a tree of pages; you have to know where a setting lives.
   An older file is upgraded on read and, if nothing else is wrong with it, saved in the current
   format. Version 1 is the first format, so the list is empty; the mechanism is tested with a
   made-up two-step history.
+- **The theme setting is the palette's theme preference** (`sextant_core::theme::ThemePreference`,
+  from #54), not a second type. A changed setting sets the preference with
+  `theme::set_preference`; a theme command from the palette is saved in the setting through
+  `theme::observe_preference`. The palette and the settings never disagree.
 - **The settings view is a tab**, opened from the command palette ("Open settings",
   `secondary-,`): a search field over a flat list of every setting, no pages. Search matches each
   typed word against the start of a word in a setting's name, description, translatable keywords

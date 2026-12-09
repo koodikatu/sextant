@@ -69,36 +69,8 @@ pub const DEFAULT_RESULTS_HEIGHT: u32 = 280;
 /// of its own.
 pub const PANEL_SIZE_RANGE: RangeInclusive<u32> = 1..=10_000;
 
-/// Which theme to show.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum ThemeChoice {
-    /// The light or dark theme, following the operating system's appearance.
-    #[default]
-    System,
-    /// Always the light theme.
-    Light,
-    /// Always the dark theme.
-    Dark,
-}
-
-impl ThemeChoice {
-    /// Every choice, in the order the interface lists them.
-    pub const ALL: [Self; 3] = [Self::System, Self::Light, Self::Dark];
-
-    /// How the choice is written in the settings file.
-    pub fn key(self) -> &'static str {
-        match self {
-            Self::System => "system",
-            Self::Light => "light",
-            Self::Dark => "dark",
-        }
-    }
-
-    /// The choice written as `key` in the settings file.
-    pub fn from_key(key: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|choice| choice.key() == key)
-    }
-}
+/// Which theme to show: the same preference the command palette's theme commands set.
+pub use sextant_core::theme::ThemePreference;
 
 /// Every setting, as the file and the interface name it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -177,7 +149,7 @@ impl SettingKey {
 /// The kind of value a setting holds.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SettingKind {
-    /// One of the [`ThemeChoice`]s.
+    /// One of the [`ThemePreference`]s.
     Theme,
     /// A whole number in this range.
     Number(RangeInclusive<u32>),
@@ -189,7 +161,7 @@ pub enum SettingKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SettingValue {
     /// A [`SettingKind::Theme`] value.
-    Theme(ThemeChoice),
+    Theme(ThemePreference),
     /// A [`SettingKind::Number`] value.
     Number(u32),
     /// A [`SettingKind::Switch`] value.
@@ -211,7 +183,7 @@ impl SettingValue {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Settings {
     /// Which theme to show.
-    pub theme: ThemeChoice,
+    pub theme: ThemePreference,
     /// The size of text in the SQL editor, in pixels, within [`EDITOR_FONT_SIZE_RANGE`].
     pub editor_font_size: u32,
     /// How many rows are fetched from the server at a time while results stream in, within
@@ -229,7 +201,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            theme: ThemeChoice::System,
+            theme: ThemePreference::System,
             editor_font_size: DEFAULT_EDITOR_FONT_SIZE,
             fetch_size: DEFAULT_FETCH_SIZE,
             confirm_destructive_statements: true,
@@ -473,7 +445,7 @@ fn parse_with(text: &str, migrations: &[Migration]) -> ParsedSettings {
 fn value_of(key: SettingKey, value: &Value) -> Option<SettingValue> {
     match (key.kind(), value) {
         (SettingKind::Theme, Value::String(text)) => {
-            ThemeChoice::from_key(text).map(SettingValue::Theme)
+            ThemePreference::from_key(text).map(SettingValue::Theme)
         }
         (SettingKind::Number(_), Value::Integer(number)) => {
             u32::try_from(*number).ok().map(SettingValue::Number)

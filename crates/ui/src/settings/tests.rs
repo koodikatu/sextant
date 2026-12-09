@@ -1,14 +1,12 @@
 use std::fs;
 
-use gpui_kit::component::{Theme, ThemeMode};
+use gpui_kit::component::{ActiveTheme as _, Theme, ThemeMode};
 use gpui_kit::test::TestWindowExt as _;
-use gpui_kit::{
-    AnyWindowHandle, Entity, Focusable as _, Pixels, TestAppContext, WindowAppearance, px,
-};
+use gpui_kit::{AnyWindowHandle, Entity, Focusable as _, Pixels, TestAppContext, px};
 use sextant_store::settings::{DEFAULT_SIDEBAR_WIDTH, PANEL_SIZE_RANGE};
 
 use super::*;
-use crate::theme::{ActiveTokens as _, Appearance, mode_for, scale};
+use crate::theme::{ActiveTokens as _, Appearance, scale};
 use crate::workspace::{Area, Workspace};
 
 /// The app with a settings file in a temporary directory, and its main window.
@@ -190,7 +188,7 @@ async fn settings_survive_a_restart(cx: &mut TestAppContext, restarted: &mut Tes
     );
     cx.update(|cx| {
         update(cx, |settings| {
-            settings.theme = ThemeChoice::Dark;
+            settings.theme = ThemePreference::Dark;
             settings.fetch_size = 250;
             settings.sidebar_width = 300;
         })
@@ -211,7 +209,7 @@ async fn settings_survive_a_restart(cx: &mut TestAppContext, restarted: &mut Tes
     let app = Harness::open_in(restarted, dir, None).await;
     let cx = restarted;
     cx.update(|cx| {
-        assert_eq!(get(cx).theme, ThemeChoice::Dark);
+        assert_eq!(get(cx).theme, ThemePreference::Dark);
         assert_eq!(get(cx).fetch_size, 250);
         assert_eq!(cx.tokens().appearance, Appearance::Dark);
     });
@@ -349,7 +347,7 @@ async fn a_file_changed_outside_the_app_applies_without_a_restart(cx: &mut TestA
     });
     app.save(cx, "version = 1\n[appearance]\ntheme = \"dark\"\n");
     cx.update(|cx| {
-        assert_eq!(get(cx).theme, ThemeChoice::Dark);
+        assert_eq!(get(cx).theme, ThemePreference::Dark);
         assert_eq!(cx.tokens().appearance, Appearance::Dark);
     });
     app.save(cx, "version = 1\n[appearance]\ntheme = \"light\"\n");
@@ -518,7 +516,7 @@ async fn settings_are_edited_and_reset_in_the_view(cx: &mut TestAppContext) {
     app.search(cx, &view, "theme");
     app.click(cx, "setting-theme-dark");
     cx.update(|cx| {
-        assert_eq!(get(cx).theme, ThemeChoice::Dark);
+        assert_eq!(get(cx).theme, ThemePreference::Dark);
         assert_eq!(cx.tokens().appearance, Appearance::Dark);
     });
 
@@ -710,20 +708,34 @@ async fn a_settings_file_that_cannot_be_read_or_created_is_reported(cx: &mut Tes
     assert!(!shown.is_empty());
 }
 
+/// The palette's theme commands and the theme setting are one preference: a command is saved
+/// in the settings, and a setting changed in the view or the file sets the theme.
 #[gpui_kit::test]
-fn the_theme_setting_overrides_the_system_appearance() {
-    for appearance in [WindowAppearance::Light, WindowAppearance::Dark] {
-        assert_eq!(mode_for(ThemeChoice::Light, appearance), ThemeMode::Light);
-        assert_eq!(mode_for(ThemeChoice::Dark, appearance), ThemeMode::Dark);
-    }
-    assert_eq!(
-        mode_for(ThemeChoice::System, WindowAppearance::VibrantDark),
-        ThemeMode::Dark
-    );
-    assert_eq!(
-        mode_for(ThemeChoice::System, WindowAppearance::Light),
-        ThemeMode::Light
-    );
+async fn the_theme_commands_and_the_theme_setting_agree(cx: &mut TestAppContext) {
+    let app = Harness::open(cx, Some("version = 1\n[appearance]\ntheme = \"light\"\n")).await;
+    cx.update(|cx| {
+        assert_eq!(crate::theme::preference(cx), ThemePreference::Light);
+        assert!(!cx.theme().is_dark());
+    });
+
+    cx.dispatch_action(app.window, crate::theme::UseDarkTheme);
+    app.render(cx);
+    cx.update(|cx| {
+        assert_eq!(get(cx).theme, ThemePreference::Dark);
+        assert!(cx.theme().is_dark());
+    });
+    let file = app.file().unwrap();
+    assert!(file.contains("theme = \"dark\""), "{file}");
+
+    cx.update(|cx| update(cx, |settings| settings.theme = ThemePreference::System));
+    app.render(cx);
+    cx.update(|cx| assert_eq!(crate::theme::preference(cx), ThemePreference::System));
+
+    // Choosing what is already set changes nothing and writes nothing.
+    let before = app.file().unwrap();
+    cx.dispatch_action(app.window, crate::theme::FollowSystemTheme);
+    app.render(cx);
+    assert_eq!(app.file().unwrap(), before);
 }
 
 #[gpui_kit::test]
@@ -735,7 +747,7 @@ fn every_setting_has_a_name_a_description_and_keywords(cx: &mut TestAppContext) 
                 assert!(!text.is_empty() && !text.contains("missing"), "{key:?}");
             }
         }
-        for choice in ThemeChoice::ALL {
+        for choice in ThemePreference::ALL {
             assert!(!theme_label(choice, cx).is_empty());
         }
     });
