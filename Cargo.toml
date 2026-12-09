@@ -19,6 +19,13 @@ sextant-ui = { path = "crates/ui" }
 # is also the gpui pin. Upgrades happen in their own PR (ADR 0005).
 gpui-kit = "=0.13.0"
 
+# Translatable UI text (ADR 0004).
+fluent-bundle = "0.16"
+fluent-langneg = "0.13"
+fluent-syntax = "0.12"
+sys-locale = "0.3"
+unic-langid = "0.9"
+
 anyhow = "1"
 serde_json = "1"
 thiserror = "2"

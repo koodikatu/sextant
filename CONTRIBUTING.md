@@ -129,6 +129,45 @@ wrong socket.
 
 A maintainer reviews and squash-merges once CI is green.
 
+## Adding user-visible text
+
+All text Sextant shows comes from the [Fluent](https://projectfluent.org) message catalog
+([ADR 0004](docs/adr/0004-translatable-ui-text.md)), never from string literals in UI code. The
+exceptions are the product name (`APP_NAME`), SQL, data from the database, and the text built into
+gpui-kit's components.
+
+1. Add the message to a file in `crates/ui/locales/en-US/` (`en-US` is the source language). Use a
+   lowercase, hyphenated ID that starts with the area it belongs to, and add a comment for
+   translators that says where the text appears and what each variable holds:
+
+   ```fluent
+   # The button that tests a connection profile without saving it.
+   connection-test-button = Test connection
+
+   # Shown after a successful test. $server (String) - the server version.
+   connection-test-succeeded = Connected to { $server }
+   ```
+
+2. Look it up in UI code with the `t!` macro. The ID must be a string literal; arguments are
+   `name = value` pairs:
+
+   ```rust
+   let label = t!(cx, "connection-test-button");
+   let status = t!(cx, "connection-test-succeeded", server = version);
+   ```
+
+3. Let the translation file handle grammar: plurals and variants belong in the message (Fluent
+   [selectors](https://projectfluent.org/fluent/guide/selectors.html)), never in code that glues
+   sentences together.
+
+4. Remove messages that are no longer used. The catalog test
+   (`cargo nextest run -p sextant-ui every_message`) fails when code uses an ID that `en-US` does
+   not define, or when `en-US` defines a message no code uses.
+
+The `.ftl` files are embedded in the binary at build time. A new language is a new directory, such
+as `crates/ui/locales/de/`, with no code changes; it falls back to `en-US` for missing messages.
+Only `en-US` ships for now.
+
 ## Attaching logs to a bug report
 
 Sextant writes a log file per day and keeps the last 7:
