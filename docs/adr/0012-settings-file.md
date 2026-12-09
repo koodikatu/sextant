@@ -1,4 +1,4 @@
-# ADR 0011: Settings in a versioned TOML file that the app never overwrites when in doubt
+# ADR 0012: Settings in a versioned TOML file that the app never overwrites when in doubt
 
 - Status: accepted
 - Date: 2026-12-09
