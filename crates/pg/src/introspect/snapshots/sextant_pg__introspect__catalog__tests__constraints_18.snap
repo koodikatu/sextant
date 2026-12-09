@@ -1,0 +1,26 @@
+---
+source: crates/pg/src/introspect/catalog.rs
+expression: "Catalog::new(version).sql(Query::Constraints)"
+---
+SELECT con.oid, con.conname::text, con.contype::text,
+       ARRAY(SELECT a.attname::text
+             FROM unnest(con.conkey) WITH ORDINALITY AS k(attnum, ord)
+             JOIN pg_attribute a ON a.attrelid = con.conrelid AND a.attnum = k.attnum
+             ORDER BY k.ord),
+       pg_get_constraintdef(con.oid, true), con.condeferrable, con.condeferred,
+       con.convalidated, con.conenforced, con.confrelid, ref_ns.nspname::text, ref.relname::text,
+       ARRAY(SELECT a.attname::text
+             FROM unnest(con.confkey) WITH ORDINALITY AS k(attnum, ord)
+             JOIN pg_attribute a ON a.attrelid = con.confrelid AND a.attnum = k.attnum
+             ORDER BY k.ord),
+       con.confupdtype::text, con.confdeltype::text, con.confmatchtype::text,
+       obj_description(con.oid, 'pg_constraint')
+FROM pg_constraint con
+LEFT JOIN pg_class ref ON ref.oid = con.confrelid
+LEFT JOIN pg_namespace ref_ns ON ref_ns.oid = ref.relnamespace
+WHERE con.conrelid = $1
+  AND con.contype IN ('p', 'u', 'f', 'c', 'x')
+  AND NOT EXISTS (
+      SELECT 1 FROM pg_constraint parent
+      WHERE parent.oid = con.conparentid AND parent.conrelid = con.conrelid)
+ORDER BY con.conname, con.oid
