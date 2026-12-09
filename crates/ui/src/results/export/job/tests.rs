@@ -263,6 +263,31 @@ async fn a_query_streams_every_batch_to_the_file(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+async fn the_export_ends_with_the_script_without_waiting_for_its_stream_to_close(
+    cx: &mut TestAppContext,
+) {
+    let file = Shared::default();
+    let (mut events, _) = Scripted::new(query(vec![rows(0..2)], Outcome::Completed));
+    // A stream that stays open after `Ended`, as a channel whose sender lives on does.
+    let asked_after_end = Rc::new(Cell::new(false));
+    let asked = asked_after_end.clone();
+    events.more = Some(Box::new(move || {
+        asked.set(true);
+        None
+    }));
+    let end = export(
+        cx,
+        ExportSource::Query(Box::new(events)),
+        ExportFormat::Csv(CsvOptions::default()),
+        file.clone(),
+        &Progress::default(),
+    )
+    .await;
+    assert_eq!(end, ExportEnd::Done { rows: 2 });
+    assert!(!asked_after_end.get(), "nothing is read after the end");
+}
+
+#[gpui_kit::test]
 async fn ten_million_rows_stream_through_one_batch_at_a_time(cx: &mut TestAppContext) {
     const BATCH: i32 = 1000;
     const TOTAL: i32 = 10_000_000;

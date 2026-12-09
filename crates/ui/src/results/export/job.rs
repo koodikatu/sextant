@@ -202,11 +202,14 @@ impl Target<'_> {
         let mut failure: Option<ExportFailure> = None;
         let mut statement_error: Option<QueryError> = None;
         let mut outcome = None;
+        // `Ended` is the last event of a script: the export doesn't wait for the stream to
+        // close after it.
         while let Some(event) = events.next().await {
+            if let Event::Ended(ended) = event {
+                outcome = Some(ended);
+                break;
+            }
             if failure.is_some() || self.progress.is_canceled() {
-                if let Event::Ended(ended) = event {
-                    outcome = Some(ended);
-                }
                 continue;
             }
             match event {
@@ -247,8 +250,10 @@ impl Target<'_> {
                     result: Err(failed),
                     ..
                 } => statement_error = Some(failed.error),
-                Event::Ended(ended) => outcome = Some(ended),
-                Event::Started { .. } | Event::Notice { .. } | Event::Finished { .. } => {}
+                Event::Started { .. }
+                | Event::Notice { .. }
+                | Event::Finished { .. }
+                | Event::Ended(_) => {}
             }
         }
         *self.progress.cancel_query.borrow_mut() = None;
