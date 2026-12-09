@@ -22,7 +22,8 @@ proposed upstream.
   composites, ...). Text is the only readable form of a type Sextant doesn't know, and the only
   format of a type without a binary send function, which would otherwise fail the whole query.
   See ADR 0016.
-- **Remove when:** a `tokio-postgres` release lets the caller choose result formats per column.
+- **Remove when:** a `tokio-postgres` release lets the caller choose result formats per column
+  (#76).
   Then switch `sextant_pg::execute` to that API, delete this directory's crate and patch, and
   remove the `[patch.crates-io]` entry.
 - **Updating to a new release:** copy the new release's package into `tokio-postgres/`, drop the

@@ -51,6 +51,6 @@ Options considered:
   `query` methods still request binary for every column.
 - We carry a patch until upstream offers the same: each `tokio-postgres` upgrade re-applies it,
   and Dependabot can no longer bump the crate on its own. Proposing the patch upstream is
-  tracked separately.
+  tracked in #76.
 - The vendored crate also opens the door to fetching from the unnamed portal with a row limit,
   which ADR 0013 leaves for later.
