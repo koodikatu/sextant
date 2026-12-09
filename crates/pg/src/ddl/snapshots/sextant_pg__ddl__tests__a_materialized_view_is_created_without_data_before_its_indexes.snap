@@ -1,0 +1,11 @@
+---
+source: crates/pg/src/ddl/tests.rs
+expression: "render(&view, &keywords())"
+---
+CREATE MATERIALIZED VIEW shop.totals AS
+ SELECT 1 AS one
+  WITH NO DATA;
+
+COMMENT ON MATERIALIZED VIEW shop.totals IS 'Totals';
+
+CREATE INDEX totals_idx ON shop.totals USING btree (one);

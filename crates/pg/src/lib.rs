@@ -37,6 +37,7 @@
 //! ```
 
 pub mod connect;
+pub mod ddl;
 mod error;
 mod execute;
 pub mod introspect;
