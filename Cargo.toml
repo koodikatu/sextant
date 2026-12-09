@@ -52,6 +52,9 @@ tokio-postgres = "0.7"
 # Hashes for SCRAM channel binding (`sextant-pg`), independent of the TLS crypto provider. Already
 # in the tree through tokio-postgres.
 sha2 = "0.11"
+# TCP keepalives on the sockets Sextant opens to servers (`sextant-pg`, ADR 0015). Already in the
+# tree through tokio and tokio-postgres.
+socket2 = { version = "0.6", features = ["all"] }
 
 # TLS for PostgreSQL connections (`sextant-pg`). rustls with the aws-lc-rs provider, for
 # post-quantum key exchange (ADR 0012). AWS-LC is built from source with the C compiler; no

@@ -278,6 +278,12 @@ impl ConnectionProfile {
         }
     }
 
+    /// Whether destructive statements on this connection need the user's confirmation: it is
+    /// tagged [`Environment::Production`].
+    pub fn is_protected(&self) -> bool {
+        self.environment == Some(Environment::Production)
+    }
+
     /// Checks that the profile can be saved and used. Returns the first problem found.
     pub fn validate(&self) -> Result<(), ProfileError> {
         if self.name.trim().is_empty() {
@@ -345,6 +351,7 @@ mod tests {
         assert_eq!(profile.tls.mode, SslMode::Prefer);
         assert!(profile.save_password);
         assert!(!profile.read_only);
+        assert!(!profile.is_protected());
         assert_eq!((profile.environment, profile.color), (None, None));
         assert!(profile.database.is_empty() && profile.user.is_empty());
         assert_eq!(profile.validate(), Ok(()));
@@ -433,6 +440,11 @@ mod tests {
             assert_eq!(ProfileColor::from_key(color.key()), Some(color));
         }
         assert_eq!(Environment::from_key("prod"), None);
+        let mut profile = ConnectionProfile::new("shop", "db.test");
+        for env in Environment::ALL {
+            profile.environment = Some(env);
+            assert_eq!(profile.is_protected(), env == Environment::Production);
+        }
         assert_eq!(ProfileColor::from_key("pink"), None);
     }
 

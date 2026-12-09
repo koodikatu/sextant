@@ -1,0 +1,1338 @@
+//! The schema browser in a window, driven from the keyboard, loading from a stand-in source
+//! whose loads the tests hold, release, fail and watch being cancelled.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use gpui_kit::test::TestQueryExt as _;
+use gpui_kit::test::TestWindowExt as _;
+use gpui_kit::{
+    AnyWindowHandle, AppContext as _, ElementId, Entity, Focusable as _, Role, TestAppContext,
+    WindowOptions,
+};
+use sextant_core::connection::ProfileId;
+use sextant_core::schema::{
+    Column, Constraint, ConstraintKind, Index, MaterializedView, ObjectId, Oid, Page, PageCursor,
+    PageRequest, Persistence, Schema, SchemaObject, SchemaObjectKind, Sequence, Table, TableKind,
+    View,
+};
+use sextant_pg::QueryError;
+use sextant_pg::ddl::{Ddl, Keywords, Unsupported};
+use std::rc::Rc;
+use tokio::sync::oneshot;
+
+use super::go_to::{self, GoToObject as GoToDialog, Target};
+use super::*;
+
+const CATALOG: Oid = Oid(11);
+const PUBLIC: Oid = Oid(2200);
+const SHOP: Oid = Oid(16_400);
+const ORDERS: Oid = Oid(16_500);
+const CUSTOMERS: Oid = Oid(16_501);
+const ORDER: Oid = Oid(16_502);
+const ITEMS: Oid = Oid(16_503);
+const SEQUENCE: Oid = Oid(16_510);
+const VIEW: Oid = Oid(16_520);
+const MATVIEW: Oid = Oid(16_530);
+const PARTITIONED: Oid = Oid(16_540);
+const PG_CLASS: Oid = Oid(1259);
+const NOTES: Oid = Oid(16_600);
+
+const ORDERS_DDL: &str = "CREATE TABLE shop.orders (\n    id integer NOT NULL\n);\n";
+
+/// One load the browser asked for.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum Call {
+    Keywords,
+    Schemas(PageRequest),
+    Objects(Oid, SchemaObjectKind, PageRequest),
+    Columns(Oid),
+    Constraints(Oid),
+    Indexes(Oid),
+    Ddl(Oid),
+}
+
+impl Call {
+    fn folder(schema: Oid, kind: SchemaObjectKind) -> impl Fn(&Call) -> bool {
+        move |call| matches!(call, Call::Objects(s, k, _) if *s == schema && *k == kind)
+    }
+}
+
+/// The catalog the stand-in serves.
+#[derive(Default)]
+struct Catalog {
+    schemas: Vec<Schema>,
+    objects: HashMap<(Oid, SchemaObjectKind), Vec<SchemaObject>>,
+    columns: HashMap<Oid, Vec<Column>>,
+    constraints: HashMap<Oid, Vec<Constraint>>,
+    indexes: HashMap<Oid, Vec<Index>>,
+    ddl: HashMap<Oid, Ddl>,
+}
+
+/// Which loads fail.
+type Failing = Box<dyn Fn(&Call) -> bool + Send>;
+
+struct Shared {
+    catalog: Catalog,
+    /// While true, loads wait for [`Fake::release`].
+    hold: bool,
+    /// Loads that fail, with this message.
+    failing: Option<Failing>,
+    pending: Vec<(u64, Call, oneshot::Sender<bool>)>,
+    next: u64,
+    calls: Vec<Call>,
+    cancelled: Vec<Call>,
+}
+
+/// A schema source serving [`Catalog`].
+#[derive(Clone)]
+struct Fake(Arc<Mutex<Shared>>);
+
+impl Fake {
+    fn new(catalog: Catalog) -> Self {
+        Self(Arc::new(Mutex::new(Shared {
+            catalog,
+            hold: false,
+            failing: None,
+            pending: Vec::new(),
+            next: 0,
+            calls: Vec::new(),
+            cancelled: Vec::new(),
+        })))
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Shared> {
+        self.0.lock().unwrap()
+    }
+
+    fn hold(&self, hold: bool) {
+        self.lock().hold = hold;
+    }
+
+    fn fail(&self, failing: impl Fn(&Call) -> bool + Send + 'static) {
+        self.lock().failing = Some(Box::new(failing));
+    }
+
+    fn calls(&self) -> Vec<Call> {
+        self.lock().calls.clone()
+    }
+
+    fn pending(&self) -> Vec<Call> {
+        self.lock()
+            .pending
+            .iter()
+            .map(|(_, call, _)| call.clone())
+            .collect()
+    }
+
+    fn cancelled(&self) -> Vec<Call> {
+        self.lock().cancelled.clone()
+    }
+
+    /// Lets every held load finish.
+    fn release(&self) {
+        for (_, _, done) in std::mem::take(&mut self.lock().pending) {
+            done.send(true).ok();
+        }
+    }
+
+    fn load<T: Send + 'static>(&self, call: Call, result: impl FnOnce(&Catalog) -> T) -> Load<T> {
+        let mut shared = self.lock();
+        shared.calls.push(call.clone());
+        let fails = shared
+            .failing
+            .as_ref()
+            .is_some_and(|failing| failing(&call));
+        let result = if fails {
+            Err(QueryError::Protocol("the catalog is unavailable".into()))
+        } else {
+            Ok(result(&shared.catalog))
+        };
+        if !shared.hold {
+            return Load::ready(result);
+        }
+        let (done, wait) = oneshot::channel();
+        let id = shared.next;
+        shared.next += 1;
+        shared.pending.push((id, call, done));
+        let this = self.clone();
+        Load {
+            result: Box::pin(async move {
+                match wait.await {
+                    Ok(true) => result,
+                    _ => Err(QueryError::Canceled),
+                }
+            }),
+            cancel: Arc::new(move || {
+                let mut shared = this.lock();
+                if let Some(at) = shared.pending.iter().position(|(i, ..)| *i == id) {
+                    let (_, call, done) = shared.pending.remove(at);
+                    shared.cancelled.push(call);
+                    done.send(false).ok();
+                }
+            }),
+        }
+    }
+}
+
+/// The page of `items` that `page` asks for, by name then OID, as the introspector pages.
+fn page_of<T: Clone>(items: &[T], id: impl Fn(&T) -> &ObjectId, page: &PageRequest) -> Page<T> {
+    let mut sorted: Vec<T> = items.to_vec();
+    sorted.sort_by(|a, b| {
+        let (a, b) = (id(a), id(b));
+        (a.name.as_str(), a.oid.0).cmp(&(b.name.as_str(), b.oid.0))
+    });
+    let start = page.after.as_ref().map_or(0, |after| {
+        sorted
+            .iter()
+            .take_while(|item| {
+                let item = id(item);
+                (item.name.as_str(), item.oid.0) <= (after.name.as_str(), after.oid.0)
+            })
+            .count()
+    });
+    let limit = page.effective_limit() as usize;
+    let items: Vec<T> = sorted.into_iter().skip(start).collect();
+    let more = items.len() > limit;
+    let items: Vec<T> = items.into_iter().take(limit).collect();
+    let next = more
+        .then(|| items.last().map(|last| PageCursor::after(id(last))))
+        .flatten();
+    Page { items, next }
+}
+
+impl SchemaSource for Fake {
+    fn keywords(&self) -> Load<Keywords> {
+        self.load(Call::Keywords, |_| {
+            Keywords::new(["order", "select", "user"])
+        })
+    }
+
+    fn schemas(&self, page: PageRequest) -> Load<Page<Schema>> {
+        self.load(Call::Schemas(page.clone()), move |catalog| {
+            page_of(&catalog.schemas, |schema| &schema.id, &page)
+        })
+    }
+
+    fn objects(
+        &self,
+        schema: Oid,
+        kind: SchemaObjectKind,
+        page: PageRequest,
+    ) -> Load<Page<SchemaObject>> {
+        self.load(Call::Objects(schema, kind, page.clone()), move |catalog| {
+            let objects = catalog.objects.get(&(schema, kind));
+            page_of(
+                objects.map_or(&[][..], Vec::as_slice),
+                SchemaObject::id,
+                &page,
+            )
+        })
+    }
+
+    fn columns(&self, relation: Oid) -> Load<Vec<Column>> {
+        self.load(Call::Columns(relation), move |catalog| {
+            catalog.columns.get(&relation).cloned().unwrap_or_default()
+        })
+    }
+
+    fn constraints(&self, table: Oid) -> Load<Vec<Constraint>> {
+        self.load(Call::Constraints(table), move |catalog| {
+            catalog.constraints.get(&table).cloned().unwrap_or_default()
+        })
+    }
+
+    fn indexes(&self, table: Oid) -> Load<Vec<Index>> {
+        self.load(Call::Indexes(table), move |catalog| {
+            catalog.indexes.get(&table).cloned().unwrap_or_default()
+        })
+    }
+
+    fn ddl(&self, relation: Oid) -> Load<Option<Ddl>> {
+        self.load(Call::Ddl(relation), move |catalog| {
+            catalog.ddl.get(&relation).cloned()
+        })
+    }
+}
+
+fn schema(oid: Oid, name: &str) -> Schema {
+    Schema {
+        id: ObjectId::new(oid.0, name),
+        owner: "app".into(),
+        is_system: name.starts_with("pg_"),
+        comment: None,
+    }
+}
+
+fn table(schema: Oid, oid: Oid, name: &str) -> SchemaObject {
+    SchemaObject::Table(Table {
+        id: ObjectId::new(oid.0, name),
+        schema,
+        kind: TableKind::Ordinary,
+        persistence: Persistence::Permanent,
+        is_partition: false,
+        estimated_rows: Some(1234.0),
+        owner: "app".into(),
+        comment: None,
+    })
+}
+
+fn column(position: i16, name: &str, data_type: &str, nullable: bool) -> Column {
+    Column {
+        position,
+        name: name.into(),
+        data_type: data_type.into(),
+        type_oid: Oid(23),
+        nullable,
+        default: None,
+        identity: None,
+        generated: None,
+        collation: None,
+        comment: None,
+    }
+}
+
+fn constraint(
+    oid: u32,
+    name: &str,
+    kind: ConstraintKind,
+    columns: &[&str],
+    definition: &str,
+) -> Constraint {
+    Constraint {
+        id: ObjectId::new(oid, name),
+        table: ORDERS,
+        kind,
+        columns: columns.iter().map(|c| (*c).into()).collect(),
+        definition: definition.into(),
+        deferrable: false,
+        initially_deferred: false,
+        validated: true,
+        enforced: true,
+        foreign_key: None,
+        comment: None,
+    }
+}
+
+/// `pg_catalog` with one table; `public` with a table; `shop` with tables (one named with a
+/// keyword, one partitioned), a view, a materialized view and a sequence.
+fn catalog() -> Catalog {
+    let mut catalog = Catalog {
+        schemas: vec![
+            schema(CATALOG, "pg_catalog"),
+            schema(PUBLIC, "public"),
+            schema(SHOP, "shop"),
+        ],
+        ..Catalog::default()
+    };
+    let mut partitioned = table(SHOP, PARTITIONED, "events");
+    if let SchemaObject::Table(table) = &mut partitioned {
+        table.kind = TableKind::Partitioned;
+    }
+    catalog.objects.insert(
+        (SHOP, SchemaObjectKind::Table),
+        vec![
+            table(SHOP, ORDERS, "orders"),
+            table(SHOP, CUSTOMERS, "customers"),
+            table(SHOP, ORDER, "order"),
+            table(SHOP, ITEMS, "order_items"),
+            partitioned,
+        ],
+    );
+    catalog.objects.insert(
+        (SHOP, SchemaObjectKind::View),
+        vec![SchemaObject::View(View {
+            id: ObjectId::new(VIEW.0, "big_orders"),
+            schema: SHOP,
+            owner: "app".into(),
+            comment: Some("Orders over 100".into()),
+        })],
+    );
+    catalog.objects.insert(
+        (SHOP, SchemaObjectKind::MaterializedView),
+        vec![SchemaObject::MaterializedView(MaterializedView {
+            id: ObjectId::new(MATVIEW.0, "daily_totals"),
+            schema: SHOP,
+            is_populated: false,
+            owner: "app".into(),
+            comment: None,
+        })],
+    );
+    catalog.objects.insert(
+        (SHOP, SchemaObjectKind::Sequence),
+        vec![SchemaObject::Sequence(Sequence {
+            id: ObjectId::new(SEQUENCE.0, "invoice_no"),
+            schema: SHOP,
+            data_type: "bigint".into(),
+            start: 1,
+            increment: 1,
+            min: 1,
+            max: i64::MAX,
+            cache: 1,
+            cycles: false,
+            owned_by: None,
+            owner: "app".into(),
+            comment: None,
+        })],
+    );
+    catalog.objects.insert(
+        (PUBLIC, SchemaObjectKind::Table),
+        vec![table(PUBLIC, NOTES, "notes")],
+    );
+    catalog.objects.insert(
+        (CATALOG, SchemaObjectKind::Table),
+        vec![table(CATALOG, PG_CLASS, "pg_class")],
+    );
+    catalog.columns.insert(
+        ORDERS,
+        vec![
+            column(1, "id", "integer", false),
+            column(2, "customer_id", "integer", true),
+            Column {
+                default: Some("now()".into()),
+                ..column(3, "placed_at", "timestamp with time zone", false)
+            },
+        ],
+    );
+    catalog.constraints.insert(
+        ORDERS,
+        vec![
+            constraint(
+                1,
+                "orders_pkey",
+                ConstraintKind::PrimaryKey,
+                &["id"],
+                "PRIMARY KEY (id)",
+            ),
+            constraint(
+                2,
+                "orders_customer_id_fkey",
+                ConstraintKind::ForeignKey,
+                &["customer_id"],
+                "FOREIGN KEY (customer_id) REFERENCES shop.customers(id)",
+            ),
+        ],
+    );
+    catalog.indexes.insert(
+        ORDERS,
+        vec![Index {
+            id: ObjectId::new(3, "orders_placed_at_idx"),
+            table: ORDERS,
+            method: "btree".into(),
+            is_unique: false,
+            is_primary: false,
+            is_valid: true,
+            nulls_not_distinct: false,
+            key_columns: vec!["placed_at".into()],
+            included_columns: vec![],
+            predicate: None,
+            definition: "CREATE INDEX orders_placed_at_idx ON shop.orders USING btree (placed_at)"
+                .into(),
+            comment: None,
+        }],
+    );
+    catalog.ddl.insert(ORDERS, Ddl::Sql(ORDERS_DDL.into()));
+    catalog
+        .ddl
+        .insert(PARTITIONED, Ddl::Unsupported(Unsupported::PartitionedTable));
+    catalog
+}
+
+struct Harness {
+    window: AnyWindowHandle,
+    browser: Entity<SchemaBrowser>,
+    fake: Fake,
+    events: Arc<Mutex<Vec<BrowserEvent>>>,
+}
+
+impl Harness {
+    /// A browser of [`catalog`] with pages of `page_size`, focused, with its schemas loaded
+    /// unless `hold`.
+    async fn open(cx: &mut TestAppContext, page_size: u32, hold: bool) -> Self {
+        Self::open_with(cx, Fake::new(catalog()), page_size, hold).await
+    }
+
+    async fn open_with(cx: &mut TestAppContext, fake: Fake, page_size: u32, hold: bool) -> Self {
+        cx.update(crate::init);
+        fake.hold(hold);
+        let source = fake.clone();
+        let events: Arc<Mutex<Vec<BrowserEvent>>> = Arc::default();
+        let seen = events.clone();
+        let (window, browser) = cx
+            .update(|cx| {
+                gpui_kit::open_window(WindowOptions::default(), cx, move |_, cx| {
+                    let browser = cx.new(|cx| {
+                        SchemaBrowser::new(ProfileId::new("local"), Rc::new(source), page_size, cx)
+                    });
+                    cx.subscribe(&browser, move |_, event: &BrowserEvent, _| {
+                        seen.lock().unwrap().push(event.clone());
+                    })
+                    .detach();
+                    browser
+                })
+            })
+            .await
+            .unwrap();
+        let harness = Self {
+            window,
+            browser,
+            fake,
+            events,
+        };
+        let browser = harness.browser.clone();
+        cx.update_window(window, |_, window, cx| {
+            browser.read(cx).focus_handle(cx).focus(window, cx);
+        })
+        .unwrap();
+        harness.render(cx);
+        harness
+    }
+
+    fn render(&self, cx: &mut TestAppContext) {
+        // Two frames: a scroll asked for in one is laid out in the next.
+        for _ in 0..2 {
+            cx.run_until_parked();
+            cx.update_window(self.window, |_, window, cx| window.render_frame(cx))
+                .unwrap();
+        }
+        cx.run_until_parked();
+    }
+
+    fn press(&self, cx: &mut TestAppContext, keys: &str) {
+        cx.simulate_keystrokes(self.window, keys);
+        self.render(cx);
+    }
+
+    fn type_text(&self, cx: &mut TestAppContext, text: &str) {
+        cx.simulate_input(self.window, text);
+        self.render(cx);
+    }
+
+    fn release(&self, cx: &mut TestAppContext) {
+        self.fake.release();
+        self.render(cx);
+    }
+
+    /// Waits as long as the selection must rest before the details load.
+    fn rest(&self, cx: &mut TestAppContext) {
+        cx.executor().advance_clock(DETAILS_DELAY);
+        self.render(cx);
+    }
+
+    /// The tree's rows built in the window, in order: each one's index and text.
+    fn built_rows(&self, cx: &mut TestAppContext) -> Vec<(usize, String)> {
+        let mut built: Vec<(usize, String)> = cx
+            .update_window(self.window, |_, window, _| {
+                window
+                    .elements()
+                    .into_iter()
+                    .filter(|element| element.role() == Some(Role::TreeItem))
+                    .filter_map(|element| {
+                        let label = element.label()?.to_owned();
+                        match element.path().last()? {
+                            ElementId::NamedInteger(name, index) if name == "schema-row" => {
+                                Some((*index as usize, label))
+                            }
+                            _ => None,
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap();
+        built.sort();
+        built.dedup();
+        built
+    }
+
+    /// The tree's rows built in the window, in order, as text indented two spaces a level.
+    fn rows(&self, cx: &mut TestAppContext) -> Vec<String> {
+        let rows = self.browser.read_with(cx, |b, _| b.tree().rows().to_vec());
+        self.built_rows(cx)
+            .into_iter()
+            .map(|(index, label)| format!("{}{label}", "  ".repeat(rows[index].depth)))
+            .collect()
+    }
+
+    /// The selected row's text, if it is built.
+    fn selected(&self, cx: &mut TestAppContext) -> Option<String> {
+        let index = self
+            .browser
+            .read_with(cx, |b, _| b.tree().selected_index())?;
+        self.built_rows(cx)
+            .into_iter()
+            .find(|(i, _)| *i == index)
+            .map(|(_, label)| label)
+    }
+
+    /// The accessible labels in the window.
+    fn labels(&self, cx: &mut TestAppContext) -> Vec<String> {
+        cx.update_window(self.window, |_, window, _| {
+            window
+                .elements()
+                .into_iter()
+                .filter_map(|element| element.label().map(String::from))
+                .collect()
+        })
+        .unwrap()
+    }
+
+    fn has_label(&self, cx: &mut TestAppContext, label: &str) -> bool {
+        self.labels(cx).iter().any(|l| l == label)
+    }
+
+    fn details(&self, cx: &mut TestAppContext) -> Option<DetailsState> {
+        self.browser.read_with(cx, |b, _| b.details().cloned())
+    }
+
+    fn details_focused(&self, cx: &mut TestAppContext) -> bool {
+        let browser = self.browser.clone();
+        cx.update_window(self.window, |_, window, cx| {
+            browser.read(cx).details_focus_handle().is_focused(window)
+        })
+        .unwrap()
+    }
+
+    fn tree_focused(&self, cx: &mut TestAppContext) -> bool {
+        let browser = self.browser.clone();
+        cx.update_window(self.window, |_, window, cx| {
+            browser.read(cx).focus_handle(cx).is_focused(window)
+        })
+        .unwrap()
+    }
+
+    /// Selects `shop`, expands it and its tables, and waits for them.
+    fn open_shop_tables(&self, cx: &mut TestAppContext) {
+        self.press(cx, "home down down right right right");
+        self.release(cx);
+    }
+
+    /// Selects the built row reading `label`.
+    fn select(&self, cx: &mut TestAppContext, label: &str) {
+        let index = self
+            .built_rows(cx)
+            .into_iter()
+            .find(|(_, row)| row == label)
+            .map(|(index, _)| index)
+            .unwrap_or_else(|| panic!("no row {label:?} in {:?}", self.rows(cx)));
+        self.browser
+            .update(cx, |browser, cx| browser.select_row(index, cx));
+        self.render(cx);
+    }
+}
+
+#[gpui_kit::test]
+async fn schemas_load_when_the_browser_opens_and_folders_load_on_expand(cx: &mut TestAppContext) {
+    let h = Harness::open(cx, 100, true).await;
+    assert_eq!(
+        h.rows(cx),
+        ["Loading…"],
+        "a spinner row while the schemas load"
+    );
+    assert!(
+        h.fake
+            .pending()
+            .contains(&Call::Schemas(PageRequest::first(100)))
+    );
+
+    h.release(cx);
+    assert_eq!(h.rows(cx), ["pg_catalog", "public", "shop"]);
+    assert_eq!(h.selected(cx), None);
+
+    // Down selects the first row; the arrows move through the schemas.
+    h.press(cx, "down down down");
+    assert_eq!(h.selected(cx).as_deref(), Some("shop"));
+    h.press(cx, "right");
+    assert_eq!(
+        h.rows(cx),
+        [
+            "pg_catalog",
+            "public",
+            "shop",
+            "  Tables",
+            "  Views",
+            "  Materialized views",
+            "  Sequences",
+            "  Functions",
+            "  Types",
+        ],
+        "a schema opens to one folder per kind, without loading anything"
+    );
+    assert!(h.fake.pending().is_empty());
+
+    // Right again moves into the first folder, and once more expands it, which loads it.
+    h.press(cx, "right right");
+    assert_eq!(h.selected(cx).as_deref(), Some("Tables"));
+    assert_eq!(
+        h.fake.pending(),
+        [Call::Objects(
+            SHOP,
+            SchemaObjectKind::Table,
+            PageRequest::first(100)
+        )]
+    );
+    assert!(h.rows(cx).contains(&"    Loading…".to_owned()));
+
+    h.release(cx);
+    let rows = h.rows(cx);
+    assert_eq!(
+        rows[3..9],
+        [
+            "  Tables, 5",
+            "    customers",
+            "    events, partitioned table",
+            "    order",
+            "    order_items",
+            "    orders",
+        ],
+        "objects in name order, with their count on the folder"
+    );
+
+    // Left collapses the folder, left again moves to the schema, and once more collapses it.
+    h.press(cx, "left");
+    assert_eq!(h.rows(cx).len(), 9);
+    h.press(cx, "left left");
+    assert_eq!(h.rows(cx), ["pg_catalog", "public", "shop"]);
+    assert_eq!(h.selected(cx).as_deref(), Some("shop"));
+
+    // Opening it again shows what was loaded without loading it again.
+    let calls = h.fake.calls().len();
+    h.press(cx, "right right right");
+    assert_eq!(h.rows(cx).len(), 14);
+    assert_eq!(h.fake.calls().len(), calls);
+}
+
+#[gpui_kit::test]
+async fn collapsing_a_folder_while_it_loads_cancels_the_load(cx: &mut TestAppContext) {
+    let h = Harness::open(cx, 100, true).await;
+    h.release(cx);
+    h.press(cx, "home down down right right right");
+    let tables = Call::Objects(SHOP, SchemaObjectKind::Table, PageRequest::first(100));
+    assert_eq!(h.fake.pending(), std::slice::from_ref(&tables));
+    assert_eq!(
+        h.browser.read_with(cx, |b, _| b.loading()),
+        [Container::Folder(SHOP, SchemaObjectKind::Table)]
+    );
+
+    h.press(cx, "left");
+    assert_eq!(
+        h.fake.cancelled(),
+        [tables],
+        "collapsing sends a cancel request"
+    );
+    assert!(h.fake.pending().is_empty());
+    assert!(h.browser.read_with(cx, |b, _| b.loading().is_empty()));
+    assert_eq!(
+        h.browser.read_with(cx, |b, _| b
+            .tree()
+            .state(Container::Folder(SHOP, SchemaObjectKind::Table))
+            .clone()),
+        LoadState::NotLoaded,
+        "the folder loads again when it is expanded again"
+    );
+
+    h.press(cx, "right");
+    assert_eq!(h.fake.pending().len(), 1);
+    h.release(cx);
+    assert!(h.rows(cx).contains(&"    orders".to_owned()));
+}
+
+#[gpui_kit::test]
+async fn closing_the_browser_cancels_what_still_loads(cx: &mut TestAppContext) {
+    let h = Harness::open(cx, 100, true).await;
+    h.release(cx);
+    h.press(cx, "home down down right right right");
+    assert_eq!(h.fake.pending().len(), 1);
+
+    let window = h.window;
+    let Harness { browser, fake, .. } = h;
+    drop(browser);
+    cx.update_window(window, |_, window, _| window.remove_window())
+        .unwrap();
+    cx.run_until_parked();
+    assert_eq!(
+        fake.cancelled(),
+        [Call::Objects(
+            SHOP,
+            SchemaObjectKind::Table,
+            PageRequest::first(100)
+        )]
+    );
+}
+
+#[gpui_kit::test]
+async fn large_folders_load_a_page_at_a_time(cx: &mut TestAppContext) {
+    let h = Harness::open(cx, 2, false).await;
+    assert_eq!(h.rows(cx), ["pg_catalog", "public", "Load more"]);
+    assert_eq!(
+        h.fake
+            .calls()
+            .iter()
+            .filter(|c| matches!(c, Call::Schemas(_)))
+            .count(),
+        1
+    );
+
+    h.press(cx, "end enter");
+    assert_eq!(h.rows(cx), ["pg_catalog", "public", "shop"]);
+
+    h.open_shop_tables(cx);
+    let rows = h.rows(cx);
+    assert_eq!(rows[3], "  Tables, 2+", "the count says more remain");
+    assert_eq!(
+        rows[4..7],
+        [
+            "    customers",
+            "    events, partitioned table",
+            "    Load more"
+        ]
+    );
+
+    // Enter on "Load more" loads the next page after the last name shown.
+    h.select(cx, "Load more");
+    h.press(cx, "enter");
+    assert!(h.fake.calls().contains(&Call::Objects(
+        SHOP,
+        SchemaObjectKind::Table,
+        PageRequest::after(
+            PageCursor::after(&ObjectId::new(PARTITIONED.0, "events")),
+            2
+        )
+    )));
+    h.select(cx, "Load more");
+    h.press(cx, "enter");
+    assert_eq!(
+        h.rows(cx)[3..9],
+        [
+            "  Tables, 5",
+            "    customers",
+            "    events, partitioned table",
+            "    order",
+            "    order_items",
+            "    orders",
+        ]
+    );
+}
+
+#[gpui_kit::test]
+async fn a_failed_load_says_why_and_enter_tries_again(cx: &mut TestAppContext) {
+    let h = Harness::open(cx, 100, false).await;
+    h.fake.fail(Call::folder(SHOP, SchemaObjectKind::Table));
+    h.open_shop_tables(cx);
+    let rows = h.rows(cx);
+    assert!(
+        rows.iter().any(|row| row.starts_with("    Couldn't load: ")
+            && row.contains("the catalog is unavailable")
+            && row.ends_with("Press Enter to try again.")),
+        "{rows:?}"
+    );
+
+    h.fake.lock().failing = None;
+    h.press(cx, "down enter");
+    assert!(h.rows(cx).contains(&"    orders".to_owned()));
+}
+
+#[gpui_kit::test]
+async fn typing_filters_the_loaded_objects_and_escape_clears(cx: &mut TestAppContext) {
+    let h = Harness::open(cx, 100, false).await;
+    h.open_shop_tables(cx);
+    h.select(cx, "orders");
+
+    h.type_text(cx, "ORD");
+    assert_eq!(
+        h.rows(cx),
+        [
+            "shop",
+            "  Tables, 5",
+            "    order",
+            "    order_items",
+            "    orders",
+        ],
+        "only matching objects, under their schema and folder, ignoring case"
+    );
+    assert!(h.has_label(cx, "Filter: ORD (Esc clears)"));
+    assert_eq!(
+        h.selected(cx).as_deref(),
+        Some("orders"),
+        "the selection stays"
+    );
+
+    h.type_text(cx, "er_");
+    assert_eq!(h.rows(cx), ["shop", "  Tables, 5", "    order_items"]);
+    assert_eq!(h.selected(cx).as_deref(), Some("order_items"));
+
+    h.type_text(cx, "x");
+    assert!(h.rows(cx).is_empty());
+    assert!(h.has_label(
+        cx,
+        "No loaded object contains \"ORDer_x\". Open its folder first, or use \"Go to object\"."
+    ));
+
+    h.press(cx, "backspace backspace backspace");
+    assert_eq!(
+        h.browser.read_with(cx, |b, _| b.tree().filter().to_owned()),
+        "ORDe"
+    );
+    assert_eq!(h.rows(cx).len(), 5);
+
+    h.press(cx, "escape");
+    assert!(!h.browser.read_with(cx, |b, _| b.tree().filtering()));
+    assert_eq!(h.rows(cx).len(), 14);
+    assert_eq!(
+        h.selected(cx).as_deref(),
+        Some("order_items"),
+        "clearing keeps the selected object, now shown in its place"
+    );
+}
+
+#[gpui_kit::test]
+async fn details_load_once_the_selection_rests(cx: &mut TestAppContext) {
+    let h = Harness::open(cx, 100, false).await;
+    h.open_shop_tables(cx);
+    let details_calls = |h: &Harness| {
+        h.fake
+            .calls()
+            .into_iter()
+            .filter(|c| {
+                matches!(
+                    c,
+                    Call::Columns(_) | Call::Constraints(_) | Call::Indexes(_) | Call::Ddl(_)
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+
+    // Passing over objects with the arrows doesn't load them.
+    h.select(cx, "customers");
+    h.press(cx, "down down down down");
+    assert_eq!(h.selected(cx).as_deref(), Some("orders"));
+    assert!(details_calls(&h).is_empty());
+    assert!(matches!(h.details(cx), Some(DetailsState::Loading(_))));
+    assert!(h.has_label(cx, "Loading…"));
+
+    h.rest(cx);
+    assert_eq!(
+        details_calls(&h),
+        [
+            Call::Columns(ORDERS),
+            Call::Constraints(ORDERS),
+            Call::Indexes(ORDERS),
+            Call::Ddl(ORDERS)
+        ],
+        "a table's columns, keys, indexes and DDL load together"
+    );
+    let Some(DetailsState::Loaded(details)) = h.details(cx) else {
+        panic!("details loaded");
+    };
+    assert_eq!(details.columns.len(), 3);
+    let labels = h.labels(cx);
+    for label in [
+        "shop.orders",
+        "Columns",
+        "Keys and constraints",
+        "Indexes",
+        "DDL",
+        ORDERS_DDL,
+    ] {
+        assert!(
+            labels.contains(&label.to_owned()),
+            "{label:?} in {labels:?}"
+        );
+    }
+
+    // A partitioned table says its DDL isn't generated; a sequence loads only its DDL.
+    h.press(cx, "up up up");
+    h.rest(cx);
+    assert_eq!(h.selected(cx).as_deref(), Some("events, partitioned table"));
+    let Some(DetailsState::Loaded(details)) = h.details(cx) else {
+        panic!("details loaded");
+    };
+    assert_eq!(
+        details.ddl,
+        Some(Ddl::Unsupported(Unsupported::PartitionedTable))
+    );
+
+    // Selecting a folder clears the details.
+    h.select(cx, "Tables, 5");
+    assert_eq!(h.details(cx), None);
+    assert!(h.has_label(cx, "Details"));
+}
+
+#[gpui_kit::test]
+async fn a_new_selection_cancels_the_details_still_loading(cx: &mut TestAppContext) {
+    let h = Harness::open(cx, 100, false).await;
+    h.open_shop_tables(cx);
+    h.select(cx, "orders");
+    h.fake.hold(true);
+    h.rest(cx);
+    assert_eq!(h.fake.pending().len(), 4);
+
+    h.select(cx, "customers");
+    let mut cancelled = h.fake.cancelled();
+    cancelled.sort_by_key(|c| format!("{c:?}"));
+    assert_eq!(
+        cancelled,
+        [
+            Call::Columns(ORDERS),
+            Call::Constraints(ORDERS),
+            Call::Ddl(ORDERS),
+            Call::Indexes(ORDERS)
+        ]
+    );
+    h.fake.hold(false);
+    h.rest(cx);
+    let Some(DetailsState::Loaded(details)) = h.details(cx) else {
+        panic!("details loaded");
+    };
+    assert_eq!(details.object.id().oid, CUSTOMERS);
+}
+
+#[gpui_kit::test]
+async fn details_that_fail_say_why(cx: &mut TestAppContext) {
+    let h = Harness::open(cx, 100, false).await;
+    h.open_shop_tables(cx);
+    h.fake.fail(|call| matches!(call, Call::Indexes(_)));
+    h.select(cx, "orders");
+    h.rest(cx);
+    assert!(matches!(h.details(cx), Some(DetailsState::Failed(..))));
+    let labels = h.labels(cx);
+    assert!(
+        labels
+            .iter()
+            .any(|l| l.starts_with("Couldn't load: ") && l.contains("the catalog is unavailable")),
+        "{labels:?}"
+    );
+}
+
+#[gpui_kit::test]
+async fn names_are_copied_quoted_as_sql_needs(cx: &mut TestAppContext) {
+    let h = Harness::open(cx, 100, false).await;
+    h.open_shop_tables(cx);
+
+    h.select(cx, "order");
+    h.press(cx, "secondary-c");
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
+        Some("\"order\"")
+    );
+    h.press(cx, "secondary-shift-c");
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
+        Some("shop.\"order\"")
+    );
+
+    h.select(cx, "shop");
+    h.press(cx, "secondary-c");
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
+        Some("shop")
+    );
+
+    h.select(cx, "orders");
+    h.rest(cx);
+    h.press(cx, "secondary-alt-c");
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
+        Some(ORDERS_DDL)
+    );
+}
+
+#[gpui_kit::test]
+async fn open_data_reads_the_first_rows_of_a_table_or_view(cx: &mut TestAppContext) {
+    let h = Harness::open(cx, 100, false).await;
+    h.open_shop_tables(cx);
+
+    h.select(cx, "order");
+    h.press(cx, "enter");
+    h.select(cx, "orders");
+    h.press(cx, "secondary-enter");
+    let events = h.events.lock().unwrap().clone();
+    let sql: Vec<_> = events
+        .iter()
+        .map(|BrowserEvent::OpenData { sql, .. }| sql.as_str())
+        .collect();
+    assert_eq!(
+        sql,
+        [
+            "SELECT * FROM shop.\"order\" LIMIT 1000",
+            "SELECT * FROM shop.orders LIMIT 1000"
+        ]
+    );
+
+    // A sequence has no rows to show, and nor has a materialized view that was never refreshed.
+    h.select(cx, "Tables, 5");
+    h.press(cx, "left down down");
+    h.release(cx);
+    h.press(cx, "right down");
+    h.release(cx);
+    assert_eq!(
+        h.selected(cx).as_deref(),
+        Some("daily_totals, not populated")
+    );
+    h.press(cx, "secondary-enter");
+    assert_eq!(h.events.lock().unwrap().len(), 2);
+}
+
+#[gpui_kit::test]
+async fn refresh_loads_the_selected_folder_and_details_again(cx: &mut TestAppContext) {
+    let h = Harness::open(cx, 100, false).await;
+    h.open_shop_tables(cx);
+    h.select(cx, "orders");
+    h.rest(cx);
+
+    h.fake
+        .lock()
+        .catalog
+        .objects
+        .get_mut(&(SHOP, SchemaObjectKind::Table))
+        .unwrap()
+        .push(table(SHOP, Oid(16_999), "refunds"));
+    let before = h.fake.calls().len();
+    h.press(cx, "f5");
+    let calls = h.fake.calls()[before..].to_vec();
+    assert!(calls.contains(&Call::Objects(
+        SHOP,
+        SchemaObjectKind::Table,
+        PageRequest::first(100)
+    )));
+    assert!(
+        calls.contains(&Call::Columns(ORDERS)),
+        "details load at once: {calls:?}"
+    );
+    assert!(h.rows(cx).contains(&"    refunds".to_owned()));
+    assert_eq!(
+        h.selected(cx).as_deref(),
+        Some("orders"),
+        "the selection stays"
+    );
+
+    // On a schema, refresh loads the list of schemas and the schema's loaded folders.
+    h.select(cx, "shop");
+    let before = h.fake.calls().len();
+    h.press(cx, "f5");
+    let calls = h.fake.calls()[before..].to_vec();
+    assert!(
+        calls.contains(&Call::Schemas(PageRequest::first(100))),
+        "{calls:?}"
+    );
+    assert!(calls.contains(&Call::Objects(
+        SHOP,
+        SchemaObjectKind::Table,
+        PageRequest::first(100)
+    )));
+}
+
+#[gpui_kit::test]
+async fn tab_moves_between_the_tree_and_the_details(cx: &mut TestAppContext) {
+    let h = Harness::open(cx, 100, false).await;
+    h.open_shop_tables(cx);
+    h.select(cx, "orders");
+    h.rest(cx);
+    assert!(h.tree_focused(cx));
+
+    h.press(cx, "tab");
+    assert!(h.details_focused(cx));
+    // In the details, the arrows scroll instead of moving the selection.
+    h.press(cx, "down pagedown up");
+    assert_eq!(h.selected(cx).as_deref(), Some("orders"));
+    h.press(cx, "secondary-c");
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
+        Some("orders"),
+        "the browser's commands work from the details too"
+    );
+
+    h.press(cx, "escape");
+    assert!(h.tree_focused(cx));
+    h.press(cx, "tab shift-tab");
+    assert!(h.tree_focused(cx));
+}
+
+#[gpui_kit::test]
+async fn the_browser_scrolls_smoothly_through_ten_thousand_tables(cx: &mut TestAppContext) {
+    let mut catalog = catalog();
+    let tables: Vec<SchemaObject> = (0..10_000u32)
+        .map(|i| table(PUBLIC, Oid(100_000 + i), &format!("table_{i:05}")))
+        .collect();
+    catalog
+        .objects
+        .insert((PUBLIC, SchemaObjectKind::Table), tables);
+    let h = Harness::open_with(cx, Fake::new(catalog), 1000, false).await;
+    h.press(cx, "home down right right right");
+    let more = RowKey::LoadMore(Container::Folder(PUBLIC, SchemaObjectKind::Table));
+    for _ in 0..9 {
+        // The "Load more" row is far down the list: select it as the arrows would.
+        h.browser.update(cx, |b, cx| {
+            let index = b
+                .tree()
+                .rows()
+                .iter()
+                .position(|row| row.key == more)
+                .unwrap();
+            b.select_row(index, cx);
+        });
+        h.render(cx);
+        assert_eq!(
+            h.selected(cx).as_deref(),
+            Some("Load more"),
+            "scrolled into view"
+        );
+        h.press(cx, "enter");
+    }
+    assert_eq!(
+        h.browser.read_with(cx, |b, _| b
+            .tree()
+            .objects(PUBLIC, SchemaObjectKind::Table)
+            .len()),
+        10_000
+    );
+
+    // Only the rows in view are built.
+    let built = h.rows(cx).len();
+    assert!(built < 100, "{built} rows built for 10,000");
+
+    // End jumps to the last row, past the 10,000 tables, and keeps it in view; Page Up
+    // moves back a page at a time.
+    h.press(cx, "end");
+    assert_eq!(h.selected(cx).as_deref(), Some("shop"));
+    h.press(cx, "up up up up up up");
+    assert_eq!(h.selected(cx).as_deref(), Some("table_09999"));
+    h.press(cx, "pageup");
+    assert_eq!(h.selected(cx).as_deref(), Some("table_09979"));
+    h.press(cx, "home");
+    assert_eq!(h.selected(cx).as_deref(), Some("pg_catalog"));
+    let built = h.rows(cx);
+    assert_eq!(built[0], "pg_catalog", "scrolled back to the top");
+
+    h.type_text(cx, "table_0999");
+    assert_eq!(
+        h.browser.read_with(cx, |b, _| b.tree().rows().len()),
+        2 + 10
+    );
+}
+
+// Go to object.
+
+impl Harness {
+    fn open_go_to(&self, cx: &mut TestAppContext) -> (Entity<GoToDialog>, Arc<Mutex<Vec<Target>>>) {
+        let chosen: Arc<Mutex<Vec<Target>>> = Arc::default();
+        let record = chosen.clone();
+        let browser = self.browser.clone();
+        let dialog = cx
+            .update_window(self.window, |_, window, cx| {
+                go_to::open(
+                    vec![("Local".into(), browser)],
+                    move |target, _, _| record.lock().unwrap().push(target.clone()),
+                    window,
+                    cx,
+                )
+            })
+            .unwrap();
+        self.render(cx);
+        (dialog, chosen)
+    }
+}
+
+#[gpui_kit::test]
+async fn go_to_loads_every_user_schema_and_shows_the_chosen_object(cx: &mut TestAppContext) {
+    let h = Harness::open(cx, 2, false).await;
+    // Load the last page of schemas.
+    h.press(cx, "end enter");
+    h.fake.hold(true);
+    let (dialog, chosen) = h.open_go_to(cx);
+
+    // Everything in the user schemas loads, page by page; pg_catalog doesn't.
+    for _ in 0..10 {
+        h.release(cx);
+    }
+    let calls = h.fake.calls();
+    assert!(
+        calls
+            .iter()
+            .any(Call::folder(SHOP, SchemaObjectKind::Table))
+    );
+    assert!(
+        calls
+            .iter()
+            .any(Call::folder(PUBLIC, SchemaObjectKind::Sequence))
+    );
+    assert!(
+        !calls
+            .iter()
+            .any(|c| matches!(c, Call::Objects(CATALOG, ..)))
+    );
+    assert_eq!(dialog.read_with(cx, |d, _| d.target_count()), 9);
+    assert!(h.has_label(cx, "9 objects"));
+
+    h.type_text(cx, "shoporder");
+    let labels = dialog.read_with(cx, |d, _| d.labels());
+    assert_eq!(labels[0], "shop.order");
+    assert!(labels.contains(&"shop.order_items".to_owned()));
+    assert!(!labels.contains(&"public.notes".to_owned()));
+
+    h.press(cx, "down enter");
+    let chosen = chosen.lock().unwrap().clone();
+    assert_eq!(chosen.len(), 1);
+    assert_eq!(chosen[0].label, labels[1]);
+    assert_eq!(chosen[0].profile, ProfileId::new("local"));
+
+    // Showing it reveals it in the tree and selects it.
+    let target = chosen[0].clone();
+    let browser = h.browser.clone();
+    cx.update_window(h.window, |_, window, cx| {
+        browser.update(cx, |b, cx| b.reveal(target.kind, target.oid, window, cx))
+    })
+    .unwrap();
+    h.render(cx);
+    assert_eq!(
+        h.selected(cx),
+        Some(labels[1].trim_start_matches("shop.").to_owned())
+    );
+}
+
+#[gpui_kit::test]
+async fn closing_go_to_cancels_its_loads(cx: &mut TestAppContext) {
+    let h = Harness::open(cx, 100, false).await;
+    h.fake.hold(true);
+    let (dialog, _) = h.open_go_to(cx);
+    // Only the open dialog keeps itself alive.
+    drop(dialog);
+    let pending = h.fake.pending();
+    assert!(!pending.is_empty());
+    assert!(h.has_label(cx, "Loading objects… 0 so far"));
+
+    h.press(cx, "escape");
+    let mut cancelled = h.fake.cancelled();
+    let mut pending = pending;
+    cancelled.sort_by_key(|c| format!("{c:?}"));
+    pending.sort_by_key(|c| format!("{c:?}"));
+    assert_eq!(cancelled, pending);
+    assert!(h.browser.read_with(cx, |b, _| b.loading().is_empty()));
+}
+
+#[gpui_kit::test]
+async fn go_to_says_when_nothing_matches(cx: &mut TestAppContext) {
+    let h = Harness::open(cx, 100, false).await;
+    let (dialog, _) = h.open_go_to(cx);
+    h.type_text(cx, "zzz");
+    assert!(dialog.read_with(cx, |d, _| d.shown().is_empty()));
+    assert!(h.has_label(cx, "No matching objects"));
+}
+
+#[gpui_kit::test]
+async fn every_browser_command_has_a_default_shortcut(cx: &mut TestAppContext) {
+    cx.update(crate::init);
+    cx.update(|cx| {
+        for action in [
+            "schema_browser::SelectNext",
+            "schema_browser::Expand",
+            "schema_browser::OpenData",
+            "schema_browser::CopyQualifiedName",
+            "schema_browser::Refresh",
+            "schema_browser::GoToObject",
+        ] {
+            let spec = crate::commands::find(cx, action)
+                .unwrap_or_else(|| panic!("{action} is registered"));
+            assert!(!spec.defaults().is_empty(), "{action} has a shortcut");
+        }
+    });
+}

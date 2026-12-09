@@ -92,3 +92,8 @@ pub const SIZE_DIALOG_FORM: Pixels = px(600.);
 pub const SIZE_DIALOG_PROMPT: Pixels = px(400.);
 /// Width of the number fields in the settings view.
 pub const SIZE_SETTING_NUMBER: Pixels = px(140.);
+
+/// The width of the schema tree beside the details panel.
+pub const SIZE_SCHEMA_TREE: Pixels = px(300.);
+/// The width of the name column in the schema details panel.
+pub const SIZE_DETAILS_NAME: Pixels = px(180.);

@@ -1,41 +1,77 @@
-//! The tab of an opened connection: which server it is on, as whom, how it is encrypted, and
-//! the connection's environment, on a band across the top.
+//! The tab of an opened connection: the connection's environment on a band across the top,
+//! which server it is on and how it is encrypted, and, while it is open, its schema browser.
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{Sizable as _, h_flex, v_flex};
+use std::rc::Rc;
+use std::sync::Arc;
+
 use gpui_kit::{
-    App, Context, Entity, FocusHandle, Focusable, Role, SharedString, Subscription,
-    TestSupportExt as _, Window, div, prelude::*,
+    App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable, Role,
+    SharedString, Subscription, TestSupportExt as _, Window, div, prelude::*,
 };
 use sextant_core::connection::ProfileId;
-use sextant_pg::LostReason;
+use sextant_core::schema::{DEFAULT_PAGE_SIZE, SchemaObject};
+use sextant_pg::{Connection, LostReason};
 
 use super::editor::encryption_message;
 use super::manager::{ConnectionManager, SessionState, manager};
 use super::{Disconnect, connection_tags, is_production, marker_color, production_band};
+use crate::schema_browser::{BrowserEvent, SchemaBrowser, SchemaSource};
 use crate::t;
 use crate::theme::{ActiveTokens as _, scale};
+use crate::transactions::{self, Closing};
 use crate::workspace::TabItem;
+
+/// What a connection's tab asks the workspace to do.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ConnectionTabEvent {
+    /// Show the rows of a table or view of this connection by running `sql`.
+    OpenData {
+        /// The connection.
+        profile: ProfileId,
+        /// The table or view.
+        object: SchemaObject,
+        /// The query that reads it.
+        sql: String,
+    },
+}
+
+/// The schema browser of the open connection, and which connection it browses.
+struct Browser {
+    connection: Arc<Connection>,
+    view: Entity<SchemaBrowser>,
+    _events: Subscription,
+}
 
 /// The tab of one connection.
 pub struct ConnectionTab {
     id: ProfileId,
     manager: Entity<ConnectionManager>,
     focus_handle: FocusHandle,
+    browser: Option<Browser>,
     _observe: Subscription,
 }
+
+impl EventEmitter<ConnectionTabEvent> for ConnectionTab {}
 
 impl ConnectionTab {
     /// The tab of the profile `id`'s connection.
     pub fn new(id: ProfileId, cx: &mut Context<Self>) -> Self {
         let manager = manager(cx);
-        let observe = cx.observe(&manager, |_, _, cx| cx.notify());
-        Self {
+        let observe = cx.observe(&manager, |this: &mut Self, _, cx| {
+            this.sync_browser(cx);
+            cx.notify();
+        });
+        let mut this = Self {
             id,
             manager,
             focus_handle: cx.focus_handle(),
+            browser: None,
             _observe: observe,
-        }
+        };
+        this.sync_browser(cx);
+        this
     }
 
     /// The profile whose connection this is.
@@ -43,25 +79,80 @@ impl ConnectionTab {
         &self.id
     }
 
-    fn reconnect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let id = self.id.clone();
-        let origin = Some(window.window_handle());
-        self.manager.update(cx, |manager, cx| {
-            manager.disconnect(&id, cx);
-            manager.open(id, None, origin, cx).detach();
-        });
+    /// The schema browser, while the connection is open.
+    pub fn browser(&self) -> Option<&Entity<SchemaBrowser>> {
+        self.browser.as_ref().map(|browser| &browser.view)
     }
 
-    fn disconnect(&mut self, cx: &mut Context<Self>) {
+    /// Gives the open connection a schema browser, a new one when the connection was opened
+    /// again, and drops it when the connection closes.
+    fn sync_browser(&mut self, cx: &mut Context<Self>) {
+        let connection = self.manager.read(cx).connection(&self.id);
+        let current = self.browser.as_ref().map(|b| Arc::as_ptr(&b.connection));
+        match connection {
+            Some(connection) if current != Some(Arc::as_ptr(&connection)) => {
+                let source: Rc<dyn SchemaSource> = Rc::new(connection.introspector());
+                let profile = self.id.clone();
+                let view = cx.new(|cx| SchemaBrowser::new(profile, source, DEFAULT_PAGE_SIZE, cx));
+                let events = cx.subscribe(&view, |this, _, event: &BrowserEvent, cx| {
+                    let BrowserEvent::OpenData { object, sql } = event;
+                    cx.emit(ConnectionTabEvent::OpenData {
+                        profile: this.id.clone(),
+                        object: object.clone(),
+                        sql: sql.clone(),
+                    });
+                });
+                self.browser = Some(Browser {
+                    connection,
+                    view,
+                    _events: events,
+                });
+            }
+            Some(_) => {}
+            None => self.browser = None,
+        }
+    }
+
+    /// Opens the connection again. An open transaction is rolled back, after a warning.
+    fn reconnect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let id = self.id.clone();
-        self.manager
-            .update(cx, |manager, cx| manager.disconnect(&id, cx));
+        let manager = self.manager.clone();
+        transactions::confirm_closing(
+            &self.id.clone(),
+            Closing::Connection,
+            window,
+            cx,
+            move |window, cx| {
+                let origin = Some(window.window_handle());
+                manager.update(cx, |manager, cx| {
+                    manager.disconnect(&id, cx);
+                    manager.open(id, None, origin, cx).detach();
+                });
+            },
+        );
+    }
+
+    /// Closes the connection. An open transaction is rolled back, after a warning.
+    fn disconnect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let id = self.id.clone();
+        let manager = self.manager.clone();
+        transactions::confirm_closing(
+            &self.id.clone(),
+            Closing::Connection,
+            window,
+            cx,
+            move |_, cx| manager.update(cx, |manager, cx| manager.disconnect(&id, cx)),
+        );
     }
 }
 
 impl Focusable for ConnectionTab {
-    fn focus_handle(&self, _: &App) -> FocusHandle {
-        self.focus_handle.clone()
+    /// The schema tree while the connection is open; the tab itself otherwise.
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        match &self.browser {
+            Some(browser) => browser.view.read(cx).focus_handle(cx),
+            None => self.focus_handle.clone(),
+        }
     }
 }
 
@@ -163,65 +254,85 @@ impl Render for ConnectionTab {
             _ => None,
         };
 
-        div()
+        let status = div()
+            .id("connection-tab-status")
+            .test_support()
+            .role(Role::Status)
+            .aria_label(status.clone())
+            .text_color(status_color)
+            .child(status);
+        let target = div().text_color(tokens.text_muted).child(target);
+        let encryption = encryption.map(|(message, color)| {
+            div()
+                .id("connection-tab-encryption")
+                .test_support()
+                .role(Role::Status)
+                .aria_label(message.clone())
+                .text_color(color)
+                .child(message)
+        });
+        let buttons = h_flex()
+            .flex_none()
+            .gap(scale::SPACE_SM)
+            .child(
+                Button::new("connection-tab-reconnect")
+                    .small()
+                    .label(if connected {
+                        t!(cx, "connection-reconnect")
+                    } else {
+                        t!(cx, "connection-connect")
+                    })
+                    .tab_stop(false)
+                    .on_click(cx.listener(|this, _, window, cx| this.reconnect(window, cx))),
+            )
+            .when(connected, |row| {
+                row.child(
+                    Button::new("connection-tab-disconnect")
+                        .small()
+                        .ghost()
+                        .label(t!(cx, "command-disconnect"))
+                        .tab_stop(false)
+                        .on_click(cx.listener(|this, _, window, cx| this.disconnect(window, cx))),
+                )
+            });
+
+        let tab = v_flex()
             .id("connection-tab")
             .test_support()
             .track_focus(&self.focus_handle)
-            .on_action(cx.listener(|this, _: &Disconnect, _, cx| this.disconnect(cx)))
+            .on_action(cx.listener(|this, _: &Disconnect, window, cx| this.disconnect(window, cx)))
             .size_full()
-            .child(banner)
-            .child(
+            .child(banner);
+        match (&self.browser, connected) {
+            // Open: one line about the connection, and the schema browser below it.
+            (Some(browser), true) => tab
+                .child(
+                    h_flex()
+                        .flex_none()
+                        .gap(scale::SPACE_MD)
+                        .px(scale::SPACE_MD)
+                        .py(scale::SPACE_XS)
+                        .border_b(scale::SIZE_BORDER)
+                        .border_color(tokens.border_subtle)
+                        .child(div().flex_none().child(status))
+                        .child(div().flex_1().min_w_0().truncate().child(target))
+                        .children(
+                            encryption
+                                .map(|encryption| div().min_w_0().truncate().child(encryption)),
+                        )
+                        .child(buttons),
+                )
+                .child(div().flex_1().min_h_0().child(browser.view.clone())),
+            _ => tab.child(
                 v_flex()
                     .gap(scale::SPACE_SM)
                     .p(scale::SPACE_LG)
-                    .child(
-                        div()
-                            .id("connection-tab-status")
-                            .test_support()
-                            .role(Role::Status)
-                            .aria_label(status.clone())
-                            .text_color(status_color)
-                            .child(status),
-                    )
-                    .child(div().text_color(tokens.text_muted).child(target))
-                    .children(encryption.map(|(message, color)| {
-                        div()
-                            .id("connection-tab-encryption")
-                            .test_support()
-                            .role(Role::Status)
-                            .aria_label(message.clone())
-                            .text_color(color)
-                            .child(message)
-                    }))
-                    .child(
-                        h_flex()
-                            .gap(scale::SPACE_SM)
-                            .pt(scale::SPACE_SM)
-                            .child(
-                                Button::new("connection-tab-reconnect")
-                                    .small()
-                                    .label(if connected {
-                                        t!(cx, "connection-reconnect")
-                                    } else {
-                                        t!(cx, "connection-connect")
-                                    })
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.reconnect(window, cx)
-                                    })),
-                            )
-                            .when(connected, |row| {
-                                row.child(
-                                    Button::new("connection-tab-disconnect")
-                                        .small()
-                                        .ghost()
-                                        .label(t!(cx, "command-disconnect"))
-                                        .on_click(
-                                            cx.listener(|this, _, _, cx| this.disconnect(cx)),
-                                        ),
-                                )
-                            }),
-                    ),
-            )
+                    .child(status)
+                    .child(target)
+                    .children(encryption)
+                    .child(buttons.pt(scale::SPACE_SM)),
+            ),
+        }
     }
 }
 

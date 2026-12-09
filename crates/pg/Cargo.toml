@@ -21,6 +21,7 @@ test-support = [
 sextant-core.workspace = true
 futures-util.workspace = true
 sha2.workspace = true
+socket2.workspace = true
 tracing.workspace = true
 
 # The system's time zone database, to show timestamps in the session's time zone. On platforms

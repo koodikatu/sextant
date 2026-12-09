@@ -41,6 +41,11 @@
 //! [`TestServer::start_tls`]: it has TLS, a certificate authority made up for the test, and
 //! roles that only connect with TLS, only without it, or only with a client certificate.
 //! [`TlsRelay`] puts a man in the middle in front of such a server.
+//!
+//! # Cancel requests
+//!
+//! [`HoldingRelay`] sits in front of the shared server and can hold back what a session sends,
+//! so a test can deliver a cancel request before the statement it is meant for.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -56,12 +61,14 @@ use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
 use sextant_core::connection::{SslMode, TlsSettings};
 use sextant_core::secret::Secret;
 use testcontainers_modules::postgres::Postgres;
+use testcontainers_modules::testcontainers::core::{CmdWaitFor, ExecCommand};
 use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use testcontainers_modules::testcontainers::{
     ContainerAsync, ContainerRequest, CopyTargetOptions, ImageExt, TestcontainersError,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio_postgres::config::Host;
 use tokio_postgres::{Client, Config, NoTls};
@@ -134,6 +141,10 @@ pub enum Error {
     /// The [`TlsRelay`] could not be started.
     #[error("cannot start the TLS relay: {0}")]
     Relay(String),
+    /// A tool in the server's container, such as `pg_dump`, failed. Holds what it wrote to
+    /// standard error.
+    #[error("{0}")]
+    Tool(String),
 }
 
 /// The PostgreSQL major version to test against: [`VERSION_VAR`] if it is set and not empty,
@@ -274,6 +285,32 @@ impl TestServer {
     /// Connection parameters for the server's administrative database.
     pub fn config(&self) -> &Config {
         &self.config
+    }
+
+    /// Runs `pg_dump` inside the server's container on `database`, with `args`, and returns what
+    /// it printed. `pg_dump` has the server's version, so its output is what that version of
+    /// `pg_dump` writes.
+    ///
+    /// Only for a server this harness started ([`TestServer::start`]): a server given by URL has
+    /// no container to run it in, and the call fails with [`Error::Tool`].
+    pub async fn pg_dump(&self, database: &str, args: &[&str]) -> Result<String, Error> {
+        let container = self.container.as_ref().ok_or_else(|| {
+            Error::Tool("pg_dump needs a server started by the test harness".into())
+        })?;
+        let mut command = vec!["pg_dump", "--username", USER, "--dbname", database];
+        command.extend_from_slice(args);
+        let mut run = container
+            .exec(ExecCommand::new(command).with_cmd_ready_condition(CmdWaitFor::exit()))
+            .await?;
+        let stdout = run.stdout_to_vec().await?;
+        let stderr = run.stderr_to_vec().await?;
+        match run.exit_code().await? {
+            Some(0) => Ok(String::from_utf8_lossy(&stdout).into_owned()),
+            code => Err(Error::Tool(format!(
+                "pg_dump exited with {code:?}: {}",
+                String::from_utf8_lossy(&stderr)
+            ))),
+        }
     }
 
     /// Creates a new, empty database with a unique name. It lives as long as the server.
@@ -513,6 +550,163 @@ async fn relay(
 
     tokio::io::copy_bidirectional(&mut client, &mut server).await?;
     Ok(())
+}
+
+/// A plain TCP relay in front of a [`TestDatabase`] that can hold back what the client sends on
+/// its sessions, while cancel requests still go through. For testing a cancel request that
+/// reaches the server before the statement it is meant for. Stops when dropped.
+///
+/// Connect with [`HoldingRelay::connect_params`] (without TLS, so the relay can tell cancel
+/// requests from sessions), then [`hold`](HoldingRelay::hold) the sessions, start a statement,
+/// and [`release`](HoldingRelay::release) them once the cancel request was delivered.
+pub struct HoldingRelay {
+    port: u16,
+    holding: Arc<watch::Sender<bool>>,
+    /// How many bytes from clients are being held back.
+    held: watch::Receiver<usize>,
+    /// How many cancel requests the server has answered (by closing their connection).
+    cancels: watch::Receiver<usize>,
+    task: JoinHandle<()>,
+}
+
+/// The code of PostgreSQL's CancelRequest message, after its length.
+const CANCEL_REQUEST_CODE: [u8; 4] = [0x04, 0xd2, 0x16, 0x2e];
+
+impl HoldingRelay {
+    /// Starts relaying to the server of `db` on a port of its own, on the current Tokio runtime.
+    pub async fn start(db: &TestDatabase) -> Result<Self, Error> {
+        let config = db.config();
+        let host = match config.get_hosts().first() {
+            Some(Host::Tcp(host)) => host.clone(),
+            _ => return Err(Error::Relay("the server has no TCP host".to_owned())),
+        };
+        let port = config
+            .get_ports()
+            .first()
+            .copied()
+            .unwrap_or(CONTAINER_PORT);
+        let upstream = (host, port);
+        let listener = TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .map_err(|err| Error::Relay(err.to_string()))?;
+        let port = listener
+            .local_addr()
+            .map_err(|err| Error::Relay(err.to_string()))?
+            .port();
+        let holding = Arc::new(watch::Sender::new(false));
+        let held = Arc::new(watch::Sender::new(0));
+        let cancels = Arc::new(watch::Sender::new(0));
+        let relay = Relaying {
+            upstream,
+            holding: holding.clone(),
+            held: held.clone(),
+            cancels: cancels.clone(),
+        };
+        let task = tokio::spawn(async move {
+            while let Ok((client, _)) = listener.accept().await {
+                let relay = relay.clone();
+                // A failed relay only fails the connection it carried, which the test sees.
+                tokio::spawn(async move { drop(relay.connection(client).await) });
+            }
+        });
+        Ok(Self {
+            port,
+            holding,
+            held: held.subscribe(),
+            cancels: cancels.subscribe(),
+            task,
+        })
+    }
+
+    /// Parameters for the relay's database through the relay, without TLS.
+    pub fn connect_params(&self, db: &TestDatabase) -> ConnectParams {
+        let mut params = db.connect_params();
+        params.host = "127.0.0.1".to_owned();
+        params.port = self.port;
+        params.tls.mode = SslMode::Disable;
+        params
+    }
+
+    /// Holds back everything clients send on their sessions from now on.
+    pub fn hold(&self) {
+        self.holding.send_replace(true);
+    }
+
+    /// Passes on what was held back, and everything after it.
+    pub fn release(&self) {
+        self.holding.send_replace(false);
+    }
+
+    /// Resolves once the relay holds back something a client sent.
+    pub async fn holds_something(&self) {
+        let mut held = self.held.clone();
+        let _ = held.wait_for(|bytes| *bytes > 0).await;
+    }
+
+    /// Resolves once the server has answered `count` cancel requests through the relay. The
+    /// server closes a cancel request's connection once it has signalled the server process.
+    pub async fn cancel_requests_delivered(&self, count: usize) {
+        let mut cancels = self.cancels.clone();
+        let _ = cancels.wait_for(|delivered| *delivered >= count).await;
+    }
+}
+
+impl Drop for HoldingRelay {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// What a [`HoldingRelay`] shares with the connections it relays.
+#[derive(Clone)]
+struct Relaying {
+    upstream: (String, u16),
+    holding: Arc<watch::Sender<bool>>,
+    held: Arc<watch::Sender<usize>>,
+    cancels: Arc<watch::Sender<usize>>,
+}
+
+impl Relaying {
+    /// Relays one connection: a cancel request straight through, a session with what the
+    /// client sends held back while the relay holds.
+    async fn connection(self, mut client: TcpStream) -> io::Result<()> {
+        // Every message a client starts with is a length and a code.
+        let mut start = [0; 8];
+        client.read_exact(&mut start).await?;
+        let mut server = TcpStream::connect(self.upstream.clone()).await?;
+        server.write_all(&start).await?;
+        if start[4..] == CANCEL_REQUEST_CODE {
+            tokio::io::copy_bidirectional(&mut client, &mut server).await?;
+            self.cancels.send_modify(|delivered| *delivered += 1);
+            return Ok(());
+        }
+        let (mut client_read, mut client_write) = client.into_split();
+        let (mut server_read, mut server_write) = server.into_split();
+        let upstream = async {
+            let mut buffer = vec![0; 8192];
+            loop {
+                let read = client_read.read(&mut buffer).await?;
+                if read == 0 {
+                    return server_write.shutdown().await;
+                }
+                let mut holding = self.holding.subscribe();
+                if *holding.borrow_and_update() {
+                    self.held.send_modify(|bytes| *bytes += read);
+                    let released = holding.wait_for(|holding| !holding).await.is_ok();
+                    self.held.send_modify(|bytes| *bytes -= read);
+                    if !released {
+                        return Ok(());
+                    }
+                }
+                server_write.write_all(&buffer[..read]).await?;
+            }
+        };
+        let downstream = async {
+            tokio::io::copy(&mut server_read, &mut client_write).await?;
+            client_write.shutdown().await
+        };
+        tokio::try_join!(upstream, downstream).map(|_| ())
+    }
 }
 
 /// Certificate files made up for a TLS test server, in a temporary directory that is removed

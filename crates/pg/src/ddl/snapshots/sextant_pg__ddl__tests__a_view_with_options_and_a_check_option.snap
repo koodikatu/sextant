@@ -1,0 +1,14 @@
+---
+source: crates/pg/src/ddl/tests.rs
+expression: "render(&view, &keywords())"
+---
+CREATE VIEW shop.big_orders WITH (security_barrier='true') AS
+ SELECT id,
+    total
+   FROM shop.orders
+  WHERE (total > 10)
+  WITH LOCAL CHECK OPTION;
+
+COMMENT ON VIEW shop.big_orders IS 'Large';
+
+COMMENT ON COLUMN shop.big_orders.total IS 'Sum';

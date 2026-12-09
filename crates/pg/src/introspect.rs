@@ -16,6 +16,7 @@
 //! [`ObjectId`]: sextant_core::schema::ObjectId
 
 mod catalog;
+mod ddl;
 mod decode;
 
 use std::sync::Arc;
@@ -28,6 +29,7 @@ use tokio::sync::OnceCell;
 use tokio_postgres::types::ToSql;
 use tokio_postgres::{Client, Row};
 
+use crate::ddl::{Ddl, Keywords};
 use crate::error::QueryError;
 use crate::operation::Operation;
 use crate::session::{Connection, Session, WorkError};
@@ -201,6 +203,24 @@ impl Introspector {
         self.rows(Query::Constraints, Args::Relation(table), move |row| {
             decode::constraint(row, table)
         })
+    }
+
+    /// The keywords an identifier must be quoted for on this server, to quote names with
+    /// [`Keywords::quote`].
+    pub fn keywords(&self) -> Operation<Keywords, QueryError> {
+        let catalog = self.catalog.clone();
+        self.session.run(move |client| async move {
+            let rows = fetch(&client, &catalog, Query::Keywords, &Args::None).await?;
+            ddl::keywords(&rows)
+        })
+    }
+
+    /// The DDL of a table, view, materialized view or sequence, as `pg_dump` prints it (see
+    /// [`crate::ddl`]). `None` if the relation does not exist (any more).
+    pub fn ddl(&self, relation: Oid) -> Operation<Option<Ddl>, QueryError> {
+        let catalog = self.catalog.clone();
+        self.session
+            .run(move |client| async move { ddl::load(&client, &catalog, relation).await })
     }
 
     fn rows<T, D>(&self, query: Query, args: Args, decode: D) -> Operation<Vec<T>, QueryError>
