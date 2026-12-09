@@ -50,6 +50,7 @@ mod session;
 mod socket;
 pub mod sql;
 pub mod tls;
+mod type_lookup;
 pub mod value;
 mod wire;
 
