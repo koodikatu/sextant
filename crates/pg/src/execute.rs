@@ -192,7 +192,7 @@ impl Session {
         let (sender, events) = mpsc::channel(EVENT_CAPACITY);
         let session = self.clone();
         let task_control = control.clone();
-        self.runtime().spawn(async move {
+        self.runtime().tokio().spawn(async move {
             let events = Events { sender };
             let outcome = session.run_script(&task_control, &script, &events).await;
             events.send(Event::Ended(outcome)).await;
@@ -238,6 +238,12 @@ impl Session {
                     rows_affected,
                     duration: started.elapsed(),
                 }),
+                // A stopping runtime closes connections as it goes: whatever the error says,
+                // the runtime stopped (see `RuntimeHandle`).
+                Err(_) if self.runtime().is_stopped() => Err(Failure {
+                    error: QueryError::RuntimeStopped,
+                    position: None,
+                }),
                 Err(err) => Err(failure(
                     QueryError::from_driver(&err, control.is_canceled()),
                     script,
@@ -247,6 +253,9 @@ impl Session {
             let stop = match &result {
                 Ok(_) => None,
                 Err(failed) if failed.error == QueryError::Canceled => Some(Outcome::Canceled),
+                Err(failed) if failed.error == QueryError::RuntimeStopped => {
+                    Some(Outcome::Interrupted(QueryError::RuntimeStopped))
+                }
                 Err(_) => Some(Outcome::Failed { statement: index }),
             };
             events

@@ -7,13 +7,13 @@ use std::task::Poll;
 use std::time::Duration;
 
 use jiff::tz::TimeZone;
-use tokio::runtime::Handle;
 use tokio::sync::{Mutex, MutexGuard, mpsc, oneshot, watch};
 use tokio_postgres::{AsyncMessage, CancelToken, Client, SimpleQueryMessage, Socket};
 
 use crate::connect::{ConnectParams, TargetSession, connection_attempt};
 use crate::error::{ConnectError, LostReason, Notice, QueryError};
 use crate::operation::{self, CancelRequest, Control, Interruption, Operation};
+use crate::runtime::RuntimeHandle;
 use crate::tls::{self, Attempt, Connector, Encryption, TlsStream};
 
 /// How long delivering a cancel request may take when the connection has no timeout.
@@ -36,7 +36,8 @@ pub enum Health {
     /// Connected.
     Open,
     /// The connection is gone. Sextant does not reconnect by itself: the user decides, with
-    /// [`Connection::reconnect`].
+    /// [`Connection::reconnect`]. Once the [`Runtime`](crate::Runtime) has stopped, the reason
+    /// is always [`LostReason::RuntimeStopped`].
     Lost(LostReason),
 }
 
@@ -100,8 +101,7 @@ impl Connection {
     /// Opens a new connection with the same parameters, for when the user asks to reconnect.
     /// This connection is left as it is.
     pub fn reconnect(&self) -> Operation<Connection, ConnectError> {
-        let runtime = self.user.inner.runtime.clone();
-        connect(&runtime, self.params.clone())
+        connect(&self.user.inner.runtime, self.params.clone())
     }
 }
 
@@ -127,7 +127,7 @@ struct SessionInner {
     /// Where the connection task sends the server's notices, while someone listens.
     notices: Arc<NoticeListener>,
     turn: Mutex<()>,
-    runtime: Handle,
+    runtime: RuntimeHandle,
     cancel_timeout: Duration,
 }
 
@@ -154,6 +154,11 @@ impl Session {
 
     /// Whether the session's connection is still there.
     pub fn health(&self) -> Health {
+        // Checked first: the shutdown may have closed the connection, or dropped the task that
+        // watches it, in either order.
+        if self.inner.runtime.is_stopped() {
+            return Health::Lost(LostReason::RuntimeStopped);
+        }
         let health = self.inner.health.borrow().clone();
         if health == Health::Open && self.inner.health.has_changed().is_err() {
             // The task watching the connection is gone without a word: the runtime stopped.
@@ -178,8 +183,9 @@ impl Session {
     /// Resolves when the session's connection is lost. Any executor can await it.
     pub fn lost(&self) -> impl Future<Output = LostReason> + Send + 'static {
         let mut health = self.inner.health.clone();
+        let runtime = self.inner.runtime.clone();
         async move {
-            match health
+            let reason = match health
                 .wait_for(|health| matches!(health, Health::Lost(_)))
                 .await
             {
@@ -188,6 +194,11 @@ impl Session {
                     Health::Open => LostReason::RuntimeStopped,
                 },
                 Err(_) => LostReason::RuntimeStopped,
+            };
+            if runtime.is_stopped() {
+                LostReason::RuntimeStopped
+            } else {
+                reason
             }
         }
     }
@@ -254,13 +265,13 @@ impl Session {
         Control::for_session(CancelRequest {
             token: self.inner.cancel_token.clone(),
             tls: self.inner.connector.clone(),
-            runtime: self.inner.runtime.clone(),
+            runtime: self.inner.runtime.tokio().clone(),
             timeout: self.inner.cancel_timeout,
         })
     }
 
     /// The runtime the session's work runs on.
-    pub(crate) fn runtime(&self) -> &Handle {
+    pub(crate) fn runtime(&self) -> &RuntimeHandle {
         &self.inner.runtime
     }
 
@@ -409,13 +420,13 @@ fn connect_interrupted(why: Interruption) -> ConnectError {
 
 /// Opens a connection on `runtime`: both sessions, at the same time.
 pub(crate) fn connect(
-    runtime: &Handle,
+    runtime: &RuntimeHandle,
     params: ConnectParams,
 ) -> Operation<Connection, ConnectError> {
-    operation::spawn_abortable(runtime, open(params), connect_interrupted)
+    operation::spawn_abortable(runtime, open(runtime.clone(), params), connect_interrupted)
 }
 
-async fn open(params: ConnectParams) -> Result<Connection, ConnectError> {
+async fn open(runtime: RuntimeHandle, params: ConnectParams) -> Result<Connection, ConnectError> {
     let span = connection_attempt(&params);
     let result = async {
         let user = params.resolved_user(|key| std::env::var(key).ok())?;
@@ -425,8 +436,8 @@ async fn open(params: ConnectParams) -> Result<Connection, ConnectError> {
             params.default_cert_dir.as_deref(),
         )?;
         let (user_session, metadata) = tokio::try_join!(
-            open_session(SessionKind::User, &params, &user, &attempts),
-            open_session(SessionKind::Metadata, &params, &user, &attempts),
+            open_session(SessionKind::User, &runtime, &params, &user, &attempts),
+            open_session(SessionKind::Metadata, &runtime, &params, &user, &attempts),
         )?;
         Ok(Connection {
             user: user_session,
@@ -450,6 +461,7 @@ async fn open(params: ConnectParams) -> Result<Connection, ConnectError> {
 /// for `allow` and `prefer`.
 async fn open_session(
     kind: SessionKind,
+    runtime: &RuntimeHandle,
     params: &ConnectParams,
     user: &str,
     attempts: &[Attempt],
@@ -465,7 +477,7 @@ async fn open_session(
             }
         }
         let connector = attempt.connector();
-        match open_once(kind, params, user, attempt, connector.clone()).await {
+        match open_once(kind, runtime, params, user, attempt, connector.clone()).await {
             Ok(session) => return Ok(session),
             Err(err) => {
                 used_tls = Some(connector.was_used());
@@ -480,6 +492,7 @@ async fn open_session(
 
 async fn open_once(
     kind: SessionKind,
+    runtime: &RuntimeHandle,
     params: &ConnectParams,
     user: &str,
     attempt: &Attempt,
@@ -505,8 +518,7 @@ async fn open_once(
     ));
     let (settle, settle_requests) = mpsc::unbounded_channel();
     let notices = Arc::new(NoticeListener::default());
-    let runtime = Handle::current();
-    runtime.spawn(drive(
+    runtime.tokio().spawn(drive(
         kind,
         connection,
         Published {
@@ -515,6 +527,7 @@ async fn open_once(
             notices: notices.clone(),
         },
         settle_requests,
+        runtime.clone(),
     ));
     Ok(Session {
         inner: Arc::new(SessionInner {
@@ -528,7 +541,7 @@ async fn open_once(
             settle,
             notices,
             turn: Mutex::new(()),
-            runtime,
+            runtime: runtime.clone(),
             cancel_timeout: params.connect_timeout.unwrap_or(CANCEL_TIMEOUT),
         }),
     })
@@ -605,6 +618,7 @@ async fn drive(
     mut connection: tokio_postgres::Connection<Socket, TlsStream>,
     published: Published,
     mut settle_requests: mpsc::UnboundedReceiver<oneshot::Sender<()>>,
+    runtime: RuntimeHandle,
 ) {
     let Published {
         health,
@@ -638,7 +652,8 @@ async fn drive(
             None => break LostReason::Closed,
         }
     };
-    if health.receiver_count() > 0 {
+    // A stopping runtime closes connections as it goes: that is not worth a warning.
+    if health.receiver_count() > 0 && !runtime.is_stopped() {
         tracing::warn!(session = ?kind, reason = lost_category(&reason), "session lost");
     }
     health.send_replace(Health::Lost(reason));
