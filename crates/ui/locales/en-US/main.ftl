@@ -35,3 +35,82 @@ workspace-command-palette = Command palette
 workspace-shortcut-next-area = Move between areas
 workspace-shortcut-toggle-sidebar = Show or hide the sidebar
 workspace-shortcut-toggle-results = Show or hide the results
+
+## Commands: the names of actions in the command palette and in the keymap file
+
+command-quit = Quit
+command-open-command-palette = Open the command palette
+command-focus-sidebar = Focus the sidebar
+command-focus-editor = Focus the editor
+command-focus-results = Focus the results
+command-focus-next-area = Focus the next area
+command-focus-previous-area = Focus the previous area
+command-next-tab = Next tab
+command-previous-tab = Previous tab
+command-close-tab = Close tab
+command-toggle-sidebar = Show or hide the sidebar
+command-toggle-results = Show or hide the results
+command-make-sidebar-wider = Make the sidebar wider
+command-make-sidebar-narrower = Make the sidebar narrower
+command-reset-sidebar-width = Reset the sidebar width
+command-make-results-taller = Make the results taller
+command-make-results-shorter = Make the results shorter
+command-reset-results-height = Reset the results height
+command-close-window = Close window
+command-new-connection = New connection
+# Opens the user's keymap file, where shortcuts are changed, in the system's text editor.
+command-open-keymap-file = Open keymap file
+
+## Command palette
+
+# Placeholder of the search field at the top of the command palette.
+palette-placeholder = Type a command
+# Accessible name of the command palette's search field.
+palette-label = Search commands
+# Shown in the command palette when no command matches what was typed.
+palette-no-match = No matching commands
+
+## Keymap file: shortcuts the user changed. Variables named $file hold the file name,
+## "keymap.toml". $action holds an action's name in the file, such as "workspace::CloseTab".
+## $keys holds a key combination as the user wrote it, such as "secondary-b". Never translate
+## those values.
+
+# Title of the warning shown when the keymap file has problems. Each problem follows on its own
+# line.
+keymap-problems-title = Problems in { $file }
+# $detail is the operating system's error message.
+keymap-problem-unreadable = { $file } could not be read: { $detail }. The shortcuts in effect stay as they are.
+# $detail is the TOML parser's error message; $line is the line number.
+keymap-problem-syntax-line = { $file } has an error on line { $line }: { $detail }. The shortcuts in effect stay as they are.
+# $detail is the TOML parser's error message.
+keymap-problem-syntax = { $file } has an error: { $detail }. The shortcuts in effect stay as they are.
+# $key is the name of a setting the file doesn't support.
+keymap-problem-unknown-key = "{ $key }" is not a keymap setting and was ignored. Shortcuts go under [bindings].
+keymap-problem-bindings-not-a-table = "bindings" must be a table, written [bindings]. It was ignored.
+keymap-problem-invalid-value = The shortcut for { $action } must be a key combination in quotes, or a list of them. It was ignored.
+keymap-problem-unknown-action = { $action } is not an action. Its shortcuts were ignored.
+keymap-problem-invalid-keys = "{ $keys }" is not a valid key combination for { $action }. It was ignored.
+# $first and $second are the names of two commands, as shown in the command palette.
+keymap-problem-conflict = { $keys } is the shortcut of both "{ $first }" and "{ $second }". Only one of them will run.
+# Title of the error shown when the keymap file doesn't exist and couldn't be created.
+keymap-create-failed-title = { $file } could not be created
+# The error under that title. $detail is the operating system's error message.
+keymap-create-failed = { $detail }
+
+# The comment at the top of a new keymap file. Each line becomes a comment line in the file.
+# Keep the example lines (those that start with quotes) exactly as they are.
+# Variables:
+#   $app (String) - the product name, "Sextant". Never translate or hardcode it.
+keymap-file-header =
+    { $app } keyboard shortcuts. Changes apply as soon as you save this file.
+
+    Give an action new shortcuts by removing the "#" in front of its line under [bindings] and
+    changing the keys. The keys you set replace the action's default shortcuts. For example:
+
+      "workspace::ToggleSidebar" = "secondary-b"
+      "workspace::NextTab" = ["ctrl-tab", "ctrl-pagedown"]
+      "workspace::CloseTab" = []
+
+    "secondary" is Command on macOS and Control elsewhere. Join modifiers and a key with "-",
+    such as "ctrl-shift-p". Separate keystrokes that are pressed one after another with a space,
+    such as "ctrl-k ctrl-s". An empty list removes every shortcut of the action.

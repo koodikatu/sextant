@@ -28,14 +28,16 @@ use gpui_kit::component::{
 };
 use gpui_kit::{
     Action, AnyElement, AnyView, App, AppContext as _, Context, Div, ElementId, Entity, EntityId,
-    FocusHandle, Focusable, KeyBinding, Pixels, Role, SharedString, Stateful, Subscription,
-    TestSupportExt as _, Window, actions, div, prelude::*,
+    FocusHandle, Focusable, Pixels, Role, SharedString, Stateful, Subscription,
+    TestSupportExt as _, WeakEntity, Window, actions, div, prelude::*,
 };
 use sextant_core::APP_NAME;
 
 pub use area::Area;
 pub use tabs::TabSet;
 
+use crate::commands::{self, CommandSpec};
+use crate::palette::CommandPalette;
 use crate::theme::{ActiveTokens as _, scale};
 
 /// The key context of the workspace. Its bindings apply wherever focus is in the main window.
@@ -80,24 +82,12 @@ actions!(
         CloseWindow,
         /// Start creating a connection. Handled by the connection manager.
         NewConnection,
-        /// Open the command palette. Handled by the command palette.
+        /// Open the command palette, which lists every command that applies where focus is.
         OpenCommandPalette,
     ]
 );
 
-/// A binding with the platform's main modifier: Command on macOS, Control elsewhere. gpui resolves
-/// `secondary-` only for bindings loaded at runtime, so the static defaults name it.
-macro_rules! main_key {
-    ($keys:literal) => {
-        if cfg!(target_os = "macos") {
-            concat!("cmd-", $keys)
-        } else {
-            concat!("ctrl-", $keys)
-        }
-    };
-}
-
-/// Registers the workspace's default key bindings. Called by [`crate::init`].
+/// Registers the workspace's commands and their default shortcuts. Called by [`crate::init`].
 ///
 /// The resize actions are chords: the main modifier with `alt-r` ("resize"), then an arrow that
 /// moves the divider, or the key that toggles the panel (`b`, `j`) to reset it. Single keys were
@@ -105,28 +95,88 @@ macro_rules! main_key {
 /// switches workspaces on common Linux desktops, `cmd-alt-=`/`-` zoom the macOS screen, and
 /// `secondary-k` is kept for the command palette.
 pub(crate) fn init(cx: &mut App) {
-    let context = Some(KEY_CONTEXT);
-    cx.bind_keys([
-        KeyBinding::new(main_key!("1"), FocusSidebar, context),
-        KeyBinding::new(main_key!("2"), FocusEditor, context),
-        KeyBinding::new(main_key!("3"), FocusResults, context),
-        KeyBinding::new("f6", FocusNextArea, context),
-        KeyBinding::new("shift-f6", FocusPreviousArea, context),
-        KeyBinding::new("ctrl-tab", NextTab, context),
-        KeyBinding::new("ctrl-pagedown", NextTab, context),
-        KeyBinding::new("ctrl-shift-tab", PreviousTab, context),
-        KeyBinding::new("ctrl-pageup", PreviousTab, context),
-        KeyBinding::new(main_key!("w"), CloseTab, context),
-        KeyBinding::new(main_key!("b"), ToggleSidebar, context),
-        KeyBinding::new(main_key!("j"), ToggleResults, context),
-        KeyBinding::new(main_key!("alt-r right"), MakeSidebarWider, context),
-        KeyBinding::new(main_key!("alt-r left"), MakeSidebarNarrower, context),
-        KeyBinding::new(main_key!("alt-r b"), ResetSidebarWidth, context),
-        KeyBinding::new(main_key!("alt-r up"), MakeResultsTaller, context),
-        KeyBinding::new(main_key!("alt-r down"), MakeResultsShorter, context),
-        KeyBinding::new(main_key!("alt-r j"), ResetResultsHeight, context),
-        KeyBinding::new(main_key!("shift-w"), CloseWindow, context),
-    ]);
+    let command = |spec: CommandSpec| spec.context(KEY_CONTEXT);
+    commands::register(
+        cx,
+        [
+            command(CommandSpec::new(OpenCommandPalette, |cx| {
+                crate::t!(cx, "command-open-command-palette")
+            }))
+            .default_keys(&["secondary-shift-p", "secondary-k"]),
+            command(CommandSpec::new(FocusSidebar, |cx| {
+                crate::t!(cx, "command-focus-sidebar")
+            }))
+            .default_keys(&["secondary-1"]),
+            command(CommandSpec::new(FocusEditor, |cx| {
+                crate::t!(cx, "command-focus-editor")
+            }))
+            .default_keys(&["secondary-2"]),
+            command(CommandSpec::new(FocusResults, |cx| {
+                crate::t!(cx, "command-focus-results")
+            }))
+            .default_keys(&["secondary-3"]),
+            command(CommandSpec::new(FocusNextArea, |cx| {
+                crate::t!(cx, "command-focus-next-area")
+            }))
+            .default_keys(&["f6"]),
+            command(CommandSpec::new(FocusPreviousArea, |cx| {
+                crate::t!(cx, "command-focus-previous-area")
+            }))
+            .default_keys(&["shift-f6"]),
+            command(CommandSpec::new(NextTab, |cx| {
+                crate::t!(cx, "command-next-tab")
+            }))
+            .default_keys(&["ctrl-tab", "ctrl-pagedown"]),
+            command(CommandSpec::new(PreviousTab, |cx| {
+                crate::t!(cx, "command-previous-tab")
+            }))
+            .default_keys(&["ctrl-shift-tab", "ctrl-pageup"]),
+            command(CommandSpec::new(CloseTab, |cx| {
+                crate::t!(cx, "command-close-tab")
+            }))
+            .default_keys(&["secondary-w"]),
+            command(CommandSpec::new(ToggleSidebar, |cx| {
+                crate::t!(cx, "command-toggle-sidebar")
+            }))
+            .default_keys(&["secondary-b"]),
+            command(CommandSpec::new(ToggleResults, |cx| {
+                crate::t!(cx, "command-toggle-results")
+            }))
+            .default_keys(&["secondary-j"]),
+            command(CommandSpec::new(MakeSidebarWider, |cx| {
+                crate::t!(cx, "command-make-sidebar-wider")
+            }))
+            .default_keys(&["secondary-alt-r right"]),
+            command(CommandSpec::new(MakeSidebarNarrower, |cx| {
+                crate::t!(cx, "command-make-sidebar-narrower")
+            }))
+            .default_keys(&["secondary-alt-r left"]),
+            command(CommandSpec::new(ResetSidebarWidth, |cx| {
+                crate::t!(cx, "command-reset-sidebar-width")
+            }))
+            .default_keys(&["secondary-alt-r b"]),
+            command(CommandSpec::new(MakeResultsTaller, |cx| {
+                crate::t!(cx, "command-make-results-taller")
+            }))
+            .default_keys(&["secondary-alt-r up"]),
+            command(CommandSpec::new(MakeResultsShorter, |cx| {
+                crate::t!(cx, "command-make-results-shorter")
+            }))
+            .default_keys(&["secondary-alt-r down"]),
+            command(CommandSpec::new(ResetResultsHeight, |cx| {
+                crate::t!(cx, "command-reset-results-height")
+            }))
+            .default_keys(&["secondary-alt-r j"]),
+            command(CommandSpec::new(CloseWindow, |cx| {
+                crate::t!(cx, "command-close-window")
+            }))
+            .default_keys(&["secondary-shift-w"]),
+            // No default shortcut yet: the connection manager decides when it handles it.
+            command(CommandSpec::new(NewConnection, |cx| {
+                crate::t!(cx, "command-new-connection")
+            })),
+        ],
+    );
 }
 
 /// A change to the size of the sidebar or the results panel, made from the keyboard.
@@ -171,6 +221,8 @@ pub struct Workspace {
     sidebar_split: Entity<ResizableState>,
     /// The split between the editor and the results panel.
     results_split: Entity<ResizableState>,
+    /// The command palette opened last; it is gone once the palette has closed.
+    palette: Option<WeakEntity<CommandPalette>>,
     _focus_lost: Subscription,
 }
 
@@ -198,6 +250,7 @@ impl Workspace {
             tabs: TabSet::new(),
             sidebar_split: cx.new(|_| ResizableState::default()),
             results_split: cx.new(|_| ResizableState::default()),
+            palette: None,
             _focus_lost: focus_lost,
         };
         this.editor_focus.focus(window, cx);
@@ -252,6 +305,11 @@ impl Workspace {
     /// layout.
     pub fn results_height(&self, cx: &App) -> Option<Pixels> {
         self.results_split.read(cx).sizes().get(1).copied()
+    }
+
+    /// The command palette, while it is open or closing.
+    pub fn command_palette(&self) -> Option<Entity<CommandPalette>> {
+        self.palette.as_ref().and_then(WeakEntity::upgrade)
     }
 
     /// The area that contains keyboard focus, if any.
@@ -506,6 +564,9 @@ impl Render for Workspace {
                 this.resize_panel(Area::Results, PanelResize::Reset, window, cx)
             }))
             .on_action(|_: &CloseWindow, window, _| window.remove_window())
+            .on_action(cx.listener(|this, _: &OpenCommandPalette, window, cx| {
+                this.palette = crate::palette::open(window, cx).map(|palette| palette.downgrade());
+            }))
             .size_full()
             .p(scale::SPACE_XXS)
             .bg(tokens.surface_canvas)
@@ -760,7 +821,7 @@ mod tests {
     use std::rc::Rc;
 
     use gpui_kit::test::TestWindowExt as _;
-    use gpui_kit::{AnyWindowHandle, TestAppContext, px};
+    use gpui_kit::{AnyWindowHandle, KeyBinding, TestAppContext, px};
 
     use super::*;
 
@@ -1216,12 +1277,9 @@ mod tests {
     async fn the_empty_state_buttons_dispatch_their_actions(cx: &mut TestAppContext) {
         let ws = Harness::open(cx).await;
         let new_connection = Rc::new(Cell::new(0));
-        let palette = Rc::new(Cell::new(0));
         cx.update(|cx| {
             let count = new_connection.clone();
             cx.on_action(move |_: &NewConnection, _| count.set(count.get() + 1));
-            let count = palette.clone();
-            cx.on_action(move |_: &OpenCommandPalette, _| count.set(count.get() + 1));
         });
 
         for id in [
@@ -1231,13 +1289,16 @@ mod tests {
             cx.update_window(ws.window, |_, window, cx| window.click(id, cx))
                 .unwrap();
         }
+        cx.run_until_parked();
+        assert_eq!(new_connection.get(), 2);
+
+        assert!(ws.read(cx, |workspace, _, _| workspace.command_palette().is_none()));
         cx.update_window(ws.window, |_, window, cx| {
             window.click("workspace-empty-command-palette", cx)
         })
         .unwrap();
-        cx.run_until_parked();
-        assert_eq!(new_connection.get(), 2);
-        assert_eq!(palette.get(), 1);
+        ws.render(cx);
+        assert!(ws.read(cx, |workspace, _, _| workspace.command_palette().is_some()));
     }
 
     #[gpui_kit::test]
