@@ -24,12 +24,14 @@ could stop the next statement instead of the one the user meant.
   library, and the same behaviour on macOS and Linux. The crypto provider was *ring*; ADR 0012
   replaces it with aws-lc-rs for post-quantum key exchange.
 - **libpq's `sslmode` semantics, implemented in `sextant-pg`:** `allow` tries without TLS and
-  falls back to TLS when the server refuses; `prefer` does the reverse; `require` checks the
-  server like `verify-ca` when a root certificate is given; `verify-ca` checks the chain but not
-  the host name; `verify-full` checks both. Root certificate, revocation list and client
-  certificate default to libpq's files in `~/.postgresql` when they exist; `sslrootcert=system`
-  trusts the operating system's authorities. Files named explicitly must exist. Unix sockets
-  never use TLS.
+  falls back to TLS when the server refuses; `prefer` does the reverse, and also goes on
+  without TLS when the TLS handshake fails, as libpq does in every supported version (a
+  downgrade, but `prefer` never protects against an active attacker, and the session reports
+  that it is not encrypted); `require` checks the server like `verify-ca` when a root
+  certificate is given; `verify-ca` checks the chain but not the host name; `verify-full`
+  checks both. Root certificate, revocation list and client certificate default to libpq's
+  files in `~/.postgresql` when they exist; `sslrootcert=system` trusts the operating system's
+  authorities. Files named explicitly must exist. Unix sockets never use TLS.
 - **The connector records whether a TLS session was made**, so every session reports its
   `Encryption`: none, or TLS with no, CA or full verification. The UI shows this.
 - **Each connection has two sessions**: the user's and a metadata session. The metadata session

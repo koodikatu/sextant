@@ -76,8 +76,6 @@ actions!(
         SelectRows,
         /// Select every row and column.
         SelectAll,
-        /// Copy the selection as tab-separated values.
-        Copy,
         /// Copy the selection as tab-separated values, with the column names.
         CopyWithHeaders,
         /// Copy the selection as CSV.
@@ -111,6 +109,9 @@ actions!(
 
 /// Registers the results panel's commands and their default shortcuts. Called by
 /// [`crate::init`].
+///
+/// Plain copy is the app-wide `input::Copy` command (`secondary-c`): in the grid it copies the
+/// selection as tab-separated values.
 ///
 /// The grid has no text to edit, so plain arrows, `home`, `end` and the page keys move the
 /// cursor, and `shift` extends the selection, as in a spreadsheet. `alt` with a letter or an
@@ -208,10 +209,6 @@ pub(crate) fn init(cx: &mut App) {
                 crate::t!(cx, "command-results-select-all")
             }))
             .default_keys(&["secondary-a"]),
-            command(CommandSpec::new(Copy, |cx| {
-                crate::t!(cx, "command-results-copy")
-            }))
-            .default_keys(&["secondary-c"]),
             command(CommandSpec::new(CopyWithHeaders, |cx| {
                 crate::t!(cx, "command-results-copy-with-headers")
             }))

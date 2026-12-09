@@ -37,6 +37,8 @@ pub const SIZE_PANE_HEADER: Pixels = px(30.);
 pub const SIZE_STATUSBAR: Pixels = px(24.);
 /// Size of icons.
 pub const SIZE_ICON: Pixels = px(16.);
+/// A status dot, such as the mark of a tab with unsaved changes.
+pub const SIZE_DOT: Pixels = px(8.);
 /// Width of dividers and outlines. The focus ring is twice this.
 pub const SIZE_BORDER: Pixels = px(1.);
 
@@ -82,5 +84,9 @@ pub const SIZE_RESULTS_FILTER: Pixels = px(200.);
 pub const SIZE_VIEWER_WIDTH: Pixels = px(640.);
 /// Height of the text in the cell viewer dialog.
 pub const SIZE_VIEWER_HEIGHT: Pixels = px(360.);
+/// Width of the connection form.
+pub const SIZE_DIALOG_FORM: Pixels = px(600.);
+/// Width of a dialog that asks for one value, such as a password.
+pub const SIZE_DIALOG_PROMPT: Pixels = px(400.);
 /// Width of the number fields in the settings view.
 pub const SIZE_SETTING_NUMBER: Pixels = px(140.);

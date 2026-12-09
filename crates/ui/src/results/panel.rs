@@ -4,6 +4,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use gpui_kit::base::input::Copy as InputCopy;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::tab::{Tab, TabBar};
@@ -26,12 +27,12 @@ use super::selection::{Cell, Motion};
 use super::set::{FetchState, ResultSet};
 use super::source::ScriptEvents;
 use super::{
-    CancelQuery, Copy, CopyAsCsv, CopyAsJson, CopyAsSqlValues, CopyWithHeaders, FetchMore,
-    FilterRows, FitColumn, KEY_CONTEXT, MoveDown, MoveLeft, MovePageDown, MovePageUp, MoveRight,
-    MoveToBottom, MoveToRowEnd, MoveToRowStart, MoveToTop, MoveUp, NarrowColumn, NextResult,
-    OpenCellViewer, PreviousResult, SelectAll, SelectDown, SelectLeft, SelectPageDown,
-    SelectPageUp, SelectRight, SelectRows, SelectToBottom, SelectToRowEnd, SelectToRowStart,
-    SelectToTop, SelectUp, SortByColumn, WidenColumn, viewer,
+    CancelQuery, CopyAsCsv, CopyAsJson, CopyAsSqlValues, CopyWithHeaders, FetchMore, FilterRows,
+    FitColumn, KEY_CONTEXT, MoveDown, MoveLeft, MovePageDown, MovePageUp, MoveRight, MoveToBottom,
+    MoveToRowEnd, MoveToRowStart, MoveToTop, MoveUp, NarrowColumn, NextResult, OpenCellViewer,
+    PreviousResult, SelectAll, SelectDown, SelectLeft, SelectPageDown, SelectPageUp, SelectRight,
+    SelectRows, SelectToBottom, SelectToRowEnd, SelectToRowStart, SelectToTop, SelectUp,
+    SortByColumn, WidenColumn, viewer,
 };
 use crate::settings;
 use crate::theme::{ActiveTokens as _, scale};
@@ -952,7 +953,9 @@ impl Render for ResultsPanel {
                     .on_action(cx.listener(|this, _: &SelectAll, _, cx| {
                         this.update_selection(cx, |s| s.select_all())
                     }))
-                    .on_action(cx.listener(|this, _: &Copy, _, cx| this.copy(CopyFormat::Tsv, cx)))
+                    .on_action(
+                        cx.listener(|this, _: &InputCopy, _, cx| this.copy(CopyFormat::Tsv, cx)),
+                    )
                     .on_action(cx.listener(|this, _: &CopyWithHeaders, _, cx| {
                         this.copy(CopyFormat::TsvWithHeader, cx)
                     }))

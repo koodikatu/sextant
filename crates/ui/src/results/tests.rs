@@ -870,7 +870,7 @@ async fn the_command_palette_lists_the_grid_commands_while_it_has_focus(cx: &mut
         .expect("the palette opened");
     let names: Vec<&str> = palette.read_with(cx, |palette, _| palette.names());
     for name in [
-        "results::Copy",
+        "input::Copy",
         "results::FetchMore",
         "results::CancelQuery",
         "results::SortByColumn",
