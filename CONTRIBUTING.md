@@ -90,6 +90,11 @@ container of its own, which is slower.
 version in [`.github/postgres-versions.json`](.github/postgres-versions.json). CI runs them once
 for every version in that file.
 
+**TLS.** The shared server has no TLS. A test of TLS starts a server of its own with
+`TestServer::start_tls`, which has TLS on, a certificate authority made up for the run, and roles
+that may only connect with TLS, only without it, or only with a client certificate (see
+`sextant_pg::test_support`).
+
 **Docker** works as installed: start the daemon (or Docker Desktop) and make sure your user can
 reach it (`docker ps`).
 

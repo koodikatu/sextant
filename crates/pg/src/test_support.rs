@@ -34,14 +34,31 @@
 //!
 //! The server's major version comes from [`VERSION_VAR`] and defaults to the newest version in
 //! `.github/postgres-versions.json`. See `CONTRIBUTING.md` for Docker and Podman setup.
+//!
+//! # TLS
+//!
+//! The shared server has no TLS. Tests of TLS start a server of their own with
+//! [`TestServer::start_tls`]: it has TLS, a certificate authority made up for the test, and
+//! roles that only connect with TLS, only without it, or only with a client certificate.
 
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use rcgen::{
+    BasicConstraints, CertificateParams, CertificateRevocationListParams, DnType, IsCa, Issuer,
+    KeyIdMethod, KeyPair, KeyUsagePurpose, RevocationReason, RevokedCertParams, SerialNumber,
+};
+use sextant_core::secret::Secret;
 use testcontainers_modules::postgres::Postgres;
 use testcontainers_modules::testcontainers::runners::AsyncRunner;
-use testcontainers_modules::testcontainers::{ContainerAsync, ImageExt, TestcontainersError};
+use testcontainers_modules::testcontainers::{
+    ContainerAsync, ContainerRequest, CopyTargetOptions, ImageExt, TestcontainersError,
+};
+use tokio_postgres::config::Host;
 use tokio_postgres::{Client, Config, NoTls};
+
+use crate::ConnectParams;
 
 /// Environment variable with the PostgreSQL major version to test against, for example `17`.
 /// CI sets it for each job of the version matrix.
@@ -65,6 +82,23 @@ const ADMIN_DATABASE: &str = "postgres";
 /// The port PostgreSQL listens on inside its container.
 const CONTAINER_PORT: u16 = 5432;
 
+/// On a TLS test server: a role that may only connect with TLS. Its password is
+/// [`TLS_USER_PASSWORD`].
+pub const TLS_ONLY_USER: &str = "sextant_tls_only";
+/// On a TLS test server: a role that may only connect without TLS. Its password is
+/// [`TLS_USER_PASSWORD`].
+pub const PLAIN_ONLY_USER: &str = "sextant_plain_only";
+/// On a TLS test server: a role that logs in with the client certificate
+/// ([`TestCertificates::client_cert`]) instead of a password.
+pub const CERT_USER: &str = "sextant_cert";
+/// The password of [`TLS_ONLY_USER`] and [`PLAIN_ONLY_USER`]. Synthetic test credentials.
+pub const TLS_USER_PASSWORD: &str = "sextant-test-tls";
+/// The host name the TLS test server's certificate is issued for.
+pub const TLS_SERVER_NAME: &str = "localhost";
+
+/// Where the TLS files go inside the container.
+const TLS_DIR: &str = "/sextant-tls";
+
 /// Why the test harness could not provide a database.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -85,6 +119,9 @@ pub enum Error {
     /// The server rejected a connection or a statement.
     #[error(transparent)]
     Postgres(#[from] tokio_postgres::Error),
+    /// The test certificates could not be made or written.
+    #[error("cannot create the TLS test certificates: {0}")]
+    Certificates(String),
 }
 
 /// The PostgreSQL major version to test against: [`VERSION_VAR`] if it is set and not empty,
@@ -155,13 +192,34 @@ impl TestServer {
     /// Starts PostgreSQL `major` in a new container and waits until it accepts connections. The
     /// container is removed when the server is dropped.
     pub async fn start(major: u32) -> Result<Self, Error> {
-        let container = Postgres::default()
-            .with_user(USER)
-            .with_password(PASSWORD)
-            .with_db_name(ADMIN_DATABASE)
-            .with_tag(format!("{major}-alpine"))
-            .start()
-            .await?;
+        Self::start_container(image(major)).await
+    }
+
+    /// Starts PostgreSQL `major` with TLS in a new container. See [`TlsTestServer`].
+    pub async fn start_tls(major: u32) -> Result<TlsTestServer, Error> {
+        let certificates = TestCertificates::create()?;
+        let mut request = image(major);
+        for (name, contents) in [
+            ("server.crt", certificates.server_cert_pem.as_bytes()),
+            ("server.key", certificates.server_key_pem.as_bytes()),
+            ("ca.crt", certificates.ca_pem.as_bytes()),
+            ("pg_hba.conf", TLS_HBA.as_bytes()),
+        ] {
+            request = request.with_copy_to(format!("{TLS_DIR}/{name}"), contents.to_vec());
+        }
+        let request = request.with_copy_to(
+            CopyTargetOptions::new("/docker-entrypoint-initdb.d/sextant_tls.sh").with_mode(0o755),
+            tls_init_script().into_bytes(),
+        );
+        let server = Self::start_container(request).await?;
+        Ok(TlsTestServer {
+            server,
+            certificates,
+        })
+    }
+
+    async fn start_container(request: ContainerRequest<Postgres>) -> Result<Self, Error> {
+        let container = request.start().await?;
         let host = container.get_host().await?;
         let port = container.get_host_port_ipv4(CONTAINER_PORT).await?;
         let mut config = Config::new();
@@ -200,6 +258,197 @@ impl TestServer {
     }
 }
 
+fn image(major: u32) -> ContainerRequest<Postgres> {
+    Postgres::default()
+        .with_user(USER)
+        .with_password(PASSWORD)
+        .with_db_name(ADMIN_DATABASE)
+        .with_tag(format!("{major}-alpine"))
+}
+
+/// Who may connect to the TLS test server, and how. The first matching line wins.
+const TLS_HBA: &str = "\
+local all all trust
+hostssl all sextant_cert all cert
+hostnossl all sextant_tls_only all reject
+hostssl all sextant_plain_only all reject
+host all all all scram-sha-256
+";
+
+/// Runs as the `postgres` user once the database cluster exists, before the server starts for
+/// good: installs the certificates where the server accepts them (owned by `postgres`, mode
+/// 0600), turns TLS on and creates the test roles.
+fn tls_init_script() -> String {
+    format!(
+        r#"set -e
+for f in server.crt server.key ca.crt pg_hba.conf; do
+  cp "{TLS_DIR}/$f" "$PGDATA/$f"
+  chmod 600 "$PGDATA/$f"
+done
+cat >> "$PGDATA/postgresql.conf" <<'CONF'
+ssl = on
+ssl_cert_file = 'server.crt'
+ssl_key_file = 'server.key'
+ssl_ca_file = 'ca.crt'
+CONF
+psql -v ON_ERROR_STOP=1 --username "$POSTGRES_USER" --dbname "$POSTGRES_DB" <<'SQL'
+CREATE ROLE {TLS_ONLY_USER} LOGIN PASSWORD '{TLS_USER_PASSWORD}';
+CREATE ROLE {PLAIN_ONLY_USER} LOGIN PASSWORD '{TLS_USER_PASSWORD}';
+CREATE ROLE {CERT_USER} LOGIN;
+SQL
+"#
+    )
+}
+
+/// A PostgreSQL server with TLS, for testing TLS. Created by [`TestServer::start_tls`].
+///
+/// - The server certificate is issued for [`TLS_SERVER_NAME`] by a test certificate authority
+///   ([`TestCertificates::ca_cert`]).
+/// - [`TLS_ONLY_USER`] may only connect with TLS, [`PLAIN_ONLY_USER`] only without it.
+/// - [`CERT_USER`] logs in with the client certificate ([`TestCertificates::client_cert`]).
+/// - Everyone else, including the superuser, connects either way with a password.
+pub struct TlsTestServer {
+    server: TestServer,
+    certificates: TestCertificates,
+}
+
+impl TlsTestServer {
+    /// The server, to create databases on.
+    pub fn server(&self) -> &TestServer {
+        &self.server
+    }
+
+    /// The certificate files for connecting to it.
+    pub fn certificates(&self) -> &TestCertificates {
+        &self.certificates
+    }
+}
+
+/// Certificate files made up for a TLS test server, in a temporary directory that is removed
+/// when they are dropped.
+pub struct TestCertificates {
+    dir: tempfile::TempDir,
+    ca_pem: String,
+    server_cert_pem: String,
+    server_key_pem: String,
+}
+
+/// The serial number of the TLS test server's certificate, which
+/// [`TestCertificates::revoking_crl`] revokes.
+const SERVER_SERIAL: u8 = 0x51;
+
+impl TestCertificates {
+    /// Makes up a certificate authority, a server certificate for [`TLS_SERVER_NAME`], a client
+    /// certificate for [`CERT_USER`] and a revocation list, and writes them to a new temporary
+    /// directory.
+    pub fn create() -> Result<Self, Error> {
+        let fail = |err: rcgen::Error| Error::Certificates(err.to_string());
+        let dir = tempfile::tempdir().map_err(|err| Error::Certificates(err.to_string()))?;
+
+        let (ca_pem, ca) = certificate_authority("Sextant test CA").map_err(fail)?;
+        let (other_ca_pem, _) = certificate_authority("Sextant unrelated CA").map_err(fail)?;
+
+        let server_key = KeyPair::generate().map_err(fail)?;
+        let mut server = CertificateParams::new(vec![TLS_SERVER_NAME.to_owned()]).map_err(fail)?;
+        server.serial_number = Some(SerialNumber::from(vec![SERVER_SERIAL]));
+        server
+            .distinguished_name
+            .push(DnType::CommonName, TLS_SERVER_NAME);
+        let server_cert = server.signed_by(&server_key, &ca).map_err(fail)?;
+
+        let client_key = KeyPair::generate().map_err(fail)?;
+        let mut client = CertificateParams::new(Vec::<String>::new()).map_err(fail)?;
+        client
+            .distinguished_name
+            .push(DnType::CommonName, CERT_USER);
+        let client_cert = client.signed_by(&client_key, &ca).map_err(fail)?;
+
+        let crl = CertificateRevocationListParams {
+            this_update: rcgen::date_time_ymd(2024, 1, 1),
+            next_update: rcgen::date_time_ymd(2124, 1, 1),
+            crl_number: SerialNumber::from(vec![0x01]),
+            issuing_distribution_point: None,
+            revoked_certs: vec![RevokedCertParams {
+                serial_number: SerialNumber::from(vec![SERVER_SERIAL]),
+                revocation_time: rcgen::date_time_ymd(2024, 1, 1),
+                reason_code: Some(RevocationReason::KeyCompromise),
+                invalidity_date: None,
+            }],
+            key_identifier_method: KeyIdMethod::Sha256,
+        }
+        .signed_by(&ca)
+        .map_err(fail)?;
+
+        let certificates = Self {
+            dir,
+            ca_pem,
+            server_cert_pem: server_cert.pem(),
+            server_key_pem: server_key.serialize_pem(),
+        };
+        for (name, contents) in [
+            ("ca.crt", certificates.ca_pem.clone()),
+            ("other-ca.crt", other_ca_pem),
+            ("client.crt", client_cert.pem()),
+            ("client.key", client_key.serialize_pem()),
+            ("revoked-server.crl", crl.pem().map_err(fail)?),
+        ] {
+            std::fs::write(certificates.dir.path().join(name), contents)
+                .map_err(|err| Error::Certificates(err.to_string()))?;
+        }
+        Ok(certificates)
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.dir.path().join(name)
+    }
+
+    /// The certificate authority that issued the server and client certificates.
+    pub fn ca_cert(&self) -> PathBuf {
+        self.path("ca.crt")
+    }
+
+    /// A certificate authority that issued neither certificate.
+    pub fn other_ca_cert(&self) -> PathBuf {
+        self.path("other-ca.crt")
+    }
+
+    /// The client certificate of [`CERT_USER`].
+    pub fn client_cert(&self) -> PathBuf {
+        self.path("client.crt")
+    }
+
+    /// The private key of [`TestCertificates::client_cert`].
+    pub fn client_key(&self) -> PathBuf {
+        self.path("client.key")
+    }
+
+    /// A certificate revocation list, signed by [`TestCertificates::ca_cert`], that revokes the
+    /// server's certificate.
+    pub fn revoking_crl(&self) -> PathBuf {
+        self.path("revoked-server.crl")
+    }
+
+    /// The directory holding the files, for tests that add files of their own.
+    pub fn dir(&self) -> &Path {
+        self.dir.path()
+    }
+}
+
+/// A self-signed certificate authority: its PEM certificate, and the issuer to sign with.
+fn certificate_authority(name: &str) -> Result<(String, Issuer<'static, KeyPair>), rcgen::Error> {
+    let key = KeyPair::generate()?;
+    let mut params = CertificateParams::new(Vec::<String>::new())?;
+    params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    params.distinguished_name.push(DnType::CommonName, name);
+    params.key_usages = vec![
+        KeyUsagePurpose::KeyCertSign,
+        KeyUsagePurpose::CrlSign,
+        KeyUsagePurpose::DigitalSignature,
+    ];
+    let cert = params.self_signed(&key)?;
+    Ok((cert.pem(), Issuer::new(params, key)))
+}
+
 /// A fresh, empty database for one test.
 pub struct TestDatabase {
     config: Config,
@@ -229,6 +478,11 @@ impl TestDatabase {
         &self.name
     }
 
+    /// [`ConnectParams`] for this database as the server's superuser, with its password.
+    pub fn connect_params(&self) -> ConnectParams {
+        connect_params(&self.config)
+    }
+
     /// Opens a connection to this database. Its I/O runs as a task on the current Tokio runtime.
     pub async fn connect(&self) -> Result<Client, Error> {
         connect(&self.config).await
@@ -240,6 +494,32 @@ async fn connect(config: &Config) -> Result<Client, Error> {
     // Errors on the connection also fail the client's next call, so the test sees them there.
     tokio::spawn(connection);
     Ok(client)
+}
+
+/// [`ConnectParams`] matching a configuration of the harness.
+fn connect_params(config: &Config) -> ConnectParams {
+    let host = match config.get_hosts().first() {
+        Some(Host::Tcp(host)) => host.clone(),
+        #[cfg(unix)]
+        Some(Host::Unix(path)) => path.display().to_string(),
+        None => TLS_SERVER_NAME.to_owned(),
+    };
+    let mut params = ConnectParams::new(
+        host,
+        config
+            .get_ports()
+            .first()
+            .copied()
+            .unwrap_or(CONTAINER_PORT),
+        config.get_dbname().unwrap_or(ADMIN_DATABASE),
+        config.get_user().unwrap_or(USER),
+    );
+    params.password = config
+        .get_password()
+        .map(|password| Secret::new(String::from_utf8_lossy(password)));
+    // Never the developer's own certificate files.
+    params.default_cert_dir = None;
+    params
 }
 
 /// A database name no other test uses, even in another process of the same run.
