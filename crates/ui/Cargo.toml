@@ -24,18 +24,23 @@ unic-langid.workspace = true
 
 [dev-dependencies]
 gpui-kit = { workspace = true, features = ["test-support"] }
+criterion.workspace = true
 fluent-syntax.workspace = true
+futures-util.workspace = true
 proptest.workspace = true
 skrifa.workspace = true
 insta.workspace = true
-criterion.workspace = true
 tempfile = "3"
 # The integration tests connect to a real PostgreSQL server through the pg crate's test support.
 sextant-pg = { workspace = true, features = ["test-support"] }
-tokio = { workspace = true, features = ["rt-multi-thread", "sync"] }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "net", "time", "sync"] }
 
 [[bench]]
 name = "editor"
+harness = false
+
+[[bench]]
+name = "grid"
 harness = false
 
 [lints]

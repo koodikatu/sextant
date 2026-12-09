@@ -40,8 +40,6 @@ use crate::value::RowDecoder;
 
 /// Events that fit in the channel before the engine waits for the UI to read them.
 const EVENT_CAPACITY: usize = 4;
-/// Most rows in one [`Event::Rows`].
-const BATCH_ROWS: usize = 1000;
 /// Most bytes of row data, as the server sent it, in one [`Event::Rows`]. A batch reaches it
 /// with the row that crosses it.
 const BATCH_BYTES: usize = 1 << 20;
@@ -235,6 +233,7 @@ impl Session {
                 control,
                 notices: &mut notices,
                 rows: 0,
+                batch_rows: script.batch_rows(),
             };
             let result = run.statement(self, script, statement).await;
             // Notices raised at the very end are on their way.
@@ -337,6 +336,8 @@ struct Run<'a> {
     notices: &'a mut Notices,
     /// Rows returned so far.
     rows: u64,
+    /// Most rows in one [`Event::Rows`].
+    batch_rows: usize,
 }
 
 /// No parameters: scripts are sent as they are.
@@ -413,7 +414,7 @@ impl Run<'_> {
         S: Stream<Item = Result<T, tokio_postgres::Error>> + ?Sized,
     {
         loop {
-            let (rows, end) = next_batch(items.as_mut(), &mut decode).await;
+            let (rows, end) = next_batch(items.as_mut(), self.batch_rows, &mut decode).await;
             self.forward_notices().await;
             if !rows.is_empty() {
                 self.rows += rows.len() as u64;
@@ -445,6 +446,7 @@ impl Run<'_> {
 /// the batch, and how the stream ended if it did.
 async fn next_batch<S, T>(
     mut items: Pin<&mut S>,
+    batch_rows: usize,
     decode: &mut impl FnMut(T) -> (Row, usize),
 ) -> (Vec<Row>, Option<Result<(), tokio_postgres::Error>>)
 where
@@ -454,7 +456,7 @@ where
     let mut bytes = 0;
     let mut end = None;
     poll_fn(|cx| {
-        while rows.len() < BATCH_ROWS && bytes < BATCH_BYTES {
+        while rows.len() < batch_rows && bytes < BATCH_BYTES {
             match items.as_mut().poll_next(cx) {
                 Poll::Ready(Some(Ok(item))) => {
                     let (row, size) = decode(item);

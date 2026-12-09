@@ -23,7 +23,12 @@ use sextant_core::query::{LineIndex, TextPosition};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Script {
     inner: Arc<ScriptInner>,
+    batch_rows: usize,
 }
+
+/// The most rows a script returns in one [`Event::Rows`](crate::Event::Rows) unless it is
+/// given another number with [`Script::with_batch_rows`].
+pub const DEFAULT_BATCH_ROWS: usize = 1000;
 
 #[derive(Debug, PartialEq, Eq)]
 struct ScriptInner {
@@ -100,7 +105,21 @@ impl Script {
                 statements,
                 lines,
             }),
+            batch_rows: DEFAULT_BATCH_ROWS,
         }
+    }
+
+    /// The script, returning at most `rows` rows in one [`Event::Rows`](crate::Event::Rows)
+    /// (at least one). Smaller batches show the first rows sooner; larger ones finish big
+    /// results sooner. A batch also ends when its data reaches 1 MiB.
+    pub fn with_batch_rows(mut self, rows: usize) -> Script {
+        self.batch_rows = rows.max(1);
+        self
+    }
+
+    /// The most rows the script returns in one [`Event::Rows`](crate::Event::Rows).
+    pub fn batch_rows(&self) -> usize {
+        self.batch_rows
     }
 
     /// The whole text the script was made from.

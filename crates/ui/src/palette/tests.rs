@@ -247,6 +247,8 @@ async fn every_command_that_applies_is_listed_with_its_shortcut(cx: &mut TestApp
                 ) && !name.starts_with("connections::")
                     && (!name.starts_with("input::") || *name == "input::Copy")
             })
+            // The results grid's commands apply only while it has focus, not in the editor.
+            .filter(|name| !name.starts_with("results::"))
             .collect()
     });
     let mut sorted = listed.clone();
