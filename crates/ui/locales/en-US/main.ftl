@@ -72,6 +72,12 @@ command-close-window = Close window
 command-new-connection = New connection
 # Opens the user's keymap file, where shortcuts are changed, in the system's text editor.
 command-open-keymap-file = Open keymap file
+# Shows the light or the dark theme to match the operating system's appearance. The default.
+command-follow-system-theme = Follow the system theme
+# Always shows the light theme, whatever the operating system's appearance.
+command-use-light-theme = Use the light theme
+# Always shows the dark theme, whatever the operating system's appearance.
+command-use-dark-theme = Use the dark theme
 
 ## Command palette
 
