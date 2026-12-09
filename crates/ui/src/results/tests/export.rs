@@ -67,11 +67,6 @@ impl Harness {
             .unwrap()
     }
 
-    fn notifications(&self, cx: &mut TestAppContext) -> usize {
-        cx.update_window(self.window, |_, window, cx| window.notifications(cx).len())
-            .unwrap()
-    }
-
     fn export_status(&self, cx: &mut TestAppContext) -> Option<String> {
         let status = self.panel(cx, |panel, cx| {
             panel.export_status(cx).map(|status| status.to_string())

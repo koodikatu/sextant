@@ -21,6 +21,7 @@ mod decode;
 
 use std::sync::Arc;
 
+use sextant_core::edit::EditTarget;
 use sextant_core::schema::{
     Column, Constraint, DataType, Database, Function, Index, MaterializedView, ObjectId, Oid, Page,
     PageRequest, Schema, Sequence, Table, View,
@@ -202,6 +203,39 @@ impl Introspector {
     pub fn constraints(&self, table: Oid) -> Operation<Vec<Constraint>, QueryError> {
         self.rows(Query::Constraints, Args::Relation(table), move |row| {
             decode::constraint(row, table)
+        })
+    }
+
+    /// What editing the rows of relation `relation` needs to know: its kind, name, columns
+    /// and unique keys, all read in one operation. `None` if the relation does not exist (any
+    /// more). See [`sextant_core::edit`].
+    pub fn edit_target(&self, relation: Oid) -> Operation<Option<EditTarget>, QueryError> {
+        let catalog = self.catalog.clone();
+        self.session.run(move |client| async move {
+            let args = Args::Relation(relation);
+            let rows = fetch(&client, &catalog, Query::EditRelation, &args).await?;
+            let Some(row) = rows.first() else {
+                return Ok(None);
+            };
+            let (kind, schema, name) = decode::edit_relation(row)?;
+            let columns = fetch(&client, &catalog, Query::Columns, &args)
+                .await?
+                .iter()
+                .map(decode::column)
+                .collect::<Result<Vec<_>, _>>()?;
+            let keys = fetch(&client, &catalog, Query::EditKeys, &args)
+                .await?
+                .iter()
+                .map(decode::edit_key)
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok::<_, LoadError>(Some(EditTarget {
+                oid: relation,
+                schema,
+                name,
+                kind,
+                columns,
+                keys,
+            }))
         })
     }
 

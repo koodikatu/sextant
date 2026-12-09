@@ -1,0 +1,620 @@
+//! UI tests of editing rows in the results grid, driven through the keyboard. A fake backend
+//! stands in for the connection; the PostgreSQL integration test (`tests/pg_edit.rs`) applies
+//! the same changes to a real server.
+
+use futures_channel::oneshot;
+use gpui_kit::component::WindowExt as _;
+use sextant_core::connection::{ConnectionProfile, Environment};
+use sextant_core::edit::{EditTarget, NewValue, RelationKind, RowId, RowState, UniqueKey};
+use sextant_core::schema::{Column as TableColumn, Oid};
+use sextant_core::transaction::TransactionState;
+use sextant_pg::ddl::Keywords;
+use sextant_pg::edit::{Applied, ApplyOptions, EditError, EditFailure, EditPlan};
+
+use super::*;
+use crate::results::editing::{Applying, EditBackend, Pending, SessionStatus};
+
+const TABLE: u32 = 16_384;
+
+/// What the table lookup finds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Lookup {
+    /// `public.people (id int PRIMARY KEY, name text)`.
+    Table,
+    /// The same table without its key.
+    NoKey,
+    /// The lookup fails.
+    Fails,
+}
+
+/// What the fake connection was asked, and how it answers.
+struct State {
+    profile: ConnectionProfile,
+    session: Option<SessionStatus>,
+    lookup: Lookup,
+    /// The plans it was asked to apply, as the review shows them.
+    applied: Vec<(Vec<String>, ApplyOptions)>,
+    reply: Option<oneshot::Sender<Result<Applied, EditFailure>>>,
+    canceled: bool,
+}
+
+#[derive(Clone)]
+struct FakeEdits(Rc<RefCell<State>>);
+
+impl FakeEdits {
+    fn new() -> Self {
+        FakeEdits(Rc::new(RefCell::new(State {
+            profile: ConnectionProfile::new("Shop", "db.example"),
+            session: Some(SessionStatus {
+                transaction: TransactionState::Idle,
+                auto_commit: true,
+            }),
+            lookup: Lookup::Table,
+            applied: Vec::new(),
+            reply: None,
+            canceled: false,
+        })))
+    }
+
+    fn with(self, f: impl FnOnce(&mut State)) -> Self {
+        f(&mut self.0.borrow_mut());
+        self
+    }
+
+    /// Answers the apply that is waiting.
+    fn reply(&self, result: Result<Applied, EditFailure>) {
+        let reply = self.0.borrow_mut().reply.take();
+        assert!(reply.expect("an apply is waiting").send(result).is_ok());
+    }
+
+    fn applied(&self) -> Vec<(Vec<String>, ApplyOptions)> {
+        self.0.borrow().applied.clone()
+    }
+}
+
+fn table_column(position: i16, name: &str, data_type: &str, nullable: bool) -> TableColumn {
+    TableColumn {
+        position,
+        name: name.into(),
+        data_type: data_type.into(),
+        type_oid: Oid(0),
+        nullable,
+        default: None,
+        identity: None,
+        generated: None,
+        collation: None,
+        comment: None,
+    }
+}
+
+fn people_table(keyed: bool) -> EditTarget {
+    EditTarget {
+        oid: Oid(TABLE),
+        schema: "public".into(),
+        name: "people".into(),
+        kind: RelationKind::Table,
+        columns: vec![
+            table_column(1, "id", "integer", false),
+            table_column(2, "name", "text", true),
+        ],
+        keys: if keyed {
+            vec![UniqueKey {
+                name: "people_pkey".into(),
+                primary: true,
+                columns: vec![1],
+            }]
+        } else {
+            Vec::new()
+        },
+    }
+}
+
+impl EditBackend for FakeEdits {
+    fn profile(&self, _: &gpui_kit::App) -> Option<ConnectionProfile> {
+        Some(self.0.borrow().profile.clone())
+    }
+
+    fn session(&self, _: &gpui_kit::App) -> Option<SessionStatus> {
+        self.0.borrow().session
+    }
+
+    fn load(
+        &self,
+        table: u32,
+        _: &mut gpui_kit::App,
+    ) -> Pending<Result<(Option<EditTarget>, Keywords), QueryError>> {
+        assert_eq!(table, TABLE);
+        let result = match self.0.borrow().lookup {
+            Lookup::Table => Ok((Some(people_table(true)), Keywords::default())),
+            Lookup::NoKey => Ok((Some(people_table(false)), Keywords::default())),
+            Lookup::Fails => Err(QueryError::ConnectionLost),
+        };
+        Box::pin(async move { result })
+    }
+
+    fn apply(
+        &self,
+        plan: &EditPlan,
+        options: ApplyOptions,
+        _: &mut gpui_kit::App,
+    ) -> Option<Applying> {
+        let (sender, receiver) = oneshot::channel();
+        let mut state = self.0.borrow_mut();
+        state.session?;
+        let sql = plan.statements().iter().map(|s| s.display()).collect();
+        state.applied.push((sql, options));
+        state.reply = Some(sender);
+        let fake = self.0.clone();
+        Some(Applying {
+            result: Box::pin(async move {
+                receiver.await.unwrap_or(Err(EditFailure {
+                    statement: None,
+                    error: EditError::Query(QueryError::Canceled),
+                }))
+            }),
+            cancel: Box::new(move || fake.borrow_mut().canceled = true),
+        })
+    }
+}
+
+/// The columns of `people`, read straight from the table, then a computed one.
+fn table_columns() -> Arc<[Column]> {
+    let from_table = |name: &str, type_name: &str, position: i16| Column {
+        name: name.into(),
+        type_oid: 0,
+        type_name: type_name.into(),
+        table_oid: Some(TABLE),
+        column_id: Some(position),
+    };
+    vec![
+        from_table("id", "int4", 1),
+        from_table("name", "text", 2),
+        column("shout", "text"),
+    ]
+    .into()
+}
+
+fn table_people(first: i32, count: i32) -> Vec<Row> {
+    people(first, count)
+        .into_iter()
+        .map(|mut row| {
+            let shout = match &row[1] {
+                Value::Text(name) => Value::Text(name.to_uppercase()),
+                _ => Value::Null,
+            };
+            row.push(shout);
+            row
+        })
+        .collect()
+}
+
+impl Harness {
+    /// Shows a finished query of `rows` people from the table, editable through `edits`.
+    fn show_table(
+        &self,
+        cx: &mut TestAppContext,
+        edits: Option<&FakeEdits>,
+        columns: Arc<[Column]>,
+        rows: i32,
+    ) -> Script {
+        let script = Script::default();
+        let panel = self.panel.clone();
+        let events = script.clone();
+        let edits = edits.map(|edits| Rc::new(edits.clone()) as Rc<dyn EditBackend>);
+        cx.update_window(self.window, |_, window, cx| {
+            panel.update(cx, |panel, cx| {
+                panel.show_editable(events, TimeZone::UTC, edits, window, cx)
+            });
+        })
+        .unwrap();
+        self.press(cx, "secondary-3");
+        script.send(Event::Started { statement: 0 });
+        script.send(Event::Columns {
+            statement: 0,
+            columns,
+        });
+        script.send(Event::Rows {
+            statement: 0,
+            rows: table_people(1, rows),
+        });
+        self.render(cx);
+        script
+    }
+
+    fn type_text(&self, cx: &mut TestAppContext, text: &str) {
+        cx.simulate_input(self.window, text);
+        self.render(cx);
+    }
+
+    fn set<R>(&self, cx: &mut TestAppContext, f: impl FnOnce(&ResultSet) -> R) -> R {
+        self.panel(cx, |panel, cx| panel.read_active(cx, |grid| f(grid.set())))
+            .unwrap()
+    }
+
+    fn counts(&self, cx: &mut TestAppContext) -> sextant_core::edit::EditCounts {
+        self.set(cx, |set| set.edits().counts())
+    }
+
+    fn label(&self, cx: &mut TestAppContext, id: &str) -> Option<String> {
+        cx.update_window(self.window, |_, window, _| {
+            window
+                .try_find(id.to_owned())
+                .and_then(|found| found.label().map(String::from))
+        })
+        .unwrap()
+    }
+
+    /// Whether a dialog is open, once a closing one has had time to leave.
+    fn has_dialog(&self, cx: &mut TestAppContext) -> bool {
+        cx.executor().advance_clock(Duration::from_secs(1));
+        self.render(cx);
+        cx.update_window(self.window, |_, window, cx| window.has_active_dialog(cx))
+            .unwrap()
+    }
+
+    /// The value of the first text field inside the element `container`.
+    fn field(&self, cx: &mut TestAppContext, container: &str) -> Option<String> {
+        cx.update_window(self.window, |_, window, _| {
+            window.try_find(container.to_owned())?;
+            window
+                .within(container.to_owned())
+                .elements()
+                .into_iter()
+                .find_map(|element| element.value().map(String::from))
+        })
+        .unwrap()
+    }
+}
+
+#[gpui_kit::test]
+async fn cells_are_edited_staged_and_discarded_from_the_keyboard(cx: &mut TestAppContext) {
+    let ws = Harness::open(cx).await;
+    let edits = FakeEdits::new();
+    let script = ws.show_table(cx, Some(&edits), table_columns(), 4);
+    ws.finish(cx, &script, 4);
+    assert!(ws.set(cx, |set| set.editability().editable().is_some()));
+    assert_eq!(ws.label(cx, "results-read-only"), None);
+
+    // f2 edits the name of the first row in place; what is typed replaces it.
+    ws.press(cx, "right f2");
+    assert_eq!(
+        ws.panel(cx, |panel, _| panel.editing_cell()),
+        Some(Cell::new(0, 1))
+    );
+    ws.type_text(cx, "Ann");
+    ws.press(cx, "enter");
+    assert_eq!(ws.panel(cx, |panel, _| panel.editing_cell()), None);
+    assert!(!ws.has_dialog(cx), "enter only ends the edit");
+    assert_eq!(ws.cell_text(cx, Cell::new(0, 1)).as_deref(), Some("Ann"));
+    assert_eq!(ws.label(cx, "results-changes").as_deref(), Some("1 change"));
+    assert_eq!(ws.status(cx), "4 rows in 12 ms");
+
+    // escape leaves a cell as it was.
+    ws.press(cx, "down f2");
+    ws.type_text(cx, "Bob");
+    ws.press(cx, "escape");
+    assert_eq!(ws.panel(cx, |panel, _| panel.editing_cell()), None);
+    assert_eq!(
+        ws.cell_text(cx, Cell::new(1, 1)).as_deref(),
+        Some("person 2")
+    );
+    // Typing the value it already has changes nothing.
+    ws.press(cx, "f2");
+    ws.type_text(cx, "person 2");
+    ws.press(cx, "enter");
+    assert_eq!(ws.counts(cx).total(), 1);
+
+    // NULL is set with its own command, not by typing.
+    ws.press(cx, "shift-delete");
+    assert_eq!(ws.cell_text(cx, Cell::new(1, 1)).as_deref(), Some("NULL"));
+    assert_eq!(
+        ws.label(cx, "results-changes").as_deref(),
+        Some("2 changes")
+    );
+    // The id is the key, and can be changed too; the computed column can't.
+    ws.press(cx, "right f2");
+    assert_eq!(ws.panel(cx, |panel, _| panel.editing_cell()), None);
+    assert_eq!(ws.notifications(cx), 1);
+
+    // alt-z discards the changes of the row under the cursor; alt-shift-z all of them.
+    ws.press(cx, "alt-z");
+    assert_eq!(
+        ws.cell_text(cx, Cell::new(1, 1)).as_deref(),
+        Some("person 2")
+    );
+    assert_eq!(ws.counts(cx).total(), 1);
+    ws.press(cx, "alt-shift-z");
+    assert!(ws.set(cx, |set| set.edits().is_empty()));
+    assert_eq!(ws.label(cx, "results-changes"), None);
+    assert_eq!(
+        ws.cell_text(cx, Cell::new(0, 1)).as_deref(),
+        Some("person 1")
+    );
+}
+
+#[gpui_kit::test]
+async fn rows_are_added_after_the_others_and_deleted(cx: &mut TestAppContext) {
+    let ws = Harness::open(cx).await;
+    let edits = FakeEdits::new();
+    let script = ws.show_table(cx, Some(&edits), table_columns(), 3);
+    ws.finish(cx, &script, 3);
+
+    // alt-n adds a row after the others, with the cursor on its first column.
+    ws.press(cx, "alt-n");
+    assert_eq!(ws.cursor(cx), Cell::new(3, 0));
+    assert_eq!(ws.set(cx, ResultSet::shown), 4);
+    assert_eq!(
+        ws.cell_text(cx, Cell::new(3, 0)).as_deref(),
+        Some("DEFAULT")
+    );
+    ws.press(cx, "f2");
+    ws.type_text(cx, "10");
+    ws.press(cx, "enter");
+    assert_eq!(ws.cell_text(cx, Cell::new(3, 0)).as_deref(), Some("10"));
+    assert_eq!(ws.set(cx, |set| set.row_id(3)), Some(RowId::New(0)));
+
+    // delete marks a fetched row deleted; the row stays until the change is applied.
+    ws.press(cx, "up delete");
+    assert_eq!(ws.set(cx, |set| set.row_state(2)), RowState::Deleted);
+    assert_eq!(
+        ws.counts(cx),
+        sextant_core::edit::EditCounts {
+            updated: 0,
+            inserted: 1,
+            deleted: 1
+        }
+    );
+    // A deleted row's cells can't be edited.
+    ws.press(cx, "f2");
+    assert_eq!(ws.panel(cx, |panel, _| panel.editing_cell()), None);
+
+    // Deleting a new row just drops it.
+    ws.press(cx, "down secondary-backspace");
+    assert_eq!(ws.set(cx, ResultSet::shown), 3);
+    assert_eq!(ws.cursor(cx), Cell::new(2, 0));
+    assert_eq!(ws.counts(cx).total(), 1);
+    // Discarding the deleted row's change keeps it.
+    ws.press(cx, "alt-z");
+    assert!(ws.set(cx, |set| set.edits().is_empty()));
+}
+
+#[gpui_kit::test]
+async fn long_values_are_edited_in_a_larger_editor(cx: &mut TestAppContext) {
+    let ws = Harness::open(cx).await;
+    let edits = FakeEdits::new();
+    let script = ws.show_table(cx, Some(&edits), table_columns(), 2);
+    ws.finish(cx, &script, 2);
+
+    ws.press(cx, "right shift-f2");
+    assert!(ws.has_dialog(cx));
+    assert_eq!(
+        ws.field(cx, "results-value-editor").as_deref(),
+        Some("person 1")
+    );
+    ws.press(cx, "secondary-a");
+    ws.type_text(cx, "first line");
+    ws.press(cx, "enter");
+    ws.type_text(cx, "second line");
+    ws.press(cx, "secondary-enter");
+    assert!(!ws.has_dialog(cx));
+    assert_eq!(ws.focused(cx), Some(Area::Results));
+    assert_eq!(
+        ws.set(cx, |set| set.staged(Cell::new(0, 1))),
+        Some(StagedCell::Value(NewValue::Text(
+            "first line\nsecond line".into()
+        )))
+    );
+    // The grid shows the value on one line.
+    assert_eq!(
+        ws.cell_text(cx, Cell::new(0, 1)).as_deref(),
+        Some("first line↵second line")
+    );
+
+    // A value on several lines opens in the larger editor from f2 too; escape keeps it.
+    ws.press(cx, "f2");
+    assert!(ws.has_dialog(cx));
+    assert_eq!(ws.panel(cx, |panel, _| panel.editing_cell()), None);
+    ws.press(cx, "escape");
+    assert!(!ws.has_dialog(cx));
+    assert_eq!(ws.counts(cx).total(), 1);
+}
+
+#[gpui_kit::test]
+async fn the_review_shows_the_sql_and_applying_it_saves_the_rows(cx: &mut TestAppContext) {
+    let ws = Harness::open(cx).await;
+    let edits = FakeEdits::new();
+    let script = ws.show_table(cx, Some(&edits), table_columns(), 3);
+    ws.finish(cx, &script, 3);
+    ws.press(cx, "right f2");
+    ws.type_text(cx, "Ann");
+    ws.press(cx, "enter down down delete");
+
+    // secondary-s shows the exact SQL, keyed by the primary key, before anything runs.
+    ws.press(cx, "secondary-s");
+    assert!(ws.has_dialog(cx));
+    let sql = ws.field(cx, "results-review").unwrap();
+    assert_eq!(
+        sql,
+        "-- Row 3\nDELETE FROM public.people WHERE id = $1;\n-- $1 = '3'\n\n\
+         -- Row 1\nUPDATE public.people SET name = $1 WHERE id = $2 RETURNING id, name;\n\
+         -- $1 = 'Ann'\n-- $2 = '1'"
+    );
+    assert_eq!(
+        ws.label(cx, "results-review-summary").as_deref(),
+        Some("1 row updated, 0 rows inserted, 1 row deleted")
+    );
+    assert!(
+        ws.label(cx, "results-review-note")
+            .unwrap()
+            .contains("one transaction")
+    );
+    assert_eq!(ws.label(cx, "results-review-warning"), None);
+    assert!(edits.applied().is_empty(), "nothing runs before enter");
+
+    ws.press(cx, "enter");
+    assert!(!ws.has_dialog(cx));
+    let applied = edits.applied();
+    assert_eq!(applied.len(), 1);
+    assert!(applied[0].1.commit, "auto-commit commits the changes");
+    assert_eq!(ws.status(cx), "Applying changes…");
+    // Nothing else is applied meanwhile.
+    ws.press(cx, "secondary-s enter");
+    assert_eq!(edits.applied().len(), 1);
+
+    edits.reply(Ok(Applied {
+        rows: vec![None, Some(vec![Value::Int4(1), Value::Text("Ann".into())])],
+        committed: true,
+    }));
+    ws.render(cx);
+    // The grid shows the table as it now is: the deleted row is gone and nothing is staged.
+    assert!(ws.set(cx, |set| set.edits().is_empty()));
+    assert_eq!(ws.shown_ids(cx), [1, 2]);
+    assert_eq!(ws.fetched(cx), 2);
+    assert_eq!(ws.cell_text(cx, Cell::new(0, 1)).as_deref(), Some("Ann"));
+    assert_eq!(ws.status(cx), "2 rows in 12 ms");
+    assert_eq!(ws.label(cx, "results-changes"), None);
+    assert_eq!(ws.focused(cx), Some(Area::Results));
+}
+
+#[gpui_kit::test]
+async fn a_failing_change_names_its_row_and_keeps_every_change(cx: &mut TestAppContext) {
+    let ws = Harness::open(cx).await;
+    let edits = FakeEdits::new().with(|state| {
+        state.session = Some(SessionStatus {
+            transaction: TransactionState::InTransaction,
+            auto_commit: true,
+        });
+    });
+    let script = ws.show_table(cx, Some(&edits), table_columns(), 4);
+    ws.finish(cx, &script, 4);
+    ws.press(cx, "right f2");
+    ws.type_text(cx, "Ann");
+    ws.press(cx, "enter down down f2");
+    ws.type_text(cx, "Cy");
+    ws.press(cx, "enter alt-n");
+    ws.press(cx, "secondary-s");
+    assert!(
+        ws.label(cx, "results-review-note")
+            .unwrap()
+            .contains("savepoint")
+    );
+    ws.press(cx, "enter");
+    // The second statement, the update of row 3, fails.
+    edits.reply(Err(EditFailure {
+        statement: Some(1),
+        error: EditError::RowNotFound,
+    }));
+    ws.render(cx);
+    assert_eq!(
+        ws.label(cx, "results-error").as_deref(),
+        Some("Row 3 failed, nothing was saved: The row no longer exists, or its key changed.")
+    );
+    assert_eq!(ws.cursor(cx), Cell::new(2, 0), "the cursor is on the row");
+    assert_eq!(
+        ws.counts(cx),
+        sextant_core::edit::EditCounts {
+            updated: 2,
+            inserted: 1,
+            deleted: 0
+        }
+    );
+    // Fixing the row clears the error.
+    assert!(!ws.has_dialog(cx));
+    assert_eq!(ws.focused(cx), Some(Area::Results));
+    ws.press(cx, "f2");
+    ws.type_text(cx, "Di");
+    ws.press(cx, "enter");
+    assert_eq!(ws.label(cx, "results-error"), None);
+}
+
+#[gpui_kit::test]
+async fn applying_waits_for_the_query_and_can_be_canceled(cx: &mut TestAppContext) {
+    let ws = Harness::open(cx).await;
+    let edits = FakeEdits::new().with(|state| {
+        state.profile.environment = Some(Environment::Production);
+    });
+    let script = ws.show_table(cx, Some(&edits), table_columns(), 2);
+    ws.press(cx, "delete secondary-s");
+    // On production, the review warns, and says how many rows go.
+    assert_eq!(
+        ws.label(cx, "results-review-warning").as_deref(),
+        Some("Shop is a production connection, and 1 row will be deleted.")
+    );
+    // The query still holds the session.
+    ws.press(cx, "enter");
+    assert!(edits.applied().is_empty());
+    assert_eq!(ws.notifications(cx), 1);
+
+    ws.finish(cx, &script, 2);
+    ws.press(cx, "secondary-s enter");
+    assert_eq!(edits.applied().len(), 1);
+    // escape cancels applying, with a cancel request to the server.
+    ws.press(cx, "escape");
+    assert!(edits.0.borrow().canceled);
+    edits.reply(Err(EditFailure {
+        statement: None,
+        error: EditError::Query(QueryError::Canceled),
+    }));
+    ws.render(cx);
+    assert_eq!(
+        ws.label(cx, "results-error").as_deref(),
+        Some("The changes were not saved: The query was canceled.")
+    );
+    assert_eq!(ws.counts(cx).deleted, 1);
+}
+
+#[gpui_kit::test]
+async fn results_that_cant_be_edited_say_why(cx: &mut TestAppContext) {
+    let ws = Harness::open(cx).await;
+    let reason = |ws: &Harness, cx: &mut TestAppContext| ws.label(cx, "results-read-only");
+
+    // Columns that don't come from a table.
+    let edits = FakeEdits::new();
+    let script = ws.show_table(cx, Some(&edits), people_columns(), 2);
+    ws.finish(cx, &script, 2);
+    assert_eq!(
+        reason(&ws, cx).as_deref(),
+        Some("No column of these results comes straight from a table.")
+    );
+    ws.press(cx, "f2 delete alt-n secondary-s");
+    assert!(ws.set(cx, |set| set.edits().is_empty()));
+    assert_eq!(ws.panel(cx, |panel, _| panel.editing_cell()), None);
+    assert!(!ws.has_dialog(cx));
+    assert_eq!(ws.notifications(cx), 4);
+
+    // A table without a key.
+    let edits = FakeEdits::new().with(|state| state.lookup = Lookup::NoKey);
+    let script = ws.show_table(cx, Some(&edits), table_columns(), 2);
+    ws.finish(cx, &script, 2);
+    assert!(
+        reason(&ws, cx)
+            .unwrap()
+            .starts_with("public.people has no primary key")
+    );
+
+    // A read-only connection.
+    let edits = FakeEdits::new().with(|state| state.profile.read_only = true);
+    let script = ws.show_table(cx, Some(&edits), table_columns(), 2);
+    ws.finish(cx, &script, 2);
+    assert_eq!(
+        reason(&ws, cx).as_deref(),
+        Some("The connection is read-only.")
+    );
+
+    // The lookup fails.
+    let edits = FakeEdits::new().with(|state| state.lookup = Lookup::Fails);
+    let script = ws.show_table(cx, Some(&edits), table_columns(), 2);
+    ws.finish(cx, &script, 2);
+    assert_eq!(
+        reason(&ws, cx).as_deref(),
+        Some("The table could not be looked up: The connection to the server was lost.")
+    );
+
+    // Results shown without a connection.
+    let script = ws.show_table(cx, None, table_columns(), 2);
+    ws.finish(cx, &script, 2);
+    assert_eq!(
+        reason(&ws, cx).as_deref(),
+        Some("These results were not run on a connection that can save changes.")
+    );
+}

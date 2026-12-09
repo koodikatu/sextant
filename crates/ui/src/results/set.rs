@@ -6,13 +6,17 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use gpui_kit::SharedString;
+use sextant_core::edit::{NewValue, PendingEdits, RowId, RowState};
 use sextant_core::query::{Column, Row};
 use sextant_core::results::{
     CopyFormat, RowBuffer, RowFilter, RowOrder, RowRef, SortDirection, SortKey, copy_text,
     order_rows,
 };
 use sextant_core::value::{TimeZone, Value};
+use sextant_pg::edit::{Applied, ChangeKind, EditPlan};
 
+use super::editing::Editability;
 use super::selection::{Cell, Selection};
 
 /// The most rows a result can hold, whatever the fetch limit: row positions are 32-bit.
@@ -64,6 +68,29 @@ pub struct ResultSet {
     /// The work in progress, and the flag that abandons it.
     ordering: Option<(u64, Arc<AtomicBool>)>,
     selection: Selection,
+    editability: Editability,
+    /// The changes staged on the rows, waiting to be reviewed and applied.
+    edits: PendingEdits,
+    /// The row the last attempt to apply the changes failed on, and why.
+    failure: Option<ApplyFailure>,
+}
+
+/// Why applying a result's changes failed, as the grid shows it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ApplyFailure {
+    /// The row whose change failed, if the failure was one row's.
+    pub row: Option<RowId>,
+    /// What went wrong, in words.
+    pub message: SharedString,
+}
+
+/// What a cell shows when changes are staged on its row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StagedCell {
+    /// A new value.
+    Value(NewValue),
+    /// A new row's cell without a value: it gets the column's default.
+    Default,
 }
 
 impl ResultSet {
@@ -84,6 +111,9 @@ impl ResultSet {
             generation: 0,
             ordering: None,
             selection: Selection::default(),
+            editability: Editability::NoConnection,
+            edits: PendingEdits::default(),
+            failure: None,
         }
     }
 
@@ -264,23 +294,82 @@ impl ResultSet {
         }
     }
 
-    /// How many rows are shown, after filtering.
+    /// How many rows are shown: the fetched rows left after filtering, then the new rows.
     pub fn shown(&self) -> usize {
+        self.shown_fetched() + self.edits.new_row_count()
+    }
+
+    /// How many fetched rows are shown, after filtering. The new rows follow them.
+    pub fn shown_fetched(&self) -> usize {
         self.order.len(self.rows.len())
     }
 
-    /// The row shown at `position`.
+    /// The fetched row shown at `position`; `None` for a new row.
     pub fn shown_row(&self, position: usize) -> Option<RowRef<'_>> {
         self.rows.row(self.order.row(position, self.rows.len())?)
     }
 
-    /// The rows shown, as a snapshot to export away from the UI thread: the fetched rows, and
-    /// the buffer indexes of the rows shown, in the order shown.
+    /// The fetched rows shown, as a snapshot to export away from the UI thread: the fetched
+    /// rows, and the buffer indexes of the rows shown, in the order shown. Staged changes are
+    /// not part of it: an export writes the data as the server returned it.
     pub fn shown_rows(&self) -> (RowBuffer, Vec<usize>) {
-        let positions = (0..self.shown())
+        let positions = (0..self.shown_fetched())
             .filter_map(|position| self.order.row(position, self.rows.len()))
             .collect();
         (self.rows.clone(), positions)
+    }
+
+    /// The row shown at `position`: a fetched row, or one of the new rows after them.
+    pub fn row_id(&self, position: usize) -> Option<RowId> {
+        let fetched = self.shown_fetched();
+        if position < fetched {
+            let index = self.order.row(position, self.rows.len())?;
+            return (index < self.rows.len()).then_some(RowId::Fetched(index));
+        }
+        let new = position - fetched;
+        (new < self.edits.new_row_count()).then_some(RowId::New(new))
+    }
+
+    /// Where `row` is shown, if it is.
+    pub fn position_of(&self, row: RowId) -> Option<usize> {
+        self.positions_of(&[row])[0]
+    }
+
+    /// Where each of `rows` is shown, if it is, in one pass over the shown order.
+    pub fn positions_of(&self, rows: &[RowId]) -> Vec<Option<usize>> {
+        let fetched = self.shown_fetched();
+        let mut positions = vec![None; rows.len()];
+        let mut wanted = std::collections::HashMap::new();
+        for (slot, row) in rows.iter().enumerate() {
+            match *row {
+                RowId::Fetched(index) => match &self.order {
+                    RowOrder::Natural => {
+                        positions[slot] = (index < self.rows.len()).then_some(index);
+                    }
+                    RowOrder::Picked(_) => wanted.entry(index).or_insert_with(Vec::new).push(slot),
+                },
+                RowId::New(index) => {
+                    positions[slot] =
+                        (index < self.edits.new_row_count()).then_some(fetched + index);
+                }
+            }
+        }
+        if !wanted.is_empty() {
+            for position in 0..fetched {
+                let Some(index) = self.order.row(position, self.rows.len()) else {
+                    continue;
+                };
+                if let Some(slots) = wanted.remove(&index) {
+                    for slot in slots {
+                        positions[slot] = Some(position);
+                    }
+                    if wanted.is_empty() {
+                        break;
+                    }
+                }
+            }
+        }
+        positions
     }
 
     /// The value in `cell`.
@@ -296,6 +385,230 @@ impl ResultSet {
     /// The selection, to change it.
     pub fn selection_mut(&mut self) -> &mut Selection {
         &mut self.selection
+    }
+
+    /// Whether the rows can be edited, or why not.
+    pub fn editability(&self) -> &Editability {
+        &self.editability
+    }
+
+    /// Sets whether the rows can be edited. Staged changes stay only while they can.
+    pub fn set_editability(&mut self, editability: Editability) {
+        if editability.editable().is_none() {
+            self.edits.discard_all();
+        }
+        self.editability = editability;
+    }
+
+    /// The changes staged on the rows.
+    pub fn edits(&self) -> &PendingEdits {
+        &self.edits
+    }
+
+    /// What is staged for the row shown at `position`.
+    pub fn row_state(&self, position: usize) -> RowState {
+        self.row_id(position)
+            .map_or(RowState::Unchanged, |row| self.edits.row_state(row))
+    }
+
+    /// What `cell` shows instead of its fetched value, if changes are staged on it.
+    pub fn staged(&self, cell: Cell) -> Option<StagedCell> {
+        let row = self.row_id(cell.row)?;
+        match self.edits.value(row, cell.column) {
+            Some(value) => Some(StagedCell::Value(value.clone())),
+            None if matches!(row, RowId::New(_)) => Some(StagedCell::Default),
+            None => None,
+        }
+    }
+
+    /// Whether a new value can be given for `cell`: the result can be edited, the column comes
+    /// from the table and can be written, and the row is not deleted.
+    pub fn can_edit(&self, cell: Cell) -> bool {
+        let Some(editable) = self.editability.editable() else {
+            return false;
+        };
+        editable.mapping.is_editable(cell.column)
+            && self.row_id(cell.row).is_some()
+            && self.row_state(cell.row) != RowState::Deleted
+    }
+
+    /// The text a cell editor starts with: the staged value, else the fetched value in its
+    /// complete text form; empty for `NULL` and defaults.
+    pub fn edit_text(&self, cell: Cell, time_zone: &TimeZone) -> String {
+        match self.staged(cell) {
+            Some(StagedCell::Value(NewValue::Text(text))) => text,
+            Some(StagedCell::Value(NewValue::Null) | StagedCell::Default) => String::new(),
+            None => self
+                .value(cell)
+                .filter(|value| !value.is_null())
+                .map(|value| value.to_text(time_zone))
+                .unwrap_or_default(),
+        }
+    }
+
+    /// Stages `value` for `cell`, if it can be edited. A value equal to the fetched one drops
+    /// the cell's change. Returns whether anything changed.
+    pub fn stage(&mut self, cell: Cell, value: NewValue, time_zone: &TimeZone) -> bool {
+        if !self.can_edit(cell) {
+            return false;
+        }
+        let Some(row) = self.row_id(cell.row) else {
+            return false;
+        };
+        let original = self.value(cell).cloned();
+        let changed = self
+            .edits
+            .set(row, cell.column, value, original.as_ref(), time_zone);
+        if changed {
+            self.failure = None;
+        }
+        changed
+    }
+
+    /// Adds a new row after the others and returns where it is shown, if the rows can be
+    /// edited.
+    pub fn add_row(&mut self) -> Option<usize> {
+        self.editability.editable()?;
+        let RowId::New(index) = self.edits.add_row() else {
+            return None;
+        };
+        self.failure = None;
+        Some(self.shown_fetched() + index)
+    }
+
+    /// The rows shown at `positions`.
+    fn rows_at(&self, positions: impl IntoIterator<Item = usize>) -> Vec<RowId> {
+        positions
+            .into_iter()
+            .filter_map(|position| self.row_id(position))
+            .collect()
+    }
+
+    /// Deletes the rows shown at `positions`: fetched rows are marked deleted and new rows are
+    /// removed. Returns whether anything changed.
+    pub fn delete_rows(&mut self, positions: impl IntoIterator<Item = usize>) -> bool {
+        if self.editability.editable().is_none() {
+            return false;
+        }
+        let rows = self.rows_at(positions);
+        let changed = self.edits.delete(rows);
+        if changed {
+            self.failure = None;
+            self.clamp_selection();
+        }
+        changed
+    }
+
+    /// Drops the changes staged on the rows shown at `positions`. Returns whether anything
+    /// changed.
+    pub fn discard_rows(&mut self, positions: impl IntoIterator<Item = usize>) -> bool {
+        let rows = self.rows_at(positions);
+        let changed = self.edits.discard(rows);
+        if changed {
+            self.failure = None;
+            self.clamp_selection();
+        }
+        changed
+    }
+
+    /// Drops every staged change. Returns whether there was any.
+    pub fn discard_all(&mut self) -> bool {
+        let had = !self.edits.is_empty();
+        self.edits.discard_all();
+        self.failure = None;
+        self.clamp_selection();
+        had
+    }
+
+    fn clamp_selection(&mut self) {
+        let (rows, columns) = (self.shown(), self.columns().len());
+        self.selection = self.selection.clamped(rows, columns);
+    }
+
+    /// The statements that apply the staged changes, with timestamps in `time_zone`; `None`
+    /// when the rows can't be edited or nothing would run.
+    pub fn plan(&self, time_zone: &TimeZone) -> Option<EditPlan> {
+        let editable = self.editability.editable()?;
+        let plan = EditPlan::new(
+            &editable.mapping,
+            &self.rows,
+            &self.edits,
+            &editable.keywords,
+            time_zone,
+        );
+        (!plan.is_empty()).then_some(plan)
+    }
+
+    /// The row the last attempt to apply the changes failed on, and why.
+    pub fn failure(&self) -> Option<&ApplyFailure> {
+        self.failure.as_ref()
+    }
+
+    /// Records why applying the changes failed. The changes stay staged.
+    pub fn set_failure(&mut self, failure: ApplyFailure) {
+        self.failure = Some(failure);
+    }
+
+    /// Takes in the changes `plan` applied: updated rows show the values the table now has,
+    /// new rows become rows of the result after the others, and deleted rows go. Every staged
+    /// change is dropped.
+    pub fn applied(&mut self, plan: &EditPlan, applied: Applied) {
+        let mapping = self
+            .editability
+            .editable()
+            .map(|editable| editable.mapping.clone());
+        let returning = plan.returning();
+        // The result columns each returned value shows in: a column shown twice gets it twice.
+        let targets: Vec<Vec<usize>> = returning
+            .iter()
+            .map(|&column| match &mapping {
+                Some(mapping) => mapping.same_column(column),
+                None => vec![column],
+            })
+            .collect();
+        let width = self.columns().len();
+        let mut removed = Vec::new();
+        let mut inserted = Vec::new();
+        for (statement, row) in plan.statements().iter().zip(applied.rows) {
+            match (statement.kind, statement.row, row) {
+                (ChangeKind::Delete, RowId::Fetched(index), _) => removed.push(index),
+                (ChangeKind::Update, RowId::Fetched(index), Some(values)) => {
+                    for (value, columns) in values.into_iter().zip(&targets) {
+                        for &column in columns {
+                            self.rows.set_value(index, column, value.clone());
+                        }
+                    }
+                }
+                (ChangeKind::Insert, _, Some(values)) => {
+                    let mut row = vec![Value::Null; width];
+                    for (value, columns) in values.into_iter().zip(&targets) {
+                        for &column in columns {
+                            if let Some(cell) = row.get_mut(column) {
+                                *cell = value.clone();
+                            }
+                        }
+                    }
+                    inserted.push(row);
+                }
+                _ => {}
+            }
+        }
+        removed.sort_unstable();
+        removed.dedup();
+        if !removed.is_empty() {
+            let gone: std::collections::BTreeSet<usize> = removed.iter().copied().collect();
+            self.rows.remove_rows(|index| gone.contains(&index));
+            self.order = self.order.without_rows(&removed);
+        }
+        self.rows.push(inserted);
+        self.edits.discard_all();
+        self.failure = None;
+        // Sorting and filtering take in the changed rows.
+        self.generation += 1;
+        if self.sort.is_none() && self.filter.is_none() {
+            self.order_generation = self.generation;
+        }
+        self.clamp_selection();
     }
 
     /// Copies the selection in `format`, as a job to run in the background: a selection can be
@@ -432,6 +745,135 @@ mod tests {
         while let Some(job) = set.order_job() {
             set.finish_order(job.run(&TimeZone::UTC));
         }
+    }
+
+    /// A set of rows `0..count` of `public.t (id int PRIMARY KEY, name text)`, editable.
+    fn editable(count: i32) -> ResultSet {
+        use sextant_core::edit::{EditTarget, Mapping, RelationKind, UniqueKey};
+        use sextant_core::schema::{Column as TableColumn, Oid};
+
+        let column = |name: &str, position: i16| Column {
+            name: name.into(),
+            type_oid: 23,
+            type_name: "int4".into(),
+            table_oid: Some(7),
+            column_id: Some(position),
+        };
+        let table_column = |name: &str, position: i16| TableColumn {
+            position,
+            name: name.into(),
+            data_type: "integer".into(),
+            type_oid: Oid(23),
+            nullable: position != 1,
+            default: None,
+            identity: None,
+            generated: None,
+            collation: None,
+            comment: None,
+        };
+        let columns: Arc<[Column]> = vec![column("id", 1), column("name", 2)].into();
+        let target = EditTarget {
+            oid: Oid(7),
+            schema: "public".into(),
+            name: "t".into(),
+            kind: RelationKind::Table,
+            columns: vec![table_column("id", 1), table_column("name", 2)],
+            keys: vec![UniqueKey {
+                name: "t_pkey".into(),
+                primary: true,
+                columns: vec![1],
+            }],
+        };
+        let mapping = Mapping::new(&columns, Some(target)).unwrap();
+        let mut set = ResultSet::new(0, columns, 100);
+        set.set_editability(Editability::Editable(std::rc::Rc::new(
+            super::super::editing::Editable {
+                mapping,
+                keywords: Default::default(),
+            },
+        )));
+        set.push(rows(0..count));
+        set
+    }
+
+    #[test]
+    fn applied_changes_show_in_a_sorted_result() {
+        let utc = TimeZone::UTC;
+        let mut set = editable(5);
+        set.cycle_sort(0);
+        set.cycle_sort(0);
+        order_now(&mut set);
+        assert_eq!(ids(&set), [4, 3, 2, 1, 0]);
+        let new = set.add_row().unwrap();
+        assert_eq!(new, 5);
+        assert_eq!(
+            set.positions_of(&[
+                RowId::Fetched(0),
+                RowId::Fetched(4),
+                RowId::New(0),
+                RowId::Fetched(99),
+                RowId::New(1)
+            ]),
+            [Some(4), Some(0), Some(5), None, None]
+        );
+        assert_eq!(set.staged(Cell::new(5, 1)), Some(StagedCell::Default));
+        assert!(set.stage(Cell::new(5, 0), NewValue::Text("9".into()), &utc));
+        assert!(set.stage(Cell::new(0, 1), NewValue::Text("four".into()), &utc));
+        assert!(set.delete_rows([2]));
+        assert_eq!(set.edit_text(Cell::new(0, 1), &utc), "four");
+        assert_eq!(set.edit_text(Cell::new(1, 1), &utc), "r3");
+
+        let plan = set.plan(&utc).unwrap();
+        let kinds: Vec<_> = plan.statements().iter().map(|s| s.kind).collect();
+        assert_eq!(
+            kinds,
+            [ChangeKind::Delete, ChangeKind::Update, ChangeKind::Insert]
+        );
+        set.applied(
+            &plan,
+            Applied {
+                rows: vec![
+                    None,
+                    Some(vec![Value::Int4(4), Value::Text("four".into())]),
+                    Some(vec![Value::Int4(9), Value::Null]),
+                ],
+                committed: true,
+            },
+        );
+        assert!(set.edits().is_empty());
+        assert_eq!(set.fetched(), 5);
+        // The deleted row is gone at once; the sort takes in the new row.
+        assert_eq!(set.shown(), 4);
+        order_now(&mut set);
+        assert_eq!(ids(&set), [9, 4, 3, 1, 0]);
+        assert_eq!(
+            set.value(Cell::new(1, 1)),
+            Some(&Value::Text("four".into()))
+        );
+        assert_eq!(set.value(Cell::new(0, 1)), Some(&Value::Null));
+    }
+
+    #[test]
+    fn rows_that_cant_be_edited_stage_nothing() {
+        let utc = TimeZone::UTC;
+        let mut set = set(10);
+        set.push(rows(0..2));
+        assert!(!set.stage(Cell::new(0, 0), NewValue::Null, &utc));
+        assert_eq!(set.add_row(), None);
+        assert!(!set.delete_rows([0]));
+        assert!(set.plan(&utc).is_none());
+
+        let mut set = editable(2);
+        assert!(set.stage(Cell::new(0, 1), NewValue::Null, &utc));
+        set.set_failure(ApplyFailure {
+            row: Some(RowId::Fetched(0)),
+            message: "no".into(),
+        });
+        assert!(set.failure().is_some());
+        // A result that becomes read-only drops its changes.
+        set.set_editability(Editability::Checking);
+        assert!(set.edits().is_empty());
+        assert!(!set.discard_all());
     }
 
     #[test]

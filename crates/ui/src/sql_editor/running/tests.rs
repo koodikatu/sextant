@@ -131,6 +131,7 @@ impl ScriptExecutor for Scripted {
         Some(Started {
             events: Box::new(ScriptedEvents { receiver, canceled }),
             time_zone: TimeZone::UTC,
+            edits: None,
         })
     }
 }

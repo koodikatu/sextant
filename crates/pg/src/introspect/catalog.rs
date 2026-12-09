@@ -56,12 +56,16 @@ pub(crate) enum Query {
     DdlIndexes,
     /// For DDL: the sequences owned by the columns of table `$1`, or sequence `$1` itself.
     DdlSequences,
+    /// For editing rows: what kind of relation `$1` is, its schema and its name.
+    EditRelation,
+    /// For editing rows: the unique keys of table `$1` that can find a row, primary key first.
+    EditKeys,
 }
 
 impl Query {
     /// Every query, for tests.
     #[cfg(test)]
-    pub(crate) const ALL: [Query; 18] = [
+    pub(crate) const ALL: [Query; 20] = [
         Query::Databases,
         Query::Schemas,
         Query::Tables,
@@ -80,6 +84,8 @@ impl Query {
         Query::DdlConstraints,
         Query::DdlIndexes,
         Query::DdlSequences,
+        Query::EditRelation,
+        Query::EditKeys,
     ];
 }
 
@@ -156,6 +162,8 @@ impl Catalog {
             Query::DdlConstraints => DDL_CONSTRAINTS.to_owned(),
             Query::DdlIndexes => DDL_INDEXES.to_owned(),
             Query::DdlSequences => DDL_SEQUENCES.to_owned(),
+            Query::EditRelation => EDIT_RELATION.to_owned(),
+            Query::EditKeys => EDIT_KEYS.to_owned(),
         }
     }
 }
@@ -309,6 +317,27 @@ JOIN pg_class ic ON ic.oid = i.indexrelid
 JOIN pg_am am ON am.oid = ic.relam
 WHERE i.indrelid = $1
 ORDER BY ic.relname, ic.oid";
+
+const EDIT_RELATION: &str = "\
+SELECT c.relkind::text, n.nspname::text, c.relname::text
+FROM pg_class c
+JOIN pg_namespace n ON n.oid = c.relnamespace
+WHERE c.oid = $1";
+
+// Only indexes that find one row by plain column values: unique, usable, without a condition
+// and without expressions. `INCLUDE` columns are not part of the key. Whether the key's columns
+// are `NOT NULL` is decided with the table's columns.
+const EDIT_KEYS: &str = "\
+SELECT ic.relname::text, i.indisprimary,
+       ARRAY(SELECT i.indkey[k] FROM generate_series(0, i.indnkeyatts - 1) AS k ORDER BY k)
+FROM pg_index i
+JOIN pg_class ic ON ic.oid = i.indexrelid
+WHERE i.indrelid = $1
+  AND i.indisunique
+  AND i.indisvalid
+  AND i.indpred IS NULL
+  AND i.indexprs IS NULL
+ORDER BY i.indisprimary DESC, i.indnkeyatts, ic.relname, ic.oid";
 
 // Left out: `NOT NULL` constraints (in `pg_constraint` from PostgreSQL 18; the column's
 // nullability shows them on every version), constraint triggers, and the copies of a foreign
@@ -516,6 +545,13 @@ mod tests {
         ] {
             insta::assert_snapshot!(name, catalog.sql(query));
         }
+    }
+
+    #[test]
+    fn edit_queries_snapshot() {
+        let catalog = Catalog::new(170_002);
+        insta::assert_snapshot!("edit_relation", catalog.sql(Query::EditRelation));
+        insta::assert_snapshot!("edit_keys", catalog.sql(Query::EditKeys));
     }
 
     #[test]

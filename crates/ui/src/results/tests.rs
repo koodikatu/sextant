@@ -142,6 +142,14 @@ struct Harness {
 }
 
 impl Harness {
+    /// How many notifications the window shows.
+    fn notifications(&self, cx: &mut TestAppContext) -> usize {
+        cx.update_window(self.window, |_, window, cx| {
+            gpui_kit::component::WindowExt::notifications(window, cx).len()
+        })
+        .unwrap()
+    }
+
     async fn open(cx: &mut TestAppContext) -> Self {
         cx.update(crate::init);
         let (window, workspace) = cx.update(crate::open_main_window).await.unwrap();
@@ -904,3 +912,5 @@ async fn scripts_fetch_rows_in_batches_of_the_fetch_size_setting(cx: &mut TestAp
         "a script started after the change uses the new size"
     );
 }
+
+mod editing;

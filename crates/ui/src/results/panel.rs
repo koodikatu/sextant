@@ -1,5 +1,5 @@
 //! The results panel entity: reads a script's events, keeps a tab per result, and maps the
-//! grid commands onto the active result.
+//! grid commands onto the active result, editing included.
 
 use std::fs::File;
 use std::io::BufWriter;
@@ -9,43 +9,48 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use gpui_kit::base::input::Copy as InputCopy;
+use gpui_kit::base::input::{Copy as InputCopy, Enter as InputEnter, Escape as InputEscape};
+use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::notification::{Notification, NotificationType};
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::table::{DataTable, TableEvent, TableState};
-use gpui_kit::component::{
-    ActiveTheme as _, FocusableExt as _, Sizable as _, WindowExt as _, h_flex, v_flex,
-};
+use gpui_kit::component::{ActiveTheme as _, FocusableExt as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
     App, AppContext as _, AsyncApp, ClipboardItem, Context, Entity, FocusHandle, Focusable,
     InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render, Role, ScrollStrategy,
     SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
     TestSupportExt as _, Window, div, font, prelude::FluentBuilder as _,
 };
+use sextant_core::edit::{Mapping, NewValue, RowId, source_table};
 use sextant_core::query::Column;
 use sextant_core::results::CopyFormat;
+use sextant_core::transaction::TransactionState;
 use sextant_core::value::TimeZone;
-use sextant_pg::sql::safety::{only_reads, source_table};
+use sextant_pg::edit::{Applied, ApplyOptions, EditFailure, EditPlan};
+use sextant_pg::sql::safety::{self, only_reads};
 use sextant_pg::sql::{Script, StatementKind};
 use sextant_pg::{Completion, Event, Failure, Outcome, QueryError, Session};
 
+use super::editing::{EditBackend, Editability, Editable, ReadOnlyReason, failure_text};
 use super::export::{
     self, ExportChoices, ExportDialog, ExportEnd, ExportFailure, ExportForm, ExportRequest,
     ExportRows, ExportSource, Progress, Rerun, ResultInfo, file_stem_for_table,
 };
 use super::grid::ResultGrid;
+use super::review::{self, Review};
 use super::selection::{Cell, Motion};
-use super::set::{FetchState, ResultSet};
+use super::set::{ApplyFailure, FetchState, ResultSet};
 use super::source::ScriptEvents;
 use super::{
-    CancelQuery, CopyAsCsv, CopyAsJson, CopyAsSqlValues, CopyWithHeaders, FetchMore, FilterRows,
+    AddRow, CancelQuery, CopyAsCsv, CopyAsJson, CopyAsSqlValues, CopyWithHeaders, DeleteRows,
+    DiscardAllChanges, DiscardRowChanges, EditCell, EditCellInEditor, FetchMore, FilterRows,
     FitColumn, KEY_CONTEXT, MoveDown, MoveLeft, MovePageDown, MovePageUp, MoveRight, MoveToBottom,
     MoveToRowEnd, MoveToRowStart, MoveToTop, MoveUp, NarrowColumn, NextResult, OpenCellViewer,
-    PreviousResult, SelectAll, SelectDown, SelectLeft, SelectPageDown, SelectPageUp, SelectRight,
-    SelectRows, SelectToBottom, SelectToRowEnd, SelectToRowStart, SelectToTop, SelectUp,
-    SortByColumn, WidenColumn, viewer,
+    PreviousResult, ReviewChanges, SelectAll, SelectDown, SelectLeft, SelectPageDown, SelectPageUp,
+    SelectRight, SelectRows, SelectToBottom, SelectToRowEnd, SelectToRowStart, SelectToTop,
+    SelectUp, SetCellNull, SortByColumn, WidenColumn, viewer,
 };
 use crate::settings;
 use crate::theme::{ActiveTokens as _, scale};
@@ -59,7 +64,24 @@ struct ResultTab {
     table: Entity<TableState<ResultGrid>>,
     /// The sorting or filtering running in the background, if any.
     ordering: Option<Task<()>>,
+    /// Finding out whether the result can be edited, while it runs.
+    checking: Option<Task<()>>,
     _subscriptions: [Subscription; 3],
+}
+
+/// A cell being edited in place.
+struct CellEditor {
+    /// The statement of the result it edits.
+    statement: usize,
+    cell: Cell,
+    input: Entity<InputState>,
+    _events: Subscription,
+}
+
+/// Changes being applied.
+struct ApplyRun {
+    cancel: Box<dyn Fn()>,
+    _task: Task<()>,
 }
 
 impl ResultTab {
@@ -82,6 +104,8 @@ struct Run {
     canceling: bool,
     outcome: Option<Outcome>,
     notices: usize,
+    /// Where the results' changes go: the connection the script ran on.
+    edits: Option<Rc<dyn EditBackend>>,
 }
 
 /// An export that runs.
@@ -105,6 +129,10 @@ pub struct ResultsPanel {
     char_width: Pixels,
     filter: Entity<InputState>,
     reader: Option<Task<()>>,
+    /// The cell being edited in place, if any.
+    editor: Option<CellEditor>,
+    /// Changes being applied, if any.
+    applying: Option<ApplyRun>,
     /// The script shown, and how to run its statements again, for exports of all rows.
     rerun: Option<(Script, Rerun)>,
     export: Option<ExportRun>,
@@ -137,6 +165,8 @@ impl ResultsPanel {
             char_width,
             filter,
             reader: None,
+            editor: None,
+            applying: None,
             rerun: None,
             export: None,
             export_choices: ExportChoices::default(),
@@ -193,7 +223,22 @@ impl ResultsPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.show_editable(events, time_zone, None, window, cx);
+    }
+
+    /// Shows the results of a script like [`ResultsPanel::show`], and lets the user edit
+    /// results that come from one table with a key, through `edits`: the connection the script
+    /// runs on. Changes not applied to what was shown are dropped.
+    pub fn show_editable(
+        &mut self,
+        events: impl ScriptEvents,
+        time_zone: TimeZone,
+        edits: Option<Rc<dyn EditBackend>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.stop(cx);
+        self.editor = None;
         self.tabs.clear();
         self.active = 0;
         self.rerun = None;
@@ -206,6 +251,7 @@ impl ResultsPanel {
             canceling: false,
             outcome: None,
             notices: 0,
+            edits,
         });
         self.filter
             .update(cx, |filter, cx| filter.set_value("", window, cx));
@@ -335,7 +381,7 @@ impl ResultsPanel {
         let Some(run) = &self.run else {
             return;
         };
-        let set = ResultSet::new(statement, columns, self.fetch_limit);
+        let set = ResultSet::new(statement, columns.clone(), self.fetch_limit);
         let grid = ResultGrid::new(
             set,
             self.char_width,
@@ -368,11 +414,75 @@ impl ResultsPanel {
         let focus = cx.on_focus(&table_focus, window, |this, window, cx| {
             this.focus_handle.focus(window, cx);
         });
+        let checking = self.check_editable(statement, &table, &columns, cx);
         self.tabs.push(ResultTab {
             table,
             ordering: None,
+            checking,
             _subscriptions: [widths, sorts, focus],
         });
+    }
+
+    /// Finds out whether the result of `statement`, shown in `table`, can be edited: at once
+    /// when the answer doesn't need the catalogs, else with a lookup on the metadata session.
+    fn check_editable(
+        &self,
+        statement: usize,
+        table: &Entity<TableState<ResultGrid>>,
+        columns: &Arc<[Column]>,
+        cx: &mut Context<Self>,
+    ) -> Option<Task<()>> {
+        let backend = self.run.as_ref()?.edits.clone()?;
+        let set_editability = |editability: Editability, cx: &mut Context<Self>| {
+            table.update(cx, |table, cx| {
+                table.delegate_mut().set_mut().set_editability(editability);
+                cx.notify();
+            });
+        };
+        if backend.profile(cx).is_some_and(|profile| profile.read_only) {
+            set_editability(
+                Editability::ReadOnly(ReadOnlyReason::ReadOnlyConnection),
+                cx,
+            );
+            return None;
+        }
+        let source = match source_table(columns) {
+            Ok(source) => source,
+            Err(reason) => {
+                set_editability(Editability::ReadOnly(ReadOnlyReason::Result(reason)), cx);
+                return None;
+            }
+        };
+        set_editability(Editability::Checking, cx);
+        let loading = backend.load(source, cx);
+        let columns = columns.clone();
+        let table = table.downgrade();
+        Some(cx.spawn(async move |this, cx| {
+            let loaded = loading.await;
+            let editability = match loaded {
+                Ok((target, keywords)) => match Mapping::new(&columns, target) {
+                    Ok(mapping) => Editability::Editable(Rc::new(Editable { mapping, keywords })),
+                    Err(reason) => Editability::ReadOnly(ReadOnlyReason::Result(reason)),
+                },
+                Err(error) => {
+                    let reason = cx.update(|cx| error_text(&error, cx));
+                    Editability::ReadOnly(ReadOnlyReason::LoadFailed(reason))
+                }
+            };
+            table
+                .update(cx, |table, cx| {
+                    table.delegate_mut().set_mut().set_editability(editability);
+                    cx.notify();
+                })
+                .ok();
+            this.update(cx, |this, cx| {
+                if let Some(index) = this.tab_index(statement, cx) {
+                    this.tabs[index].checking = None;
+                }
+                cx.notify();
+            })
+            .ok();
+        }))
     }
 
     fn tab_index(&self, statement: usize, cx: &App) -> Option<usize> {
@@ -466,6 +576,10 @@ impl ResultsPanel {
     /// Cancels the running script. The rows fetched so far stay. Returns whether there was
     /// anything to cancel.
     pub fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if let Some(applying) = &self.applying {
+            (applying.cancel)();
+            return true;
+        }
         let Some(run) = &mut self.run else {
             return false;
         };
@@ -625,7 +739,7 @@ impl ResultsPanel {
             complete: matches!(set.fetch_state(), FetchState::Complete { .. }),
             open: set.fetch_state().is_open(),
             can_rerun: sql.is_some_and(only_reads),
-            table: sql.and_then(source_table),
+            table: sql.and_then(safety::source_table),
         })
     }
 
@@ -951,11 +1065,510 @@ impl ResultsPanel {
         });
     }
 
+    /// Runs `f` on the result shown, and redraws it.
+    fn update_active<R>(
+        &mut self,
+        cx: &mut Context<Self>,
+        f: impl FnOnce(&mut ResultSet) -> R,
+    ) -> Option<R> {
+        let tab = self.active_tab()?;
+        Some(tab.table.update(cx, |table, cx| {
+            let result = f(table.delegate_mut().set_mut());
+            cx.notify();
+            result
+        }))
+    }
+
+    /// The time zone values are shown and edited in.
+    fn time_zone(&self) -> TimeZone {
+        self.run
+            .as_ref()
+            .map_or(TimeZone::UTC, |run| run.time_zone.clone())
+    }
+
+    /// Tells the user something about editing, in a notification.
+    fn notify_edit(&self, message: SharedString, window: &mut Window, cx: &mut Context<Self>) {
+        window.push_notification(Notification::new().message(message), cx);
+    }
+
+    /// Whether the result shown can be edited. If it can't, says why and returns false.
+    fn ensure_editable(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(reason) = self.read_active(cx, |grid| grid.set().editability().reason(cx)) else {
+            return false;
+        };
+        match reason {
+            None => true,
+            Some(reason) => {
+                let message =
+                    crate::t!(cx, "results-edit-unavailable", reason = reason.to_string());
+                self.notify_edit(message, window, cx);
+                false
+            }
+        }
+    }
+
+    /// The cell being edited in place, if any.
+    pub fn editing_cell(&self) -> Option<Cell> {
+        self.editor.as_ref().map(|editor| editor.cell)
+    }
+
+    /// The input of the cell being edited in place, if any.
+    pub fn cell_input(&self) -> Option<&Entity<InputState>> {
+        self.editor.as_ref().map(|editor| &editor.input)
+    }
+
+    /// Starts editing the cell under the cursor: in place, or in a larger editor for values
+    /// on several lines, or with `in_editor`.
+    pub fn edit_cell(&mut self, in_editor: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.commit_edit(window, cx);
+        if !self.ensure_editable(window, cx) {
+            return;
+        }
+        let time_zone = self.time_zone();
+        let Some((statement, cell, text, editable)) = self.read_active(cx, |grid| {
+            let set = grid.set();
+            let cell = set
+                .selection()
+                .clamped(set.shown(), set.columns().len())
+                .cursor();
+            let text = set.edit_text(cell, &time_zone);
+            (set.statement(), cell, text, set.can_edit(cell))
+        }) else {
+            return;
+        };
+        if !editable {
+            let message = crate::t!(cx, "results-edit-cell-read-only");
+            return self.notify_edit(message, window, cx);
+        }
+        if in_editor || text.contains(['\n', '\r']) {
+            return self.open_value_editor(cell, text, window, cx);
+        }
+        let input = cx.new(|cx| InputState::new(window, cx).default_value(text));
+        let events =
+            cx.subscribe_in(
+                &input,
+                window,
+                |this, _, event: &InputEvent, window, cx| match event {
+                    InputEvent::PressEnter { .. } | InputEvent::Blur => {
+                        this.commit_edit(window, cx);
+                    }
+                    InputEvent::Change | InputEvent::Focus => {}
+                },
+            );
+        input.update(cx, |input, cx| {
+            input.select_all(window, cx);
+            input.focus(window, cx);
+        });
+        self.set_grid_editor(Some((cell, input.clone())), cx);
+        self.editor = Some(CellEditor {
+            statement,
+            cell,
+            input,
+            _events: events,
+        });
+        cx.notify();
+    }
+
+    fn set_grid_editor(&self, editor: Option<(Cell, Entity<InputState>)>, cx: &mut Context<Self>) {
+        if let Some(tab) = self.active_tab() {
+            tab.table.update(cx, |table, cx| {
+                table.delegate_mut().set_editor(editor);
+                cx.notify();
+            });
+        }
+    }
+
+    /// Stages what the cell editor holds, and closes it. Returns whether one was open.
+    pub fn commit_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(editor) = self.editor.take() else {
+            return false;
+        };
+        let text = editor.input.read(cx).value().to_string();
+        let time_zone = self.time_zone();
+        if let Some(index) = self.tab_index(editor.statement, cx) {
+            self.tabs[index].table.update(cx, |table, cx| {
+                let grid = table.delegate_mut();
+                grid.set_editor(None);
+                grid.set_mut()
+                    .stage(editor.cell, NewValue::Text(text), &time_zone);
+                cx.notify();
+            });
+        }
+        self.focus_handle.focus(window, cx);
+        cx.notify();
+        true
+    }
+
+    /// Closes the cell editor without staging anything.
+    pub fn cancel_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.editor.take().is_some() {
+            self.set_grid_editor(None, cx);
+            self.focus_handle.focus(window, cx);
+            cx.notify();
+        }
+    }
+
+    /// Opens a larger editor for `cell`, holding `text`. Saving stages its text.
+    fn open_value_editor(
+        &mut self,
+        cell: Cell,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((statement, column)) = self.read_active(cx, |grid| {
+            let set = grid.set();
+            (set.statement(), set.columns().get(cell.column).cloned())
+        }) else {
+            return;
+        };
+        let Some(column) = column else {
+            return;
+        };
+        let panel = cx.weak_entity();
+        let editor: Entity<TextareaState> = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .soft_wrap(true)
+                .default_value(text)
+        });
+        let save = {
+            let panel = panel.clone();
+            let editor = editor.clone();
+            move |window: &mut Window, cx: &mut App| {
+                let text = editor.read(cx).value().to_string();
+                panel
+                    .update(cx, |this, cx| {
+                        let time_zone = this.time_zone();
+                        if let Some(index) = this.tab_index(statement, cx) {
+                            this.tabs[index].table.update(cx, |table, cx| {
+                                table.delegate_mut().set_mut().stage(
+                                    cell,
+                                    NewValue::Text(text),
+                                    &time_zone,
+                                );
+                                cx.notify();
+                            });
+                        }
+                        this.focus_handle.focus(window, cx);
+                        cx.notify();
+                    })
+                    .ok();
+            }
+        };
+        let save = Rc::new(save);
+        let on_submit = save.clone();
+        // Not tied to the panel: saving updates it.
+        let submit = window.subscribe(&editor, cx, move |_, event: &InputEvent, window, cx| {
+            if let InputEvent::PressEnter {
+                secondary: true, ..
+            } = event
+            {
+                on_submit(window, cx);
+                window.close_dialog(cx);
+            }
+        });
+        let focus = editor.read(cx).focus_handle(cx);
+        let title = crate::t!(
+            cx,
+            "results-value-editor-title",
+            column = column.name.clone(),
+            type = column.type_name.clone()
+        );
+        let hint = crate::t!(cx, "results-value-editor-hint");
+        let ok = crate::t!(cx, "results-value-editor-save");
+        let cancel = crate::t!(cx, "connection-cancel");
+        let subscription = Rc::new(std::cell::RefCell::new(Some(submit)));
+        window.open_alert_dialog(cx, move |alert, _, cx| {
+            let save = save.clone();
+            let subscription = subscription.clone();
+            let tokens = *cx.tokens();
+            alert
+                .width(scale::SIZE_VIEWER_WIDTH)
+                .title(title.clone())
+                .description(
+                    v_flex()
+                        .id("results-value-editor")
+                        .test_support()
+                        .gap(scale::SPACE_SM)
+                        .child(
+                            Textarea::new(&editor)
+                                .accessibility_id("results-value-editor-text")
+                                .h(scale::SIZE_VIEWER_HEIGHT),
+                        )
+                        .child(div().text_color(tokens.text_muted).child(hint.clone())),
+                )
+                .ok_text(ok.clone())
+                .cancel_text(cancel.clone())
+                .show_cancel(true)
+                .on_ok(move |_, window, cx| {
+                    save(window, cx);
+                    true
+                })
+                .on_close(move |_, _, _| {
+                    subscription.borrow_mut().take();
+                })
+        });
+        // After opening, so closing the dialog brings focus back to the grid.
+        window.focus(&focus, cx);
+    }
+
+    /// Sets the editable cells of the selection to `NULL`.
+    pub fn set_null(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.commit_edit(window, cx);
+        if !self.ensure_editable(window, cx) {
+            return;
+        }
+        let time_zone = self.time_zone();
+        self.update_active(cx, |set| {
+            let Some((rows, columns)) = set.selection().bounds(set.shown(), set.columns().len())
+            else {
+                return;
+            };
+            let columns: Vec<usize> = columns.collect();
+            for row in rows {
+                for &column in &columns {
+                    set.stage(Cell::new(row, column), NewValue::Null, &time_zone);
+                }
+            }
+        });
+    }
+
+    /// Adds a new row after the others and moves the cursor to it.
+    pub fn add_row(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.commit_edit(window, cx);
+        if !self.ensure_editable(window, cx) {
+            return;
+        }
+        let Some(tab) = self.active_tab() else {
+            return;
+        };
+        tab.table.update(cx, |table, cx| {
+            let set = table.delegate_mut().set_mut();
+            let Some(position) = set.add_row() else {
+                return;
+            };
+            let before = set.selection().cursor();
+            let column = (0..set.columns().len())
+                .find(|&column| set.can_edit(Cell::new(position, column)))
+                .unwrap_or(0);
+            set.selection_mut()
+                .click(Cell::new(position, column), false);
+            table.refresh(cx);
+            reveal(table, before, Cell::new(position, column), cx);
+        });
+    }
+
+    /// Deletes the rows of the selection: fetched rows are marked deleted, new rows go.
+    pub fn delete_rows(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.commit_edit(window, cx);
+        if !self.ensure_editable(window, cx) {
+            return;
+        }
+        self.update_active(cx, |set| {
+            if let Some((rows, _)) = set.selection().bounds(set.shown(), set.columns().len()) {
+                set.delete_rows(rows);
+            }
+        });
+        self.refresh_active(cx);
+    }
+
+    /// Drops the changes of the rows of the selection.
+    pub fn discard_rows(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_edit(window, cx);
+        self.update_active(cx, |set| {
+            if let Some((rows, _)) = set.selection().bounds(set.shown(), set.columns().len()) {
+                set.discard_rows(rows);
+            }
+        });
+        self.refresh_active(cx);
+    }
+
+    /// Drops every change of the result shown.
+    pub fn discard_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_edit(window, cx);
+        self.update_active(cx, ResultSet::discard_all);
+        self.refresh_active(cx);
+    }
+
+    /// Redraws the table of the result shown with its row count, which edits change.
+    fn refresh_active(&self, cx: &mut Context<Self>) {
+        if let Some(tab) = self.active_tab() {
+            tab.table.update(cx, |table, cx| table.refresh(cx));
+        }
+    }
+
+    /// Whether changes are being applied.
+    pub fn is_applying(&self) -> bool {
+        self.applying.is_some()
+    }
+
+    /// Opens the review of the changes of the result shown: the SQL that will run. Applying
+    /// them from there runs it.
+    pub fn review_changes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.commit_edit(window, cx);
+        if !self.ensure_editable(window, cx) {
+            return;
+        }
+        let time_zone = self.time_zone();
+        let Some(Some((statement, plan, sql, table, counts))) = self.read_active(cx, |grid| {
+            let set = grid.set();
+            let plan = set.plan(&time_zone)?;
+            let sql = review_sql(set, &plan, cx);
+            let table = set
+                .editability()
+                .editable()?
+                .mapping
+                .target()
+                .display_name();
+            Some((set.statement(), plan, sql, table, set.edits().counts()))
+        }) else {
+            let message = crate::t!(cx, "results-review-nothing");
+            return self.notify_edit(message, window, cx);
+        };
+        let Some(backend) = self.run.as_ref().and_then(|run| run.edits.clone()) else {
+            return;
+        };
+        let Some(session) = backend.session(cx) else {
+            let message = crate::t!(cx, "results-apply-closed");
+            return self.notify_edit(message, window, cx);
+        };
+        let protected = backend
+            .profile(cx)
+            .filter(|profile| profile.is_protected())
+            .map(|profile| profile.name);
+        let review = Review {
+            table,
+            counts,
+            sql,
+            session,
+            protected,
+        };
+        let panel = cx.weak_entity();
+        review::open(review, window, cx, move |window, cx| {
+            panel
+                .update(cx, |this, cx| {
+                    // Back to the grid: the dialog leaves with a transition, and focus would
+                    // otherwise fall back to the editor.
+                    this.focus_handle.focus(window, cx);
+                    this.apply_changes(statement, plan, window, cx)
+                })
+                .ok();
+        });
+    }
+
+    /// Applies `plan`, the changes of the result of `statement`, in one transaction.
+    pub fn apply_changes(
+        &mut self,
+        statement: usize,
+        plan: EditPlan,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.applying.is_some() {
+            return;
+        }
+        if self.is_running() {
+            let message = crate::t!(cx, "results-apply-busy");
+            return self.notify_edit(message, window, cx);
+        }
+        let Some(backend) = self.run.as_ref().and_then(|run| run.edits.clone()) else {
+            return;
+        };
+        let Some(session) = backend.session(cx) else {
+            let message = crate::t!(cx, "results-apply-closed");
+            return self.notify_edit(message, window, cx);
+        };
+        if session.transaction == TransactionState::Failed {
+            let message = crate::t!(cx, "results-apply-failed-transaction");
+            return self.notify_edit(message, window, cx);
+        }
+        let options = ApplyOptions {
+            commit: session.auto_commit,
+        };
+        let Some(applying) = backend.apply(&plan, options, cx) else {
+            let message = crate::t!(cx, "results-apply-closed");
+            return self.notify_edit(message, window, cx);
+        };
+        let result = applying.result;
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let result = result.await;
+            this.update_in(cx, |this, window, cx| {
+                this.applying = None;
+                this.finish_apply(statement, &plan, result, window, cx);
+            })
+            .ok();
+        });
+        self.applying = Some(ApplyRun {
+            cancel: applying.cancel,
+            _task: task,
+        });
+        cx.notify();
+    }
+
+    fn finish_apply(
+        &mut self,
+        statement: usize,
+        plan: &EditPlan,
+        result: Result<Applied, EditFailure>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(index) = self.tab_index(statement, cx) else {
+            return;
+        };
+        let table = self.tabs[index].table.clone();
+        match result {
+            Ok(applied) => {
+                let changes = plan.statements().len();
+                let message = if applied.committed {
+                    crate::t!(cx, "results-applied", changes = changes)
+                } else {
+                    crate::t!(cx, "results-applied-uncommitted", changes = changes)
+                };
+                table.update(cx, |table, cx| {
+                    table.delegate_mut().set_mut().applied(plan, applied);
+                    table.refresh(cx);
+                    cx.notify();
+                });
+                self.schedule_order(index, cx);
+                window.push_notification(
+                    Notification::new()
+                        .with_type(NotificationType::Success)
+                        .message(message),
+                    cx,
+                );
+            }
+            Err(failure) => {
+                let row = failure
+                    .statement
+                    .and_then(|statement| plan.statements().get(statement))
+                    .map(|statement| statement.row);
+                let message = failure_text(&failure.error, cx);
+                table.update(cx, |table, cx| {
+                    let set = table.delegate_mut().set_mut();
+                    set.set_failure(ApplyFailure { row, message });
+                    if let Some(position) = row.and_then(|row| set.position_of(row)) {
+                        let before = set.selection().cursor();
+                        let column = before.column;
+                        set.selection_mut()
+                            .click(Cell::new(position, column), false);
+                        reveal(table, before, Cell::new(position, column), cx);
+                    }
+                    cx.notify();
+                });
+            }
+        }
+        cx.notify();
+    }
+
     /// The fetch state of the result shown, in words, for the status line.
     pub fn status(&self, cx: &App) -> SharedString {
         let Some(run) = &self.run else {
             return SharedString::default();
         };
+        if self.applying.is_some() {
+            return crate::t!(cx, "results-status-applying");
+        }
         if let Some(text) = self.read_active(cx, |grid| result_status(grid.set(), cx)) {
             return text;
         }
@@ -982,6 +1595,25 @@ impl ResultsPanel {
     /// The error that ended the script, in words, if it failed.
     pub fn error(&self, cx: &App) -> Option<SharedString> {
         let run = self.run.as_ref()?;
+        let failure = self
+            .read_active(cx, |grid| {
+                let set = grid.set();
+                let failure = set.failure()?;
+                let message = failure.message.to_string();
+                Some(match failure.row.and_then(|row| set.position_of(row)) {
+                    Some(position) => crate::t!(
+                        cx,
+                        "results-apply-failed-row",
+                        row = position + 1,
+                        message = message
+                    ),
+                    None => crate::t!(cx, "results-apply-failed", message = message),
+                })
+            })
+            .flatten();
+        if failure.is_some() {
+            return failure;
+        }
         match (&run.outcome, &run.last) {
             (Some(Outcome::Failed { statement }), Some((_, Err(failure)))) => Some(crate::t!(
                 cx,
@@ -992,6 +1624,30 @@ impl ResultsPanel {
             _ => None,
         }
     }
+}
+
+/// The statements of `plan` as the review shows them: each preceded by a comment that names
+/// its row as the grid numbers it.
+fn review_sql(set: &ResultSet, plan: &EditPlan, cx: &App) -> String {
+    let rows: Vec<RowId> = plan
+        .statements()
+        .iter()
+        .map(|statement| statement.row)
+        .collect();
+    let positions = set.positions_of(&rows);
+    plan.statements()
+        .iter()
+        .zip(positions)
+        .map(|(statement, position)| {
+            let row = position.map_or(0, |position| position + 1);
+            let label = match statement.row {
+                RowId::Fetched(_) => crate::t!(cx, "results-review-row", row = row),
+                RowId::New(_) => crate::t!(cx, "results-review-new-row", row = row),
+            };
+            format!("-- {label}\n{}", statement.display())
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n")
 }
 
 /// `script`, fetching rows in batches of the result fetch size setting (`results.fetch_size`).
@@ -1099,10 +1755,23 @@ impl Render for ResultsPanel {
         let tokens = *cx.tokens();
         let status = self.status(cx);
         let error = self.error(cx);
-        let running = self.is_running();
+        let running = self.is_running() || self.applying.is_some();
         let paused = self.is_paused();
         let has_results = !self.tabs.is_empty();
         let export_status = self.export_status(cx);
+        let (changes, read_only) = self
+            .read_active(cx, |grid| {
+                let set = grid.set();
+                let changes = set.edits().counts().total();
+                let read_only = match set.editability() {
+                    Editability::ReadOnly(_) | Editability::NoConnection => {
+                        set.editability().reason(cx)
+                    }
+                    Editability::Checking | Editability::Editable(_) => None,
+                };
+                (changes, read_only)
+            })
+            .unwrap_or((0, None));
 
         let header = h_flex()
             .flex_none()
@@ -1159,6 +1828,52 @@ impl Render for ResultsPanel {
                             .tab_stop(false)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.cancel_export(cx);
+                            })),
+                    )
+            })
+            .when_some(read_only, |header, reason| {
+                header.child(
+                    div()
+                        .id("results-read-only")
+                        .test_support()
+                        .aria_label(reason)
+                        .flex_none()
+                        .text_color(tokens.text_faint)
+                        .child(crate::t!(cx, "results-read-only")),
+                )
+            })
+            .when(changes > 0, |header| {
+                let summary = crate::t!(cx, "results-changes", changes = changes);
+                header
+                    .child(
+                        div()
+                            .id("results-changes")
+                            .test_support()
+                            .aria_label(summary.clone())
+                            .flex_none()
+                            .px(scale::SPACE_XS)
+                            .bg(tokens.grid_edited)
+                            .text_color(tokens.text_primary)
+                            .child(summary),
+                    )
+                    .child(
+                        Button::new("results-review-changes")
+                            .label(crate::t!(cx, "results-review"))
+                            .small()
+                            .primary()
+                            .tab_stop(false)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.review_changes(window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("results-discard")
+                            .label(crate::t!(cx, "results-discard"))
+                            .small()
+                            .ghost()
+                            .tab_stop(false)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.discard_all(window, cx);
                             })),
                     )
             })
@@ -1351,6 +2066,45 @@ impl Render for ResultsPanel {
                         if !this.cancel(window, cx) && !this.cancel_export(cx) {
                             cx.propagate();
                         }
+                    }))
+                    .on_action(cx.listener(|this, _: &InputEnter, window, cx| {
+                        // The cell editor's input passes on its enter: it ends the edit
+                        // here, and must not go on to open the cell viewer.
+                        if !this.commit_edit(window, cx) {
+                            cx.propagate();
+                        }
+                    }))
+                    .on_action(cx.listener(|this, _: &InputEscape, window, cx| {
+                        // The cell editor's input passes on an escape it doesn't use.
+                        if this.editor.is_some() {
+                            this.cancel_edit(window, cx);
+                        } else {
+                            cx.propagate();
+                        }
+                    }))
+                    .on_action(cx.listener(|this, _: &EditCell, window, cx| {
+                        this.edit_cell(false, window, cx)
+                    }))
+                    .on_action(cx.listener(|this, _: &EditCellInEditor, window, cx| {
+                        this.edit_cell(true, window, cx)
+                    }))
+                    .on_action(
+                        cx.listener(|this, _: &SetCellNull, window, cx| this.set_null(window, cx)),
+                    )
+                    .on_action(cx.listener(|this, _: &AddRow, window, cx| this.add_row(window, cx)))
+                    .on_action(
+                        cx.listener(|this, _: &DeleteRows, window, cx| {
+                            this.delete_rows(window, cx)
+                        }),
+                    )
+                    .on_action(cx.listener(|this, _: &DiscardRowChanges, window, cx| {
+                        this.discard_rows(window, cx)
+                    }))
+                    .on_action(cx.listener(|this, _: &DiscardAllChanges, window, cx| {
+                        this.discard_all(window, cx)
+                    }))
+                    .on_action(cx.listener(|this, _: &ReviewChanges, window, cx| {
+                        this.review_changes(window, cx)
                     }))
                     .child(body),
             )

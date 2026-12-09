@@ -33,6 +33,7 @@ use super::SqlEditor;
 use super::run::{Observed, RunModel, ScriptEvents, StatementError, read_to_end};
 use crate::connections::{SessionState, manager};
 use crate::results::ResultsPanel;
+use crate::results::editing::{EditBackend, ManagerBackend};
 use crate::results::export::Rerun;
 use crate::safety::Stopped;
 use crate::t;
@@ -64,6 +65,8 @@ pub struct Started {
     pub events: Box<dyn ScriptEvents>,
     /// The session's time zone.
     pub time_zone: TimeZone,
+    /// Where changes to the results go, to edit them in place; `None` keeps them read-only.
+    pub edits: Option<Rc<dyn EditBackend>>,
 }
 
 /// Where an editor's scripts run. The app runs them on the user session of the editor's
@@ -112,12 +115,14 @@ impl ScriptExecutor for ManagerExecutor {
     fn execute(&self, connection: &ProfileId, script: Script, cx: &mut App) -> Option<Started> {
         let manager = manager(cx);
         let options = manager.read(cx).execute_options(connection);
+        let edits = ManagerBackend::shared(connection.clone());
         let connection = manager.read(cx).connection(connection)?;
         let session = connection.user();
         let script = crate::results::with_fetch_size(script, cx);
         Some(Started {
             events: Box::new(session.execute_with(script, options)),
             time_zone: session.time_zone(),
+            edits: Some(edits),
         })
     }
 }
@@ -523,7 +528,7 @@ impl SqlEditor {
         let (shown_in, reader) = match workspace {
             Some(workspace) => {
                 let panel = workspace.update(cx, |workspace, cx| {
-                    workspace.show_results(events, started.time_zone, window, cx)
+                    workspace.show_results(events, started.time_zone, started.edits, window, cx)
                 });
                 // An export of all rows runs its statement again, on the same connection.
                 let executor = self.executor.clone();

@@ -21,7 +21,7 @@ pub struct RowBuffer {
 }
 
 /// One batch of rows: a vector of values per column.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Chunk {
     columns: Box<[Box<[Value]>]>,
     len: usize,
@@ -113,6 +113,52 @@ impl RowBuffer {
         self.chunks
             .iter()
             .flat_map(|chunk| (0..chunk.len).map(move |offset| RowRef { chunk, offset }))
+    }
+
+    /// Replaces the value in row `row` and column `column`. Returns whether the cell exists.
+    ///
+    /// Snapshots taken before keep the old value: the row's chunk is copied if a snapshot
+    /// shares it.
+    pub fn set_value(&mut self, row: usize, column: usize, value: Value) -> bool {
+        if row >= self.len || column >= self.columns.len() {
+            return false;
+        }
+        let chunk = self.starts.partition_point(|&start| start <= row) - 1;
+        let offset = row - self.starts[chunk];
+        let chunk = Arc::make_mut(&mut self.chunks[chunk]);
+        match chunk
+            .columns
+            .get_mut(column)
+            .and_then(|values| values.get_mut(offset))
+        {
+            Some(cell) => {
+                *cell = value;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Removes the rows whose indexes `remove` returns true for; the rows after them move up.
+    /// Rebuilds the buffer, keeping its rows' order. Returns how many rows were removed.
+    pub fn remove_rows(&mut self, mut remove: impl FnMut(usize) -> bool) -> usize {
+        let kept: Vec<Row> = self
+            .rows()
+            .enumerate()
+            .filter(|(index, _)| !remove(*index))
+            .map(|(_, row)| {
+                (0..self.columns.len())
+                    .map(|column| row.value(column).cloned().unwrap_or(Value::Null))
+                    .collect()
+            })
+            .collect();
+        let removed = self.len - kept.len();
+        if removed > 0 {
+            let mut rebuilt = RowBuffer::new(self.columns.clone());
+            rebuilt.push(kept);
+            *self = rebuilt;
+        }
+        removed
     }
 }
 
@@ -211,6 +257,34 @@ mod tests {
         assert_eq!(snapshot.len(), 2);
         assert_eq!(buffer.len(), 5);
         assert_eq!(snapshot.value(1, 0), buffer.value(1, 0));
+    }
+
+    #[test]
+    fn values_are_replaced_without_changing_snapshots() {
+        let mut buffer = RowBuffer::new(columns(2));
+        buffer.push(rows(0..2, 2));
+        buffer.push(rows(2..4, 2));
+        let snapshot = buffer.clone();
+        assert!(buffer.set_value(3, 1, Value::Null));
+        assert_eq!(buffer.value(3, 1), Some(&Value::Null));
+        assert_eq!(snapshot.value(3, 1), Some(&Value::Int4(31)));
+        assert_eq!(buffer.value(3, 0), Some(&Value::Int4(30)));
+        assert!(!buffer.set_value(4, 0, Value::Null), "past the last row");
+        assert!(!buffer.set_value(0, 2, Value::Null), "past the last column");
+    }
+
+    #[test]
+    fn removing_rows_moves_the_rest_up() {
+        let mut buffer = RowBuffer::new(columns(1));
+        buffer.push(rows(0..3, 1));
+        buffer.push(rows(3..6, 1));
+        assert_eq!(buffer.remove_rows(|index| index == 99), 0);
+        assert_eq!(buffer.remove_rows(|index| index % 2 == 1), 3);
+        let left: Vec<_> = buffer.column_values(0).cloned().collect();
+        assert_eq!(left, [Value::Int4(0), Value::Int4(20), Value::Int4(40)]);
+        assert_eq!(buffer.remove_rows(|_| true), 3);
+        assert!(buffer.is_empty());
+        assert_eq!(buffer.columns().len(), 1);
     }
 
     #[test]

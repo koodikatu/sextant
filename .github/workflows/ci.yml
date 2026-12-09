@@ -164,7 +164,8 @@ jobs:
       - run: cargo xtask test --pg-only
 
   # One stable check name for the `main` ruleset. It fails unless every job above succeeded,
-  # each matrix leg on its own; see scripts/ci-gate.sh.
+  # each matrix leg on its own; see scripts/ci-gate.sh. When it fails only because a job never
+  # got a runner, ci-retry.yml re-runs the failed jobs.
   ci-passed:
     name: CI passed
     if: always()
