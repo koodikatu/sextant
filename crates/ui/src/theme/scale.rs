@@ -58,3 +58,8 @@ pub const SIZE_RESULTS: Pixels = px(280.);
 pub const SIZE_RESULTS_MIN: Pixels = px(120.);
 /// How far one keyboard resize step moves the divider of the sidebar or the results panel.
 pub const SIZE_RESIZE_STEP: Pixels = px(32.);
+
+/// Width of the command palette.
+pub const SIZE_PALETTE_WIDTH: Pixels = px(560.);
+/// Tallest the command palette's list grows before it scrolls.
+pub const SIZE_PALETTE_LIST: Pixels = px(360.);

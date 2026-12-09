@@ -2,13 +2,16 @@
 //!
 //! Keep behavior in models that can be tested headlessly; `render` only maps state to elements.
 
+pub mod commands;
 pub mod i18n;
+pub mod keymap;
+pub mod palette;
 pub mod theme;
 pub mod workspace;
 
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, Bounds, Entity, KeyBinding, Task, TitlebarOptions,
-    WindowBounds, WindowOptions, actions, px, size,
+    AnyWindowHandle, App, AppContext as _, Bounds, Entity, Task, TitlebarOptions, WindowBounds,
+    WindowOptions, actions, px, size,
 };
 use sextant_core::APP_ID;
 
@@ -23,22 +26,23 @@ actions!(
     ]
 );
 
-/// Initializes gpui-kit, the message catalog and the theme, then registers global actions and the
-/// default keymap. Call once at startup, before opening a window.
+/// Initializes gpui-kit, the message catalog and the theme, then registers every command and
+/// applies the default keymap. Call once at startup, before opening a window. To also use the
+/// user's keymap file, call [`keymap::watch`] afterwards.
 pub fn init(cx: &mut App) {
     gpui_kit::init(cx);
     i18n::init(cx);
     theme::init(cx);
-    workspace::init(cx);
     cx.on_action(|_: &Quit, cx| cx.quit());
-    // gpui resolves `secondary-` only for bindings loaded at runtime, so the static default names
-    // the platform's main modifier: Command on macOS, Control elsewhere.
-    let quit = if cfg!(target_os = "macos") {
-        "cmd-q"
-    } else {
-        "ctrl-q"
-    };
-    cx.bind_keys([KeyBinding::new(quit, Quit, None)]);
+    commands::register(
+        cx,
+        [
+            commands::CommandSpec::new(Quit, |cx| crate::t!(cx, "command-quit"))
+                .default_keys(&["secondary-q"]),
+        ],
+    );
+    workspace::init(cx);
+    keymap::init(cx);
 }
 
 /// The options for the main window: titled with the app name and centered on screen.
@@ -69,9 +73,15 @@ pub fn open_main_window(
 ) -> Task<gpui_kit::Result<(AnyWindowHandle, Entity<Workspace>)>> {
     let options = main_window_options(cx);
     tracing::info!("opening the main window");
-    gpui_kit::open_window(options, cx, |window, cx| {
+    let opening = gpui_kit::open_window(options, cx, |window, cx| {
         theme::follow_system(window, cx);
         cx.new(|cx| Workspace::new(window, cx))
+    });
+    cx.spawn(async move |cx| {
+        let (window, workspace) = opening.await?;
+        // Problems found in the keymap before the window existed show once it is open.
+        window.update(cx, |_, window, cx| keymap::show_problems(window, cx))?;
+        Ok((window, workspace))
     })
 }
 
