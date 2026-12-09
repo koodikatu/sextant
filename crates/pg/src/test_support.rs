@@ -211,6 +211,14 @@ impl TestServer {
         Self::start_tls_with(major, POST_QUANTUM_ONLY_CONF).await
     }
 
+    /// Starts PostgreSQL `major` with TLS, like [`TestServer::start_tls`], but with a TLS
+    /// handshake Sextant can't complete: the server accepts `SSLRequest`, then speaks only
+    /// TLS 1.2 with a CBC cipher suite, which rustls doesn't implement. Works with every
+    /// supported version.
+    pub async fn start_tls_without_common_cipher(major: u32) -> Result<TlsTestServer, Error> {
+        Self::start_tls_with(major, NO_COMMON_CIPHER_CONF).await
+    }
+
     /// Starts PostgreSQL `major` with TLS and `extra_conf` appended to `postgresql.conf`.
     async fn start_tls_with(major: u32, extra_conf: &str) -> Result<TlsTestServer, Error> {
         let certificates = TestCertificates::create()?;
@@ -298,6 +306,14 @@ pub const POST_QUANTUM_MIN_VERSION: u32 = 18;
 
 /// The server settings of [`TestServer::start_tls_post_quantum_only`].
 const POST_QUANTUM_ONLY_CONF: &str = "ssl_groups = 'X25519MLKEM768'\n";
+
+/// The server settings of [`TestServer::start_tls_without_common_cipher`]: TLS 1.2 only, so
+/// `ssl_ciphers` decides, and a single cipher suite that OpenSSL offers and rustls never does.
+const NO_COMMON_CIPHER_CONF: &str = "\
+ssl_min_protocol_version = 'TLSv1.2'
+ssl_max_protocol_version = 'TLSv1.2'
+ssl_ciphers = 'ECDHE-ECDSA-AES256-SHA'
+";
 
 /// Runs as the `postgres` user once the database cluster exists, before the server starts for
 /// good: installs the certificates where the server accepts them (owned by `postgres`, mode
@@ -572,6 +588,16 @@ mod tests {
         assert!(
             post_quantum.contains("ssl_ca_file = 'ca.crt'\nssl_groups = 'X25519MLKEM768'\nCONF\n"),
             "{post_quantum}"
+        );
+
+        let no_common_cipher = tls_init_script(NO_COMMON_CIPHER_CONF);
+        assert!(
+            no_common_cipher.contains(
+                "ssl_ca_file = 'ca.crt'\nssl_min_protocol_version = 'TLSv1.2'\n\
+                 ssl_max_protocol_version = 'TLSv1.2'\nssl_ciphers = 'ECDHE-ECDSA-AES256-SHA'\n\
+                 CONF\n"
+            ),
+            "{no_common_cipher}"
         );
     }
 

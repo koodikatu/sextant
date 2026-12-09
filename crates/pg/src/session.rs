@@ -379,9 +379,8 @@ async fn open(runtime: RuntimeHandle, params: ConnectParams) -> Result<Connectio
     result
 }
 
-/// Opens one session, trying the attempts in order. A later attempt is only tried when the
-/// server refused the previous one and the later one changes whether TLS is used, as libpq does
-/// for `allow` and `prefer`.
+/// Opens one session, trying the attempts in order. A later attempt is only tried when
+/// [`worth_retrying`] says so.
 async fn open_session(
     kind: SessionKind,
     runtime: &RuntimeHandle,
@@ -392,12 +391,10 @@ async fn open_session(
     let mut last_error = None;
     let mut used_tls = None;
     for attempt in attempts {
-        if let (Some(previous), Some(error)) = (used_tls, &last_error) {
-            let retry = ConnectError::is_server_refusal(error)
-                && attempt.forces_tls().is_none_or(|tls| tls != previous);
-            if !retry {
-                break;
-            }
+        if let (Some(previous), Some(error)) = (used_tls, &last_error)
+            && !worth_retrying(error, previous, attempt)
+        {
+            break;
         }
         let connector = attempt.connector();
         match open_once(kind, runtime, params, user, attempt, connector.clone()).await {
@@ -411,6 +408,24 @@ async fn open_session(
     Err(last_error.unwrap_or(ConnectError::Protocol(
         "no connection attempt was made".into(),
     )))
+}
+
+/// Whether `next` is worth trying after an attempt failed with `error`, as libpq decides for
+/// `allow` and `prefer`. `used_tls` says whether the failed attempt had set up a TLS session.
+///
+/// - The server refused the session: try again if `next` changes whether TLS is used.
+/// - TLS failed, typically in the handshake: try again if `next` goes without TLS, which only
+///   `prefer` plans after a TLS attempt. libpq does this in every supported version, before
+///   and after PostgreSQL 17's rework of encryption negotiation. It is a downgrade, but
+///   `prefer` never protects against an active attacker, and the session then reports
+///   [`Encryption::None`].
+/// - Anything else (network, timeout, settings) would fail the same way again.
+fn worth_retrying(error: &ConnectError, used_tls: bool, next: &Attempt) -> bool {
+    match error {
+        ConnectError::Tls(_) => next.forces_tls() == Some(false),
+        error if error.is_server_refusal() => next.forces_tls().is_none_or(|tls| tls != used_tls),
+        _ => false,
+    }
 }
 
 async fn open_once(
@@ -659,6 +674,85 @@ mod tests {
         let setting = ZoneSetting::new("<+05:30>-05:30");
         let instant = sextant_core::value::TimestampTz::from_pg_micros(0);
         assert_eq!(instant.offset_in(&setting.zone), 19_800);
+    }
+
+    fn planned(mode: sextant_core::connection::SslMode) -> Vec<Attempt> {
+        let settings = sextant_core::connection::TlsSettings {
+            mode,
+            ..Default::default()
+        };
+        tls::plan(&settings, "db.test", None).unwrap()
+    }
+
+    fn refused(code: &str) -> ConnectError {
+        let error = crate::ServerError {
+            code: code.to_owned(),
+            severity: "FATAL".to_owned(),
+            message: "no pg_hba.conf entry".to_owned(),
+            detail: None,
+            hint: None,
+        };
+        if error.is_authorization() {
+            ConnectError::Auth(error)
+        } else {
+            ConnectError::Server(error)
+        }
+    }
+
+    fn handshake_failed() -> ConnectError {
+        ConnectError::Tls(crate::TlsError::Handshake(
+            "received fatal alert: HandshakeFailure".to_owned(),
+        ))
+    }
+
+    #[test]
+    fn prefer_goes_without_tls_after_a_failed_handshake_or_a_refusal_over_tls() {
+        use sextant_core::connection::SslMode;
+        let attempts = planned(SslMode::Prefer);
+        let [first, plain] = attempts.as_slice() else {
+            panic!("prefer plans two attempts");
+        };
+        assert_eq!(first.forces_tls(), None);
+        assert_eq!(plain.forces_tls(), Some(false));
+
+        // The server accepted TLS, but the handshake failed: libpq retries without TLS.
+        assert!(worth_retrying(&handshake_failed(), false, plain));
+        // The server refused the session over TLS (`hostssl ... reject`), so it may accept it
+        // without.
+        assert!(worth_retrying(&refused("28000"), true, plain));
+        assert!(worth_retrying(&refused("53300"), true, plain));
+        // The server has no TLS and refused the plain session already: the same again.
+        assert!(!worth_retrying(&refused("28000"), false, plain));
+        // Neither the network nor a timeout gets better without TLS.
+        for used_tls in [false, true] {
+            let network = ConnectError::Network(std::io::ErrorKind::ConnectionReset.into());
+            assert!(!worth_retrying(&network, used_tls, plain));
+            let timeout = ConnectError::Timeout(Duration::from_secs(10));
+            assert!(!worth_retrying(&timeout, used_tls, plain));
+            assert!(!worth_retrying(
+                &ConnectError::PasswordRequired,
+                used_tls,
+                plain
+            ));
+        }
+    }
+
+    #[test]
+    fn allow_tries_tls_only_after_a_refusal_without_it() {
+        use sextant_core::connection::SslMode;
+        let attempts = planned(SslMode::Allow);
+        let [plain, tls] = attempts.as_slice() else {
+            panic!("allow plans two attempts");
+        };
+        assert_eq!(plain.forces_tls(), Some(false));
+        assert_eq!(tls.forces_tls(), Some(true));
+
+        assert!(worth_retrying(&refused("28000"), false, tls));
+        assert!(!worth_retrying(&refused("28000"), true, tls));
+        // A failed handshake never leads to another TLS attempt.
+        assert!(!worth_retrying(&handshake_failed(), false, tls));
+        let network = ConnectError::Network(std::io::ErrorKind::ConnectionRefused.into());
+        assert!(!worth_retrying(&network, false, tls));
     }
 
     #[test]

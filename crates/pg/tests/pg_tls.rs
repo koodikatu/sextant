@@ -195,6 +195,53 @@ async fn post_quantum_key_exchange_with_a_server_that_offers_only_that() {
     }
 }
 
+/// A server that accepts TLS but whose handshake Sextant can't complete: `prefer` goes on
+/// without TLS, as libpq does, and says so. The modes that insist on TLS fail.
+#[tokio::test]
+async fn prefer_goes_without_tls_when_the_tls_handshake_fails() {
+    let server = TestServer::start_tls_without_common_cipher(test_support::version().unwrap())
+        .await
+        .unwrap();
+    let db = server.server().create_database().await.unwrap();
+    let runtime = Runtime::new().unwrap();
+
+    let connection = runtime
+        .connect(params(&server, &db, None, SslMode::Prefer))
+        .await
+        .unwrap();
+    assert_eq!(
+        encryption_seen(&connection).await.unwrap(),
+        everywhere(Encryption::None)
+    );
+
+    // The handshake really fails: without a fallback, that is the error.
+    for mode in [SslMode::Require, SslMode::VerifyCa, SslMode::VerifyFull] {
+        let err = runtime
+            .connect(params(&server, &db, None, mode))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, ConnectError::Tls(TlsError::Handshake(_))),
+            "{mode}: {err:?}"
+        );
+    }
+
+    // A role that may only connect with TLS can't log in at all. `prefer` reports the refusal
+    // of its last attempt, the one without TLS; `allow` the handshake of its last, with TLS.
+    for (mode, refused) in [(SslMode::Prefer, true), (SslMode::Allow, false)] {
+        let err = runtime
+            .connect(params(&server, &db, Some(TLS_ONLY_USER), mode))
+            .await
+            .unwrap_err();
+        let expected = match &err {
+            ConnectError::Auth(e) => refused && e.code == "28000",
+            ConnectError::Tls(TlsError::Handshake(_)) => !refused,
+            _ => false,
+        };
+        assert!(expected, "{mode}: {err:?}");
+    }
+}
+
 #[tokio::test]
 async fn the_server_certificate_is_checked() {
     let (server, db) = start().await.unwrap();
