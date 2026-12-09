@@ -247,8 +247,9 @@ async fn every_command_that_applies_is_listed_with_its_shortcut(cx: &mut TestApp
             .map(|command| command.name())
             // The palette doesn't list itself, the keymap file can only be opened once the app
             // watches one, the connection commands apply in the connection list, the form and a
-            // connection's tab, not in the empty editor, and editing commands (other than Copy,
-            // which applies everywhere) need an editor.
+            // connection's tab, not in the empty editor, editing commands (other than Copy,
+            // which applies everywhere) need an editor, and the schema browser's commands apply
+            // in a schema browser, except "go to object", which applies everywhere.
             .filter(|name| {
                 !matches!(
                     *name,
@@ -265,6 +266,8 @@ async fn every_command_that_applies_is_listed_with_its_shortcut(cx: &mut TestApp
                         | "sql_editor::ChooseConnection"
                 ) && !name.starts_with("connections::")
                     && (!name.starts_with("input::") || *name == "input::Copy")
+                    && (!name.starts_with("schema_browser::")
+                        || *name == "schema_browser::GoToObject")
             })
             // The results grid's commands apply only while it has focus, not in the editor.
             .filter(|name| !name.starts_with("results::"))

@@ -243,6 +243,41 @@ command-follow-system-theme = Follow the system theme
 command-use-light-theme = Use the light theme
 # Always shows the dark theme, whatever the operating system's appearance.
 command-use-dark-theme = Use the dark theme
+# Schema browser: moves the selection in the tree of schemas and objects.
+command-schema-select-next = Schema browser: select next item
+command-schema-select-previous = Schema browser: select previous item
+command-schema-select-first = Schema browser: select first item
+command-schema-select-last = Schema browser: select last item
+command-schema-select-page-down = Schema browser: select one page down
+command-schema-select-page-up = Schema browser: select one page up
+# Schema browser: opens the selected schema or folder, or moves into it when it is open.
+command-schema-expand = Schema browser: expand
+# Schema browser: closes the selected schema or folder, or moves to the one containing it.
+command-schema-collapse = Schema browser: collapse
+# Schema browser: opens a table's data, opens or closes a folder, or loads more objects.
+command-schema-activate = Schema browser: open selected item
+# Schema browser: shows the first rows of the selected table or view.
+command-schema-open-data = Schema browser: open data
+# Schema browser: copies the selected object's name, quoted for SQL where needed.
+command-schema-copy-name = Schema browser: copy name
+# Schema browser: copies the selected object's name with its schema, such as "public.orders".
+command-schema-copy-qualified-name = Schema browser: copy qualified name
+# Schema browser: copies the SQL that creates the selected object.
+command-schema-copy-ddl = Schema browser: copy DDL
+# Schema browser: loads the selected item again from the database.
+command-schema-refresh = Schema browser: refresh
+# Schema browser: removes the text typed to filter the tree.
+command-schema-clear-filter = Schema browser: clear filter
+# Schema browser: deletes the last character typed to filter the tree.
+command-schema-delete-filter-character = Schema browser: delete last filter character
+# Schema browser: moves the keyboard focus to the details of the selected object.
+command-schema-focus-details = Schema browser: focus details
+# Schema browser: moves the keyboard focus from the details back to the tree.
+command-schema-focus-tree = Schema browser: focus tree
+command-schema-scroll-details-down = Schema browser: scroll details down
+command-schema-scroll-details-up = Schema browser: scroll details up
+# Finds a table, view or other database object by name in every open connection, and shows it.
+command-go-to-object = Go to object
 command-results-move-up = Results: move up
 command-results-move-down = Results: move down
 command-results-move-left = Results: move left
@@ -869,3 +904,115 @@ settings-file-header =
     A line that starts with "#" shows a setting at its default value. To change a setting,
     remove the "#" in front of it and edit the value. You can also change settings in the app:
     run "Open settings" from the command palette.
+
+## Schema browser: the tree of a connection's schemas and objects, and the details of the
+## selected object. Names of schemas, objects, columns and types, SQL, and messages from the
+## server come from the database: never translate them.
+
+# Accessible name of the tree of schemas and objects.
+schema-tree-label = Schemas
+# Folders under each schema, one per kind of object.
+schema-kind-tables = Tables
+schema-kind-views = Views
+schema-kind-materialized-views = Materialized views
+schema-kind-sequences = Sequences
+schema-kind-functions = Functions
+schema-kind-types = Types
+# After a folder's name: how many objects it holds.
+schema-folder-count = { $count }
+# After a folder's name, when more objects remain to load: how many are loaded so far.
+schema-folder-count-more = { $count }+
+# A row in the tree while its objects load, and in the details panel while they load.
+schema-loading = Loading…
+# A row in the tree, and the details panel, when loading failed. $message is the reason.
+schema-load-failed = Couldn't load: { $message }. Press Enter to try again.
+# The reason loading failed when the connection was lost.
+schema-load-connection-lost = the connection was lost
+# The last row of a folder when more objects remain. Enter loads the next page.
+schema-load-more = Load more
+# Shown when the database has no schemas the user can see.
+schema-empty = No schemas
+# Above the tree while typing filters it. $filter is what was typed.
+schema-filter = Filter: { $filter } (Esc clears)
+# Shown when no loaded object matches the filter.
+schema-filter-no-match = No loaded object contains "{ $filter }". Open its folder first, or use "Go to object".
+
+# What kind of object is shown, above its name in the details and beside it in "Go to object".
+schema-object-table = table
+schema-object-partitioned-table = partitioned table
+schema-object-partition = partition
+schema-object-foreign-table = foreign table
+schema-object-view = view
+schema-object-materialized-view = materialized view
+schema-object-sequence = sequence
+schema-object-function = function
+schema-object-procedure = procedure
+schema-object-aggregate = aggregate function
+schema-object-window-function = window function
+schema-object-base-type = base type
+schema-object-composite-type = composite type
+schema-object-domain = domain
+schema-object-enum = enum
+schema-object-range-type = range type
+schema-object-pseudo-type = pseudo-type
+# Beside a materialized view that holds no data yet (never refreshed).
+schema-object-not-populated = not populated
+
+# Accessible name of the panel with the selected object's details.
+schema-details-label = Details
+# The details panel when nothing is selected.
+schema-details-none = Select a table, view or other object to see its details.
+schema-details-summary = Summary
+schema-details-columns = Columns
+# Primary key, foreign keys, unique, check and exclusion constraints.
+schema-details-keys = Keys and constraints
+schema-details-indexes = Indexes
+# The SQL that creates the object.
+schema-details-ddl = DDL
+schema-column-not-null = not null
+# $default is the default value's SQL expression.
+schema-column-default = default { $default }
+# $expression is the SQL expression a generated column is computed from.
+schema-column-generated = generated from { $expression }
+schema-column-identity = identity
+# Beside a column that is part of the primary key.
+schema-column-primary-key = primary key
+schema-constraint-primary-key = primary key
+schema-constraint-foreign-key = foreign key
+schema-constraint-unique = unique
+schema-constraint-check = check
+schema-constraint-exclusion = exclusion
+# A constraint added with NOT VALID, which existing rows may break.
+schema-constraint-not-validated = not validated
+schema-ddl-unsupported-partitioned = DDL for partitioned tables isn't generated yet.
+schema-ddl-unsupported-partition = DDL for partitions isn't generated yet.
+schema-ddl-unsupported-foreign = DDL for foreign tables isn't generated yet.
+schema-ddl-unsupported-inheriting = DDL for tables that inherit from another table isn't generated yet.
+schema-ddl-unsupported-typed = DDL for tables of a composite type isn't generated yet.
+schema-ddl-not-for-kind = DDL for this kind of object isn't generated yet.
+# The planner's estimate of a table's row count.
+schema-summary-rows = Estimated rows
+schema-summary-rows-value = { NUMBER($rows, maximumFractionDigits: 0) }
+schema-summary-arguments = Arguments
+schema-summary-returns = Returns
+schema-summary-language = Language
+schema-summary-values = Values
+schema-summary-base-type = Base type
+schema-summary-subtype = Subtype
+schema-summary-data-type = Data type
+
+## Go to object: finds an object by name in every open connection
+
+# Placeholder of the search field.
+go-to-placeholder = Type a table, view or function name
+# Accessible name of the search field.
+go-to-label = Search database objects
+# Shown when no object matches what was typed.
+go-to-no-match = No matching objects
+# Under the list while objects still load. $count is how many are searchable so far.
+go-to-loading = Loading objects… { $count } so far
+# Under the list once everything is loaded. $count is how many objects are searchable.
+go-to-count = { $count ->
+    [one] { $count } object
+   *[other] { $count } objects
+}

@@ -42,12 +42,24 @@ pub(crate) enum Query {
     Indexes,
     /// The constraints of a table: `$1` table OID.
     Constraints,
+    /// The keywords an identifier must be quoted for. No parameters.
+    Keywords,
+    /// For DDL: what kind of relation `$1` is, its name, options, comment and definition.
+    DdlRelation,
+    /// For DDL: the columns of relation `$1`, as `pg_dump` reads them.
+    DdlColumns,
+    /// For DDL: the constraints of table `$1`, as `pg_dump` reads them.
+    DdlConstraints,
+    /// For DDL: the indexes of relation `$1` that don't belong to a constraint.
+    DdlIndexes,
+    /// For DDL: the sequences owned by the columns of table `$1`, or sequence `$1` itself.
+    DdlSequences,
 }
 
 impl Query {
     /// Every query, for tests.
     #[cfg(test)]
-    pub(crate) const ALL: [Query; 11] = [
+    pub(crate) const ALL: [Query; 17] = [
         Query::Databases,
         Query::Schemas,
         Query::Tables,
@@ -59,6 +71,12 @@ impl Query {
         Query::Columns,
         Query::Indexes,
         Query::Constraints,
+        Query::Keywords,
+        Query::DdlRelation,
+        Query::DdlColumns,
+        Query::DdlConstraints,
+        Query::DdlIndexes,
+        Query::DdlSequences,
     ];
 }
 
@@ -92,6 +110,11 @@ impl Catalog {
         self.major() >= 18
     }
 
+    /// Named `NOT NULL` constraints in `pg_constraint`: PostgreSQL 18 and later.
+    fn has_not_null_constraints(self) -> bool {
+        self.major() >= 18
+    }
+
     /// The SQL of `query` for this server.
     pub(crate) fn sql(self, query: Query) -> String {
         let nulls_not_distinct = if self.has_nulls_not_distinct() {
@@ -116,6 +139,19 @@ impl Catalog {
             Query::Columns => COLUMNS.to_owned(),
             Query::Indexes => INDEXES.replace("{nulls_not_distinct}", nulls_not_distinct),
             Query::Constraints => CONSTRAINTS.replace("{enforced}", enforced),
+            Query::Keywords => KEYWORDS.to_owned(),
+            Query::DdlRelation => DDL_RELATION.to_owned(),
+            Query::DdlColumns => {
+                let not_null_name = if self.has_not_null_constraints() {
+                    DDL_NOT_NULL_NAME
+                } else {
+                    "NULL::text"
+                };
+                DDL_COLUMNS.replace("{not_null_name}", not_null_name)
+            }
+            Query::DdlConstraints => DDL_CONSTRAINTS.to_owned(),
+            Query::DdlIndexes => DDL_INDEXES.to_owned(),
+            Query::DdlSequences => DDL_SEQUENCES.to_owned(),
         }
     }
 }
@@ -290,6 +326,101 @@ WHERE con.conrelid = $1
       WHERE parent.oid = con.conparentid AND parent.conrelid = con.conrelid)
 ORDER BY con.conname, con.oid";
 
+// Unreserved keywords can be used as names without quotes.
+const KEYWORDS: &str = "SELECT word FROM pg_get_keywords() WHERE catcode <> 'U' ORDER BY word";
+
+// The DDL queries read what `pg_dump` reads, the way it reads it: expressions and definitions
+// come from the server's functions without their pretty-printing flag, as `pg_dump` calls
+// them. A view's check option is kept in its options, from which `pg_dump` takes it out.
+const DDL_RELATION: &str = "\
+SELECT n.nspname::text, c.relname::text, c.relkind::text, c.relpersistence::text,
+       c.relispartition, EXISTS (SELECT 1 FROM pg_inherits i WHERE i.inhrelid = c.oid),
+       c.reloftype <> 0,
+       coalesce(array_remove(array_remove(c.reloptions, 'check_option=local'),
+                             'check_option=cascaded'), '{}'),
+       coalesce(t.reloptions, '{}'),
+       CASE WHEN 'check_option=local' = ANY (c.reloptions) THEN 'LOCAL'
+            WHEN 'check_option=cascaded' = ANY (c.reloptions) THEN 'CASCADED' END,
+       CASE WHEN c.relkind IN ('v', 'm') THEN pg_get_viewdef(c.oid) END,
+       obj_description(c.oid, 'pg_class')
+FROM pg_class c
+JOIN pg_namespace n ON n.oid = c.relnamespace
+LEFT JOIN pg_class t ON t.oid = c.reltoastrelid
+WHERE c.oid = $1";
+
+// The name of a column's `NOT NULL` constraint, when it isn't the one PostgreSQL chooses.
+const DDL_NOT_NULL_NAME: &str = "\
+(SELECT nn.conname::text
+        FROM pg_constraint nn
+        JOIN pg_class r ON r.oid = nn.conrelid
+        WHERE nn.conrelid = a.attrelid AND nn.contype = 'n' AND nn.conkey[1] = a.attnum
+          AND nn.conname::text <> r.relname::text || '_' || a.attname::text || '_not_null')";
+
+// A default that uses a sequence the table owns is set after the sequence is created.
+const DDL_COLUMNS: &str = "\
+SELECT a.attname::text, format_type(a.atttypid, a.atttypmod), a.attnotnull,
+       {not_null_name},
+       pg_get_expr(d.adbin, d.adrelid),
+       EXISTS (
+           SELECT 1
+           FROM pg_depend uses
+           JOIN pg_depend owned
+             ON owned.classid = 'pg_class'::regclass AND owned.objid = uses.refobjid
+            AND owned.refclassid = 'pg_class'::regclass AND owned.refobjid = a.attrelid
+            AND owned.deptype = 'a'
+           WHERE uses.classid = 'pg_attrdef'::regclass AND uses.objid = d.oid
+             AND uses.refclassid = 'pg_class'::regclass),
+       a.attgenerated::text, coll_ns.nspname::text, coll.collname::text,
+       col_description(a.attrelid, a.attnum)
+FROM pg_attribute a
+JOIN pg_type t ON t.oid = a.atttypid
+LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
+LEFT JOIN pg_collation coll ON coll.oid = a.attcollation AND a.attcollation <> t.typcollation
+LEFT JOIN pg_namespace coll_ns ON coll_ns.oid = coll.collnamespace
+WHERE a.attrelid = $1
+  AND a.attnum > 0
+  AND NOT a.attisdropped
+ORDER BY a.attnum";
+
+const DDL_CONSTRAINTS: &str = "\
+SELECT con.conname::text, con.contype::text, pg_get_constraintdef(con.oid), con.convalidated,
+       obj_description(con.oid, 'pg_constraint')
+FROM pg_constraint con
+WHERE con.conrelid = $1
+  AND con.contype IN ('p', 'u', 'f', 'c', 'x')
+  AND con.conislocal
+ORDER BY con.conname, con.oid";
+
+const DDL_INDEXES: &str = "\
+SELECT ic.relname::text, pg_get_indexdef(i.indexrelid), obj_description(ic.oid, 'pg_class')
+FROM pg_index i
+JOIN pg_class ic ON ic.oid = i.indexrelid
+WHERE i.indrelid = $1
+  AND NOT EXISTS (
+      SELECT 1 FROM pg_constraint con
+      WHERE con.conrelid = i.indrelid AND con.conindid = i.indexrelid
+        AND con.contype IN ('p', 'u', 'x'))
+ORDER BY ic.relname, ic.oid";
+
+const DDL_SEQUENCES: &str = "\
+SELECT n.nspname::text, c.relname::text, format_type(s.seqtypid, NULL), s.seqstart,
+       s.seqincrement, s.seqmin, s.seqmax, s.seqcache, s.seqcycle, c.relpersistence = 'u',
+       owner_ns.nspname::text, owner_rel.relname::text, owner_att.attname::text,
+       owner_att.attidentity::text, d.deptype::text, obj_description(c.oid, 'pg_class')
+FROM pg_class c
+JOIN pg_namespace n ON n.oid = c.relnamespace
+JOIN pg_sequence s ON s.seqrelid = c.oid
+LEFT JOIN pg_depend d
+       ON d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.objsubid = 0
+      AND d.refclassid = 'pg_class'::regclass AND d.refobjsubid > 0 AND d.deptype IN ('a', 'i')
+LEFT JOIN pg_class owner_rel ON owner_rel.oid = d.refobjid
+LEFT JOIN pg_namespace owner_ns ON owner_ns.oid = owner_rel.relnamespace
+LEFT JOIN pg_attribute owner_att
+       ON owner_att.attrelid = d.refobjid AND owner_att.attnum = d.refobjsubid
+WHERE c.relkind = 'S'
+  AND (c.oid = $1 OR d.refobjid = $1)
+ORDER BY c.relname, c.oid";
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -319,11 +450,14 @@ mod tests {
     }
 
     #[test]
-    fn only_indexes_and_constraints_differ_between_versions() {
+    fn only_indexes_constraints_and_ddl_columns_differ_between_versions() {
         let [old, mid, new] = GENERATIONS.map(Catalog::new);
         for query in Query::ALL {
             let same = old.sql(query) == mid.sql(query) && mid.sql(query) == new.sql(query);
-            let differs = matches!(query, Query::Indexes | Query::Constraints);
+            let differs = matches!(
+                query,
+                Query::Indexes | Query::Constraints | Query::DdlColumns
+            );
             assert_eq!(same, !differs, "{query:?}");
         }
     }
@@ -344,6 +478,18 @@ mod tests {
             insta::assert_snapshot!(
                 format!("constraints_{}", version / 10_000),
                 Catalog::new(version).sql(Query::Constraints)
+            );
+        }
+    }
+
+    #[test]
+    fn not_null_constraint_names_are_read_from_postgresql_18() {
+        assert!(!Catalog::new(170_002).has_not_null_constraints());
+        assert!(Catalog::new(180_000).has_not_null_constraints());
+        for version in GENERATIONS {
+            insta::assert_snapshot!(
+                format!("ddl_columns_{}", version / 10_000),
+                Catalog::new(version).sql(Query::DdlColumns)
             );
         }
     }

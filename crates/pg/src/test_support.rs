@@ -61,6 +61,7 @@ use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
 use sextant_core::connection::{SslMode, TlsSettings};
 use sextant_core::secret::Secret;
 use testcontainers_modules::postgres::Postgres;
+use testcontainers_modules::testcontainers::core::{CmdWaitFor, ExecCommand};
 use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use testcontainers_modules::testcontainers::{
     ContainerAsync, ContainerRequest, CopyTargetOptions, ImageExt, TestcontainersError,
@@ -140,6 +141,10 @@ pub enum Error {
     /// The [`TlsRelay`] could not be started.
     #[error("cannot start the TLS relay: {0}")]
     Relay(String),
+    /// A tool in the server's container, such as `pg_dump`, failed. Holds what it wrote to
+    /// standard error.
+    #[error("{0}")]
+    Tool(String),
 }
 
 /// The PostgreSQL major version to test against: [`VERSION_VAR`] if it is set and not empty,
@@ -280,6 +285,32 @@ impl TestServer {
     /// Connection parameters for the server's administrative database.
     pub fn config(&self) -> &Config {
         &self.config
+    }
+
+    /// Runs `pg_dump` inside the server's container on `database`, with `args`, and returns what
+    /// it printed. `pg_dump` has the server's version, so its output is what that version of
+    /// `pg_dump` writes.
+    ///
+    /// Only for a server this harness started ([`TestServer::start`]): a server given by URL has
+    /// no container to run it in, and the call fails with [`Error::Tool`].
+    pub async fn pg_dump(&self, database: &str, args: &[&str]) -> Result<String, Error> {
+        let container = self.container.as_ref().ok_or_else(|| {
+            Error::Tool("pg_dump needs a server started by the test harness".into())
+        })?;
+        let mut command = vec!["pg_dump", "--username", USER, "--dbname", database];
+        command.extend_from_slice(args);
+        let mut run = container
+            .exec(ExecCommand::new(command).with_cmd_ready_condition(CmdWaitFor::exit()))
+            .await?;
+        let stdout = run.stdout_to_vec().await?;
+        let stderr = run.stderr_to_vec().await?;
+        match run.exit_code().await? {
+            Some(0) => Ok(String::from_utf8_lossy(&stdout).into_owned()),
+            code => Err(Error::Tool(format!(
+                "pg_dump exited with {code:?}: {}",
+                String::from_utf8_lossy(&stderr)
+            ))),
+        }
     }
 
     /// Creates a new, empty database with a unique name. It lives as long as the server.

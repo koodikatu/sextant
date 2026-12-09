@@ -9,6 +9,7 @@ pub mod i18n;
 pub mod keymap;
 pub mod palette;
 pub mod results;
+pub mod schema_browser;
 pub mod settings;
 pub mod sql_editor;
 pub mod theme;
@@ -56,6 +57,7 @@ pub fn init(cx: &mut App) {
     results::init(cx);
     workspace::init(cx);
     connections::init(cx);
+    schema_browser::init(cx);
     sql_editor::init(cx);
     keymap::init(cx);
 }

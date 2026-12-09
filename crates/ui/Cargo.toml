@@ -44,5 +44,9 @@ harness = false
 name = "grid"
 harness = false
 
+[[bench]]
+name = "schema_tree"
+harness = false
+
 [lints]
 workspace = true
