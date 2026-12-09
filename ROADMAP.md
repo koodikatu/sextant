@@ -40,7 +40,7 @@ engines.
 - [ ] Quick trademark check for "Sextant" (USPTO, EUIPO) in the software class.
 - [ ] Add the conduct contact in `CODE_OF_CONDUCT.md`.
 - [ ] Enable **Private vulnerability reporting** in the repository settings (see `SECURITY.md`).
-- [ ] Protect `main`: require the **CI passed** check and pull requests.
+- [x] Protect `main`: require the **CI passed** check and pull requests.
 - [ ] README: screenshots and install instructions for the v0.1 packages.
 - [ ] Review the full history for anything private (`gitleaks` runs in CI, plus a manual read).
 - [x] Add a `release` Claude skill once the release workflow exists (packaging task).
