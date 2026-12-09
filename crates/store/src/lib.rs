@@ -6,4 +6,5 @@
 pub mod fs;
 pub mod import;
 pub mod keychain;
+pub mod keymap;
 pub mod profiles;

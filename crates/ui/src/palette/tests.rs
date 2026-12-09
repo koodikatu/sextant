@@ -1,0 +1,451 @@
+use std::fs;
+
+use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
+use gpui_kit::{AnyWindowHandle, TestAppContext};
+
+use super::*;
+use crate::keymap::{self, KeymapProblem, POLL_INTERVAL};
+use crate::workspace::{Area, Workspace};
+
+fn candidates(labels: &[(&'static str, &'static str)]) -> Vec<Candidate> {
+    labels
+        .iter()
+        .map(|(name, label)| Candidate::new(name, *label))
+        .collect()
+}
+
+fn ranked_names(candidates: &[Candidate], query: &str, recent: &[&str]) -> Vec<&'static str> {
+    rank(candidates, query, recent)
+        .iter()
+        .map(|ranked| candidates[ranked.index()].name)
+        .collect()
+}
+
+const COMMANDS: &[(&str, &str)] = &[
+    ("a::ToggleSidebar", "Show or hide the sidebar"),
+    ("a::FocusSidebar", "Focus the sidebar"),
+    ("a::CloseTab", "Close tab"),
+    ("a::CloseWindow", "Close window"),
+    ("a::NextTab", "Next tab"),
+];
+
+#[test]
+fn an_empty_query_lists_recent_commands_first_then_the_rest_by_label() {
+    let candidates = candidates(COMMANDS);
+    assert_eq!(
+        ranked_names(&candidates, "", &[]),
+        [
+            "a::CloseTab",
+            "a::CloseWindow",
+            "a::FocusSidebar",
+            "a::NextTab",
+            "a::ToggleSidebar"
+        ]
+    );
+    assert_eq!(
+        ranked_names(
+            &candidates,
+            "  ",
+            &["a::NextTab", "a::FocusSidebar", "a::Gone"]
+        ),
+        [
+            "a::NextTab",
+            "a::FocusSidebar",
+            "a::CloseTab",
+            "a::CloseWindow",
+            "a::ToggleSidebar"
+        ]
+    );
+}
+
+#[test]
+fn a_query_keeps_only_matches_best_first() {
+    let candidates = candidates(COMMANDS);
+    assert_eq!(
+        ranked_names(&candidates, "side", &[]),
+        ["a::FocusSidebar", "a::ToggleSidebar"]
+    );
+    assert_eq!(
+        ranked_names(&candidates, "ct", &[]),
+        ["a::CloseTab", "a::FocusSidebar"]
+    );
+    assert_eq!(
+        ranked_names(&candidates, "clo", &[]),
+        ["a::CloseTab", "a::CloseWindow"]
+    );
+    assert!(ranked_names(&candidates, "zzz", &[]).is_empty());
+
+    let ranked = rank(&candidates, "nt", &[]);
+    assert_eq!(candidates[ranked[0].index()].name, "a::NextTab");
+    assert_eq!(ranked[0].highlights(), [0..1, 5..6]);
+}
+
+#[test]
+fn recent_use_breaks_near_ties_but_not_clear_wins() {
+    let candidates = candidates(COMMANDS);
+    // The two "Close" commands match "clo" equally well: the recent one leads.
+    assert_eq!(
+        ranked_names(&candidates, "clo", &["a::CloseWindow"]),
+        ["a::CloseWindow", "a::CloseTab"]
+    );
+    // "ct" is a clear match for "Close tab" only; recent use doesn't change that.
+    assert_eq!(
+        ranked_names(&candidates, "clt", &["a::CloseWindow"]),
+        ["a::CloseTab"]
+    );
+    // A recent command far down the list gets no bonus.
+    let old: Vec<&str> = std::iter::repeat_n("a::Other", RECENT_LIMIT)
+        .chain(["a::CloseWindow"])
+        .collect();
+    assert_eq!(
+        ranked_names(&candidates, "clo", &old),
+        ["a::CloseTab", "a::CloseWindow"]
+    );
+}
+
+#[gpui_kit::test]
+fn recent_commands_are_remembered_most_recent_first(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        assert!(recent(cx).is_empty());
+        remember("a::One", cx);
+        remember("a::Two", cx);
+        remember("a::One", cx);
+        assert_eq!(recent(cx), ["a::One", "a::Two"]);
+        for _ in 0..RECENT_LIMIT {
+            remember("a::Three", cx);
+            remember("a::Four", cx);
+        }
+        assert_eq!(recent(cx).len(), 4);
+    });
+}
+
+// UI tests: the palette in the main window.
+
+struct Harness {
+    window: AnyWindowHandle,
+    workspace: Entity<Workspace>,
+}
+
+impl Harness {
+    async fn open(cx: &mut TestAppContext) -> Self {
+        cx.update(crate::init);
+        let (window, workspace) = cx.update(crate::open_main_window).await.unwrap();
+        let harness = Self { window, workspace };
+        harness.render(cx);
+        harness
+    }
+
+    fn render(&self, cx: &mut TestAppContext) {
+        cx.run_until_parked();
+        cx.update_window(self.window, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+        cx.run_until_parked();
+        cx.update_window(self.window, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+    }
+
+    fn press(&self, cx: &mut TestAppContext, keys: &str) {
+        cx.simulate_keystrokes(self.window, keys);
+        self.render(cx);
+    }
+
+    fn type_text(&self, cx: &mut TestAppContext, text: &str) {
+        cx.simulate_input(self.window, text);
+        self.render(cx);
+    }
+
+    /// Opens the palette with its shortcut and returns it.
+    fn open_palette(&self, cx: &mut TestAppContext) -> Entity<CommandPalette> {
+        self.press(cx, "secondary-shift-p");
+        self.palette(cx).expect("the palette opened")
+    }
+
+    /// The open palette, if any.
+    fn palette(&self, cx: &mut TestAppContext) -> Option<Entity<CommandPalette>> {
+        let workspace = self.workspace.clone();
+        cx.update_window(self.window, |_, window, cx| {
+            if !window.has_active_dialog(cx) {
+                return None;
+            }
+            workspace.read(cx).command_palette()
+        })
+        .unwrap()
+    }
+
+    fn focused(&self, cx: &mut TestAppContext) -> Option<Area> {
+        let workspace = self.workspace.clone();
+        cx.update_window(self.window, |_, window, cx| {
+            workspace.read(cx).focused_area(window, cx)
+        })
+        .unwrap()
+    }
+
+    fn is_visible(&self, cx: &mut TestAppContext, area: Area) -> bool {
+        self.workspace
+            .read_with(cx, |workspace, _| workspace.is_visible(area))
+    }
+
+    /// The accessible labels in the window.
+    fn labels(&self, cx: &mut TestAppContext) -> Vec<String> {
+        cx.update_window(self.window, |_, window, _| {
+            window
+                .elements()
+                .into_iter()
+                .filter_map(|element| element.label().map(String::from))
+                .collect()
+        })
+        .unwrap()
+    }
+}
+
+#[gpui_kit::test]
+async fn both_shortcuts_open_the_palette_with_focus_in_the_search_field(cx: &mut TestAppContext) {
+    let ws = Harness::open(cx).await;
+    for shortcut in ["secondary-shift-p", "secondary-k"] {
+        ws.press(cx, shortcut);
+        let palette = ws.palette(cx).expect("the palette opened");
+        let query_focused = cx
+            .update_window(ws.window, |_, window, cx| {
+                palette.read(cx).state.focus_handle(cx).is_focused(window)
+            })
+            .unwrap();
+        assert!(query_focused, "{shortcut}: typing goes to the search field");
+        ws.press(cx, "escape");
+        assert!(ws.palette(cx).is_none(), "{shortcut}: escape closes it");
+        assert_eq!(ws.focused(cx), Some(Area::Editor), "focus came back");
+    }
+}
+
+#[gpui_kit::test]
+async fn every_command_that_applies_is_listed_with_its_shortcut(cx: &mut TestAppContext) {
+    let ws = Harness::open(cx).await;
+    let palette = ws.open_palette(cx);
+
+    let listed: Vec<&str> = palette.read_with(cx, |palette, _| palette.names());
+    let expected: Vec<&str> = cx.update(|cx| {
+        crate::commands::commands(cx)
+            .iter()
+            .map(|command| command.name())
+            // Not handled yet: nothing would happen. The palette doesn't list itself, and the
+            // keymap file can only be opened once the app watches one.
+            .filter(|name| {
+                !matches!(
+                    *name,
+                    "workspace::NewConnection"
+                        | "workspace::OpenCommandPalette"
+                        | "sextant::OpenKeymapFile"
+                )
+            })
+            .collect()
+    });
+    let mut sorted = listed.clone();
+    sorted.sort_unstable();
+    let mut expected_sorted = expected.clone();
+    expected_sorted.sort_unstable();
+    assert_eq!(sorted, expected_sorted);
+
+    // Labels come from the catalog and are listed alphabetically before anything is run.
+    let labels = palette.read_with(cx, |palette, _| palette.labels());
+    assert_eq!(labels.first().map(AsRef::as_ref), Some("Close tab"));
+    let mut sorted_labels = labels.clone();
+    sorted_labels.sort_by_key(|label| label.to_lowercase());
+    assert_eq!(labels, sorted_labels);
+
+    // Each row is named after its command. The list is virtualized: the first rows are drawn.
+    let shown = ws.labels(cx);
+    for label in &labels[..5] {
+        assert!(shown.iter().any(|shown| shown == label.as_ref()), "{label}");
+    }
+    // A row shows the shortcut that runs its command where focus was.
+    ws.type_text(cx, "hide the side");
+    let shown = ws.labels(cx);
+    assert!(
+        shown
+            .iter()
+            .any(|label| label == "Show or hide the sidebar")
+    );
+    let modifier = if cfg!(target_os = "macos") {
+        "⌘"
+    } else {
+        "Ctrl"
+    };
+    assert!(
+        shown
+            .iter()
+            .any(|label| label.contains(modifier) && label.contains('B')),
+        "the sidebar shortcut is shown: {shown:?}"
+    );
+}
+
+#[gpui_kit::test]
+async fn typing_filters_and_enter_runs_the_best_match_where_focus_was(cx: &mut TestAppContext) {
+    let ws = Harness::open(cx).await;
+    ws.press(cx, "secondary-1");
+    assert_eq!(ws.focused(cx), Some(Area::Sidebar));
+
+    let palette = ws.open_palette(cx);
+    ws.type_text(cx, "hide side");
+    assert_eq!(
+        palette.read_with(cx, |palette, _| (
+            palette.query().to_string(),
+            palette.labels()
+        )),
+        (
+            "hide side".to_owned(),
+            vec!["Show or hide the sidebar".into()]
+        )
+    );
+
+    ws.press(cx, "enter");
+    assert!(
+        ws.palette(cx).is_none(),
+        "running a command closes the palette"
+    );
+    // The action ran with focus back in the sidebar: hiding the focused sidebar moves focus
+    // to the editor, as its shortcut would.
+    assert!(!ws.is_visible(cx, Area::Sidebar));
+    assert_eq!(ws.focused(cx), Some(Area::Editor));
+}
+
+#[gpui_kit::test]
+async fn arrows_pick_a_command_and_recent_ones_come_first(cx: &mut TestAppContext) {
+    let ws = Harness::open(cx).await;
+    let palette = ws.open_palette(cx);
+    ws.type_text(cx, "focus");
+    let labels = palette.read_with(cx, |palette, _| palette.labels());
+    assert_eq!(labels.len(), 5, "{labels:?}");
+    let second = labels[1].clone();
+    ws.press(cx, "down");
+    ws.press(cx, "enter");
+    assert_eq!(
+        cx.update(|cx| recent(cx).to_vec()).len(),
+        1,
+        "{second} was remembered"
+    );
+
+    let palette = ws.open_palette(cx);
+    let labels = palette.read_with(cx, |palette, _| palette.labels());
+    assert_eq!(labels[0], second);
+}
+
+#[gpui_kit::test]
+async fn a_query_without_matches_shows_a_message(cx: &mut TestAppContext) {
+    let ws = Harness::open(cx).await;
+    let palette = ws.open_palette(cx);
+    ws.type_text(cx, "qqqq");
+    assert!(
+        palette
+            .read_with(cx, |palette, _| palette.labels())
+            .is_empty()
+    );
+    let message = cx
+        .update_window(ws.window, |_, window, _| {
+            window
+                .try_find("palette-no-match")
+                .and_then(|element| element.label().map(String::from))
+        })
+        .unwrap();
+    assert_eq!(message.as_deref(), Some("No matching commands"));
+    // Enter with nothing to run does nothing; escape clears the query, then closes.
+    ws.press(cx, "enter");
+    assert!(ws.palette(cx).is_some());
+    ws.press(cx, "escape");
+    assert_eq!(
+        palette.read_with(cx, |palette, _| palette.query().to_string()),
+        ""
+    );
+    ws.press(cx, "escape");
+    assert!(ws.palette(cx).is_none());
+}
+
+#[gpui_kit::test]
+async fn a_rebound_shortcut_shows_in_the_palette_and_works(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(sextant_store::keymap::KEYMAP_FILE);
+    let ws = Harness::open(cx).await;
+    cx.update(|cx| keymap::watch(path.clone(), cx));
+    ws.render(cx);
+
+    fs::write(
+        &path,
+        "[bindings]\n\"workspace::ToggleSidebar\" = \"alt-shift-s\"\n\"workspace::OpenCommandPalette\" = \"f1\"\n",
+    )
+    .unwrap();
+    cx.executor().advance_clock(POLL_INTERVAL);
+    ws.render(cx);
+    assert_eq!(
+        cx.update(|cx| keymap::problems(cx).to_vec()),
+        Vec::<KeymapProblem>::new()
+    );
+
+    // The old palette shortcut no longer opens it; the new one does.
+    ws.press(cx, "secondary-shift-p");
+    assert!(ws.palette(cx).is_none());
+    ws.press(cx, "f1");
+    let palette = ws.palette(cx).expect("f1 opens the palette");
+    ws.type_text(cx, "hide the side");
+    assert_eq!(
+        palette.read_with(cx, |palette, _| palette.labels()),
+        ["Show or hide the sidebar"]
+    );
+    let shown = ws.labels(cx);
+    let alt = if cfg!(target_os = "macos") {
+        "⌥"
+    } else {
+        "Alt"
+    };
+    assert!(
+        shown
+            .iter()
+            .any(|label| label.contains(alt) && label.contains('S')),
+        "the new shortcut is shown: {shown:?}"
+    );
+    ws.press(cx, "escape");
+    ws.press(cx, "escape");
+
+    ws.press(cx, "alt-shift-s");
+    assert!(!ws.is_visible(cx, Area::Sidebar));
+
+    // Watching a keymap file makes it possible to open it from the palette.
+    let palette = ws.open_palette_with(cx, "f1");
+    assert!(
+        palette
+            .read_with(cx, |palette, _| palette.names())
+            .contains(&"sextant::OpenKeymapFile")
+    );
+}
+
+impl Harness {
+    fn open_palette_with(&self, cx: &mut TestAppContext, keys: &str) -> Entity<CommandPalette> {
+        self.press(cx, keys);
+        self.palette(cx).expect("the palette opened")
+    }
+}
+
+#[gpui_kit::test]
+async fn nothing_opens_without_focus(cx: &mut TestAppContext) {
+    let ws = Harness::open(cx).await;
+    let opened = cx
+        .update_window(ws.window, |_, window, cx| {
+            window.blur(cx);
+            open(window, cx).is_some()
+        })
+        .unwrap();
+    assert!(!opened);
+}
+
+#[gpui_kit::test]
+fn every_action_in_the_app_is_a_registered_command(cx: &mut TestAppContext) {
+    cx.update(crate::init);
+    cx.update(|cx| {
+        let ours = ["sextant::", "workspace::"];
+        for name in cx.all_action_names() {
+            if ours.iter().any(|prefix| name.starts_with(prefix)) {
+                assert!(
+                    crate::commands::find(cx, name).is_some(),
+                    "{name} is not registered, so the palette can't list it"
+                );
+            }
+        }
+    });
+}
