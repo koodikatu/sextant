@@ -13,9 +13,9 @@ use gpui_kit::component::command::{Command, CommandItem, CommandState};
 use gpui_kit::component::select::{Select, SelectEvent, SelectState};
 use gpui_kit::component::{IndexPath, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
-    App, AppContext as _, Context, Entity, FocusHandle, Focusable, IntoElement, PromptButton,
-    PromptLevel, Render, Role, SharedString, Subscription, Task, TestSupportExt as _, WeakEntity,
-    Window, div, prelude::*, relative,
+    AnyElement, App, AppContext as _, Context, Entity, FocusHandle, Focusable, IntoElement,
+    PromptButton, PromptLevel, Render, RenderOnce, Role, SharedString, Subscription, Task,
+    TestSupportExt as _, WeakEntity, Window, div, prelude::*, relative,
 };
 use sextant_core::connection::ProfileId;
 use sextant_store::queries::{HistoryEntry, HistoryFilter, HistoryPage, Status};
@@ -100,8 +100,13 @@ pub struct QueryHistoryView {
     status_select: Entity<SelectState<Vec<SharedString>>>,
     period_select: Entity<SelectState<Vec<SharedString>>>,
     page: HistoryPage,
-    /// The row selected in the list.
+    /// The row selected in the list: the entry the actions use, and the row the list
+    /// highlights.
     selected: Option<usize>,
+    /// Whether the entries were replaced since the list's highlight was last set to
+    /// [`Self::selected`]. The list keeps its highlight on a row number, so it can point at
+    /// another entry until then.
+    highlight_outdated: bool,
     /// Tells the answer to the latest search apart from older ones.
     generation: u64,
     /// Whether a search is under way.
@@ -185,6 +190,7 @@ impl QueryHistoryView {
             period_select,
             page: HistoryPage::default(),
             selected: None,
+            highlight_outdated: false,
             generation: 0,
             searching: false,
             revision: 0,
@@ -307,6 +313,7 @@ impl QueryHistoryView {
                 this.selected = selected
                     .and_then(|id| this.page.entries.iter().position(|entry| entry.id == id))
                     .or((!this.page.entries.is_empty()).then_some(0));
+                this.highlight_outdated = true;
                 cx.notify();
             })
             .ok();
@@ -419,7 +426,7 @@ impl QueryHistoryView {
             )
     }
 
-    fn render_list(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn render_list(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let items: Vec<CommandItem> = self
             .page
             .entries
@@ -446,7 +453,7 @@ impl QueryHistoryView {
             LibraryState::Unavailable(reason) => Some(reason.clone()),
             _ => None,
         };
-        Command::new(&self.list)
+        let list = Command::new(&self.list)
             .bordered(false)
             .filterable(false)
             .size_full()
@@ -488,7 +495,17 @@ impl QueryHistoryView {
                         this.place_selected(Destination::Editor, window, cx);
                     })
                     .ok();
-            })
+            });
+        // The list takes its new rows when it is rendered, and keeps its highlight on the row
+        // number it had: render it first, then highlight the selected entry's row.
+        let list = RenderOnce::render(list, window, cx).into_any_element();
+        if std::mem::take(&mut self.highlight_outdated) {
+            let row = self.selected.map(IndexPath::new);
+            self.list.update(cx, |list, cx| {
+                list.set_selected_index(row, window, cx);
+            });
+        }
+        list
     }
 
     fn render_details(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -666,7 +683,7 @@ impl TabItem for QueryHistoryView {
 }
 
 impl Render for QueryHistoryView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = *cx.tokens();
         let status = if self.page.more {
             t!(cx, "history-more", count = self.page.entries.len())
@@ -701,7 +718,7 @@ impl Render for QueryHistoryView {
                             .border(scale::SIZE_BORDER)
                             .border_color(tokens.border_subtle)
                             .rounded(scale::RADIUS_MD)
-                            .child(self.render_list(cx)),
+                            .child(self.render_list(window, cx)),
                     )
                     .child(self.render_details(cx)),
             )
