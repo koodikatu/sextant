@@ -12,8 +12,15 @@ fn column(name: &str, data_type: &str) -> ColumnDef {
     ColumnDef {
         name: name.into(),
         data_type: data_type.into(),
+        local: true,
         not_null: false,
         not_null_name: None,
+        not_null_local: false,
+        parent_not_null: false,
+        parent_default: false,
+        parent_generated_same: false,
+        parent_generated_differs: false,
+        fdw_options: String::new(),
         default: None,
         default_is_separate: false,
         generated: String::new(),
@@ -28,6 +35,8 @@ fn constraint(name: &str, kind: char, definition: &str) -> ConstraintDef {
         kind,
         definition: definition.into(),
         validated: true,
+        local: true,
+        has_parent: false,
         comment: None,
     }
 }
@@ -55,6 +64,7 @@ fn sequence(name: &str, data_type: &str) -> SequenceDef {
 
 fn relation(name: &str, kind: RelationKind) -> Relation {
     Relation {
+        major: 18,
         schema: "shop".into(),
         name: name.into(),
         kind,
@@ -147,16 +157,28 @@ fn orders() -> Relation {
                 name: "orders_total_idx".into(),
                 definition: "CREATE INDEX orders_total_idx ON shop.orders USING btree (total)"
                     .into(),
+                of_constraint: false,
+                parent: None,
                 comment: Some("For reports".into()),
             },
             IndexDef {
                 name: "orders_half_idx".into(),
                 definition: "CREATE INDEX orders_half_idx ON shop.orders USING btree (half)".into(),
+                of_constraint: false,
+                parent: None,
+                comment: None,
+            },
+            IndexDef {
+                name: "orders_pkey".into(),
+                definition: "CREATE UNIQUE INDEX orders_pkey ON shop.orders USING btree (id)"
+                    .into(),
+                of_constraint: true,
+                parent: None,
                 comment: None,
             },
         ],
         sequences: vec![sequence_id, sequence_number],
-        ..relation("orders", RelationKind::Table { unlogged: false })
+        ..relation("orders", RelationKind::Table(TableDef::default()))
     }
 }
 
@@ -167,7 +189,13 @@ fn a_table_comes_out_as_pg_dump_writes_it() {
 
 #[test]
 fn an_unlogged_table_without_columns() {
-    let relation = relation("Empty", RelationKind::Table { unlogged: true });
+    let relation = relation(
+        "Empty",
+        RelationKind::Table(TableDef {
+            unlogged: true,
+            ..TableDef::default()
+        }),
+    );
     assert_eq!(
         render(&relation, &keywords()),
         "CREATE UNLOGGED TABLE shop.\"Empty\" (\n);\n"
@@ -203,6 +231,8 @@ fn a_materialized_view_is_created_without_data_before_its_indexes() {
     view.indexes = vec![IndexDef {
         name: "totals_idx".into(),
         definition: "CREATE INDEX totals_idx ON shop.totals USING btree (one)".into(),
+        of_constraint: false,
+        parent: None,
         comment: None,
     }];
     insta::assert_snapshot!(render(&view, &keywords()));
@@ -222,6 +252,422 @@ fn a_sequence_alone_leaves_out_its_owner() {
     let mut relation = relation("counter", RelationKind::Sequence);
     relation.sequences = vec![counter];
     insta::assert_snapshot!(render(&relation, &keywords()));
+}
+
+fn table_kind(def: TableDef) -> RelationKind {
+    RelationKind::Table(def)
+}
+
+fn index(name: &str, definition: &str) -> IndexDef {
+    IndexDef {
+        name: name.into(),
+        definition: definition.into(),
+        of_constraint: false,
+        parent: None,
+        comment: None,
+    }
+}
+
+/// A partitioned table with a key, an identity column, keys, indexes and a foreign key.
+fn events() -> Relation {
+    let mut id = column("id", "bigint");
+    id.not_null = true;
+    let mut at = column("at", "date");
+    at.not_null = true;
+    let mut kind = column("kind", "text");
+    kind.default = Some("'misc'::text".into());
+    let mut sequence_id = sequence("events_id_seq", "bigint");
+    sequence_id.owner = Some(SequenceOwnerDef {
+        table_schema: "shop".into(),
+        table: "events".into(),
+        column: "id".into(),
+        identity: Some(Identity::Always),
+    });
+    let mut not_valid = constraint(
+        "events_kind_check",
+        'c',
+        "CHECK ((kind <> ''::text)) NOT VALID",
+    );
+    not_valid.validated = false;
+    let mut pkey_index = index(
+        "events_pkey",
+        "CREATE UNIQUE INDEX events_pkey ON ONLY shop.events USING btree (id, at)",
+    );
+    pkey_index.of_constraint = true;
+    Relation {
+        comment: Some("Partitioned by day".into()),
+        columns: vec![id, at, kind, column("customer_id", "integer")],
+        constraints: vec![
+            constraint(
+                "events_customer_id_fkey",
+                'f',
+                "FOREIGN KEY (customer_id) REFERENCES shop.customers(id)",
+            ),
+            constraint("events_pkey", 'p', "PRIMARY KEY (id, at)"),
+            constraint("events_id_check", 'c', "CHECK ((id > 0))"),
+            not_valid,
+        ],
+        indexes: vec![
+            index(
+                "events_kind_idx",
+                "CREATE INDEX events_kind_idx ON ONLY shop.events USING btree (kind)",
+            ),
+            pkey_index,
+        ],
+        sequences: vec![sequence_id],
+        ..relation(
+            "events",
+            table_kind(TableDef {
+                storage: TableStorage::Partitioned {
+                    key: "RANGE (at)".into(),
+                },
+                ..TableDef::default()
+            }),
+        )
+    }
+}
+
+#[test]
+fn a_partitioned_table_names_its_key_and_its_foreign_keys_reach_its_partitions() {
+    insta::assert_snapshot!(render(&events(), &keywords()));
+}
+
+#[test]
+fn a_partitioned_table_is_unlogged_only_before_postgresql_18() {
+    let mut events = events();
+    if let RelationKind::Table(def) = &mut events.kind {
+        def.unlogged = true;
+    }
+    events.major = 17;
+    assert!(render(&events, &keywords()).starts_with("CREATE UNLOGGED TABLE shop.events ("));
+    events.major = 18;
+    assert!(render(&events, &keywords()).starts_with("CREATE TABLE shop.events ("));
+}
+
+/// A partition that was attached: it has every column and check of its parent, its keys and
+/// indexes are attached to the parent's, and its parent's foreign key is not its own.
+fn events_2025() -> Relation {
+    let mut id = column("id", "bigint");
+    id.not_null = true;
+    id.not_null_name = Some("events_id_not_null".into());
+    id.local = false;
+    id.parent_not_null = true;
+    let mut at = column("at", "date");
+    at.not_null = true;
+    at.parent_not_null = true;
+    // The parent's default was not taken over.
+    let mut kind = column("kind", "text");
+    kind.parent_default = true;
+    kind.comment = Some("What happened".into());
+    let mut inherited_check = constraint("events_id_check", 'c', "CHECK ((id > 0))");
+    inherited_check.local = false;
+    inherited_check.comment = Some("Commented on the parent".into());
+    let mut inherited_not_valid = constraint(
+        "events_kind_check",
+        'c',
+        "CHECK ((kind <> ''::text)) NOT VALID",
+    );
+    inherited_not_valid.local = false;
+    inherited_not_valid.validated = false;
+    let mut own_check = constraint(
+        "events_2025_kind_check",
+        'c',
+        "CHECK ((kind <> 'old'::text))",
+    );
+    own_check.comment = Some("Not old".into());
+    let mut pkey = constraint("events_2025_pkey", 'p', "PRIMARY KEY (id, at)");
+    pkey.local = false;
+    pkey.has_parent = true;
+    let mut inherited_fkey = constraint(
+        "events_customer_id_fkey",
+        'f',
+        "FOREIGN KEY (customer_id) REFERENCES shop.customers(id)",
+    );
+    inherited_fkey.local = false;
+    inherited_fkey.has_parent = true;
+    let mut by_kind = index(
+        "events_2025_by_kind",
+        "CREATE INDEX events_2025_by_kind ON shop.events_2025 USING btree (kind)",
+    );
+    by_kind.parent = Some(("shop".into(), "events_kind_idx".into()));
+    let mut pkey_index = index(
+        "events_2025_pkey",
+        "CREATE UNIQUE INDEX events_2025_pkey ON shop.events_2025 USING btree (id, at)",
+    );
+    pkey_index.of_constraint = true;
+    pkey_index.parent = Some(("shop".into(), "events_pkey".into()));
+    Relation {
+        comment: Some("Last year".into()),
+        columns: vec![id, at, kind],
+        constraints: vec![
+            inherited_fkey,
+            pkey,
+            inherited_check,
+            inherited_not_valid,
+            own_check,
+        ],
+        indexes: vec![
+            pkey_index,
+            by_kind,
+            index(
+                "events_2025_at_idx",
+                "CREATE INDEX events_2025_at_idx ON shop.events_2025 USING btree (at)",
+            ),
+        ],
+        ..relation(
+            "events_2025",
+            table_kind(TableDef {
+                partition_of: Some(PartitionOf {
+                    schema: "shop".into(),
+                    name: "events".into(),
+                    bound: "FOR VALUES FROM ('2025-01-01') TO ('2026-01-01')".into(),
+                }),
+                ..TableDef::default()
+            }),
+        )
+    }
+}
+
+#[test]
+fn a_partition_is_created_on_its_own_and_attached() {
+    insta::assert_snapshot!(render(&events_2025(), &keywords()));
+}
+
+/// A foreign table with options, column options, a default, a check and a check not yet
+/// validated.
+fn supplier_stock() -> Relation {
+    let mut sku = column("sku", "text");
+    sku.not_null = true;
+    sku.default = Some("'none'::text".into());
+    sku.fdw_options = "\"Odd\" 'it''s',\n    column_name 'SKU'".into();
+    sku.comment = Some("Their code".into());
+    let mut note = column("note", "text");
+    note.collation = Some(("pg_catalog".into(), "C".into()));
+    note.fdw_options = "column_name 'remarks'".into();
+    let mut not_valid = constraint(
+        "supplier_stock_sku_check",
+        'c',
+        "CHECK ((sku <> ''::text)) NOT VALID",
+    );
+    not_valid.validated = false;
+    Relation {
+        comment: Some("At the supplier".into()),
+        columns: vec![sku, column("quantity", "integer"), note],
+        constraints: vec![
+            constraint(
+                "supplier_stock_quantity_check",
+                'c',
+                "CHECK ((quantity >= 0))",
+            ),
+            not_valid,
+        ],
+        ..relation(
+            "supplier_stock",
+            table_kind(TableDef {
+                storage: TableStorage::Foreign {
+                    server: "Shop Server".into(),
+                    options: "schema_name 'remote',\n    table_name 'stock'".into(),
+                },
+                ..TableDef::default()
+            }),
+        )
+    }
+}
+
+#[test]
+fn a_foreign_table_names_its_server_and_options() {
+    insta::assert_snapshot!(render(&supplier_stock(), &keywords()));
+}
+
+#[test]
+fn foreign_column_options_apply_to_the_table_only_from_postgresql_17() {
+    let mut stock = supplier_stock();
+    stock.major = 16;
+    let sql = render(&stock, &keywords());
+    assert!(sql.contains("\nALTER FOREIGN TABLE shop.supplier_stock ALTER COLUMN sku OPTIONS"));
+    stock.major = 17;
+    let sql = render(&stock, &keywords());
+    assert!(sql.contains("\nALTER FOREIGN TABLE ONLY shop.supplier_stock ALTER COLUMN sku"));
+}
+
+#[test]
+fn a_foreign_table_without_columns_or_options() {
+    let relation = relation(
+        "plain",
+        table_kind(TableDef {
+            storage: TableStorage::Foreign {
+                server: "shop_server".into(),
+                options: String::new(),
+            },
+            ..TableDef::default()
+        }),
+    );
+    assert_eq!(
+        render(&relation, &keywords()),
+        "CREATE FOREIGN TABLE shop.plain (\n)\nSERVER shop_server;\n"
+    );
+}
+
+/// A table that inherits from two parents: it writes only the columns and checks it defines
+/// itself, sets the defaults of the others separately and leaves out what it inherits.
+fn child(major: u32) -> Relation {
+    // Merged with the parent's column: written, with the child's default and `NOT NULL`.
+    let mut id = column("id", "integer");
+    id.not_null = true;
+    id.not_null_local = major >= 18;
+    id.parent_not_null = true;
+    // Only inherited, with a default of the child's own.
+    let mut label = column("label", "text");
+    label.local = false;
+    label.default = Some("'other'::text".into());
+    // Only inherited, generated as in the parent: nothing to write.
+    let mut total = column("total", "numeric");
+    total.local = false;
+    total.default = Some("((id * 2))::numeric".into());
+    total.generated = "s".into();
+    total.parent_generated_same = true;
+    // Only inherited, without the default the parent has.
+    let mut note = column("note", "text");
+    note.local = false;
+    note.parent_default = true;
+    note.comment = Some("Inherited".into());
+    // Only inherited, with a `NOT NULL` of the child's own.
+    let mut code = column("code", "text");
+    code.local = false;
+    code.not_null = true;
+    code.not_null_local = major >= 18;
+    let mut inherited_check = constraint("base_id_check", 'c', "CHECK ((id > 0))");
+    inherited_check.local = false;
+    Relation {
+        major,
+        comment: Some("Inherits".into()),
+        columns: vec![id, label, total, note, code, column("extra", "integer")],
+        constraints: vec![
+            inherited_check,
+            constraint("child_extra_check", 'c', "CHECK ((extra > 0))"),
+        ],
+        ..relation(
+            "child",
+            table_kind(TableDef {
+                inherits: vec![
+                    ("shop".into(), "base".into()),
+                    ("other".into(), "Extra".into()),
+                ],
+                ..TableDef::default()
+            }),
+        )
+    }
+}
+
+#[test]
+fn an_inheriting_table_leaves_out_what_it_inherits() {
+    insta::assert_snapshot!("inheriting_table_18", render(&child(18), &keywords()));
+    insta::assert_snapshot!("inheriting_table_17", render(&child(17), &keywords()));
+}
+
+#[test]
+fn a_typed_table_writes_only_the_options_of_its_columns() {
+    let mut street = column("street", "text");
+    street.not_null = true;
+    street.default = Some("'main'::text".into());
+    let mut city = column("city", "text");
+    city.comment = Some("Town".into());
+    let mut zip = column("zip", "integer");
+    zip.not_null = true;
+    let typed = |columns: Vec<ColumnDef>, constraints: Vec<ConstraintDef>| Relation {
+        columns,
+        constraints,
+        ..relation(
+            "addresses",
+            table_kind(TableDef {
+                of_type: Some("shop.address_type".into()),
+                ..TableDef::default()
+            }),
+        )
+    };
+    insta::assert_snapshot!(render(
+        &typed(
+            vec![street, city.clone(), zip],
+            vec![
+                constraint("addresses_pkey", 'p', "PRIMARY KEY (zip)"),
+                constraint("addresses_city_check", 'c', "CHECK ((city <> ''::text))"),
+            ],
+        ),
+        &keywords()
+    ));
+    // Nothing but the type: no column list at all.
+    assert_eq!(
+        render(
+            &typed(vec![column("street", "text")], Vec::new()),
+            &keywords()
+        ),
+        "CREATE TABLE shop.addresses OF shop.address_type;\n"
+    );
+    // Only a check: the list holds it alone.
+    assert_eq!(
+        render(
+            &typed(
+                vec![column("city", "text")],
+                vec![constraint(
+                    "addresses_city_check",
+                    'c',
+                    "CHECK ((city <> ''::text))"
+                )],
+            ),
+            &keywords()
+        ),
+        "CREATE TABLE shop.addresses OF shop.address_type (\n    \
+         CONSTRAINT addresses_city_check CHECK ((city <> ''::text))\n);\n"
+    );
+}
+
+#[test]
+fn inherited_generation_expressions_are_left_out_as_each_version_decides() {
+    let def = TableDef::default();
+    let mut total = column("total", "numeric");
+    total.default = Some("((id * 3))::numeric".into());
+    total.generated = "s".into();
+    // One parent has the same expression and another a different one.
+    total.parent_generated_same = true;
+    total.parent_generated_differs = true;
+    assert_eq!(ColumnPlan::new(&total, &def, 15).default, None);
+    assert_eq!(
+        ColumnPlan::new(&total, &def, 16).default,
+        Some("((id * 3))::numeric")
+    );
+    // A parent's different expression is enough before PostgreSQL 16.
+    total.parent_generated_same = false;
+    assert_eq!(ColumnPlan::new(&total, &def, 15).default, None);
+    assert!(ColumnPlan::new(&total, &def, 16).default.is_some());
+    // Only the same expression: inherited in every version, but a partition writes it.
+    total.parent_generated_same = true;
+    total.parent_generated_differs = false;
+    assert_eq!(ColumnPlan::new(&total, &def, 18).default, None);
+    let partition = TableDef {
+        partition_of: Some(PartitionOf {
+            schema: "shop".into(),
+            name: "measures".into(),
+            bound: "DEFAULT".into(),
+        }),
+        ..TableDef::default()
+    };
+    assert!(ColumnPlan::new(&total, &partition, 18).default.is_some());
+}
+
+#[test]
+fn an_inherited_not_null_is_left_to_the_parent() {
+    let def = TableDef::default();
+    let mut id = column("id", "integer");
+    id.not_null = true;
+    id.parent_not_null = true;
+    assert!(!ColumnPlan::new(&id, &def, 17).not_null);
+    // From PostgreSQL 18, a constraint the child defines too is its own.
+    id.not_null_local = true;
+    assert!(ColumnPlan::new(&id, &def, 18).not_null);
+    // Without a parent's, it is the child's in every version.
+    id.not_null_local = false;
+    id.parent_not_null = false;
+    assert!(ColumnPlan::new(&id, &def, 15).not_null);
 }
 
 #[test]

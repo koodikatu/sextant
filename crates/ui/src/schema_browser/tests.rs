@@ -42,6 +42,8 @@ const PG_CLASS: Oid = Oid(1259);
 const NOTES: Oid = Oid(16_600);
 
 const ORDERS_DDL: &str = "CREATE TABLE shop.orders (\n    id integer NOT NULL\n);\n";
+const EVENTS_DDL: &str =
+    "CREATE TABLE shop.events (\n    at date NOT NULL\n)\nPARTITION BY RANGE (at);\n";
 
 fn database(oid: Oid, name: &str) -> Database {
     Database {
@@ -247,9 +249,11 @@ fn served() -> Served {
         }],
     );
     catalog.ddl.insert(ORDERS, Ddl::Sql(ORDERS_DDL.into()));
+    catalog.ddl.insert(PARTITIONED, Ddl::Sql(EVENTS_DDL.into()));
+    // As if the table had been replaced by another kind of relation since the list loaded.
     catalog
         .ddl
-        .insert(PARTITIONED, Ddl::Unsupported(Unsupported::PartitionedTable));
+        .insert(ITEMS, Ddl::Unsupported(Unsupported::OtherRelation));
     catalog
 }
 
@@ -885,17 +889,27 @@ async fn details_load_once_the_selection_rests(cx: &mut TestAppContext) {
         );
     }
 
-    // A partitioned table says its DDL isn't generated; a sequence loads only its DDL.
+    // A partitioned table shows its DDL, line by line.
     h.press(cx, "up up up");
     h.rest(cx);
     assert_eq!(h.selected(cx).as_deref(), Some("events, partitioned table"));
     let Some(DetailsState::Loaded(details)) = h.details(cx) else {
         panic!("details loaded");
     };
+    assert_eq!(details.ddl, Some(Ddl::Sql(EVENTS_DDL.into())));
+    assert!(h.has_label(cx, EVENTS_DDL));
+
+    // A relation whose DDL isn't generated says so.
+    h.select(cx, "order_items");
+    h.rest(cx);
+    let Some(DetailsState::Loaded(details)) = h.details(cx) else {
+        panic!("details loaded");
+    };
     assert_eq!(
         details.ddl,
-        Some(Ddl::Unsupported(Unsupported::PartitionedTable))
+        Some(Ddl::Unsupported(Unsupported::OtherRelation))
     );
+    assert!(h.has_label(cx, "DDL"));
 
     // Selecting a folder clears the details.
     h.select(cx, "Tables, 5");

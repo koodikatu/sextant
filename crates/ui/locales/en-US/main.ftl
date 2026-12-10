@@ -1322,11 +1322,6 @@ schema-constraint-check = check
 schema-constraint-exclusion = exclusion
 # A constraint added with NOT VALID, which existing rows may break.
 schema-constraint-not-validated = not validated
-schema-ddl-unsupported-partitioned = DDL for partitioned tables isn't generated yet.
-schema-ddl-unsupported-partition = DDL for partitions isn't generated yet.
-schema-ddl-unsupported-foreign = DDL for foreign tables isn't generated yet.
-schema-ddl-unsupported-inheriting = DDL for tables that inherit from another table isn't generated yet.
-schema-ddl-unsupported-typed = DDL for tables of a composite type isn't generated yet.
 schema-ddl-not-for-kind = DDL for this kind of object isn't generated yet.
 # The planner's estimate of a table's row count.
 schema-summary-rows = Estimated rows

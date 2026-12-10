@@ -9,8 +9,8 @@ use super::catalog::{Catalog, Query};
 use super::decode::LoadError;
 use super::{Args, fetch};
 use crate::ddl::{
-    ColumnDef, ConstraintDef, Ddl, IndexDef, Keywords, Relation, RelationKind, SequenceDef,
-    SequenceOwnerDef, Unsupported, render,
+    ColumnDef, ConstraintDef, Ddl, IndexDef, Keywords, PartitionOf, Relation, RelationKind,
+    SequenceDef, SequenceOwnerDef, TableDef, TableStorage, Unsupported, render,
 };
 
 /// The DDL of relation `oid`; `None` if it doesn't exist (any more).
@@ -24,12 +24,15 @@ pub(super) async fn load(
     let Some(row) = rows.first() else {
         return Ok(None);
     };
-    let kind = match supported_kind(row)? {
-        Ok(kind) => kind,
-        Err(unsupported) => return Ok(Some(Ddl::Unsupported(unsupported))),
+    let Some(kind) = relation_kind(row)? else {
+        return Ok(Some(Ddl::Unsupported(Unsupported::OtherRelation)));
     };
+    let major = catalog
+        .get()
+        .ok_or_else(|| LoadError::Unexpected("no server version".into()))?
+        .major();
     let keywords = keywords(&fetch(client, catalog, Query::Keywords, &Args::None).await?)?;
-    let is_table = matches!(kind, RelationKind::Table { .. });
+    let is_table = matches!(kind, RelationKind::Table(_));
     let columns = if matches!(kind, RelationKind::Sequence) {
         Vec::new()
     } else {
@@ -55,12 +58,13 @@ pub(super) async fn load(
         Vec::new()
     };
     let relation = Relation {
+        major,
         schema: row.try_get(0)?,
         name: row.try_get(1)?,
         kind,
-        options: row.try_get(7)?,
-        toast_options: row.try_get(8)?,
-        comment: row.try_get(11)?,
+        options: row.try_get(5)?,
+        toast_options: row.try_get(6)?,
+        comment: row.try_get(9)?,
         columns,
         constraints,
         indexes,
@@ -78,35 +82,72 @@ pub(super) fn keywords(rows: &[Row]) -> Result<Keywords, LoadError> {
     Ok(Keywords::new(words))
 }
 
-/// The kind of relation in a [`Query::DdlRelation`] row, or why its DDL isn't generated.
-fn supported_kind(row: &Row) -> Result<Result<RelationKind, Unsupported>, LoadError> {
+/// The kind of relation in a [`Query::DdlRelation`] row; `None` if its DDL isn't generated.
+fn relation_kind(row: &Row) -> Result<Option<RelationKind>, LoadError> {
     let relkind: String = row.try_get(2)?;
-    let persistence: String = row.try_get(3)?;
-    let is_partition: bool = row.try_get(4)?;
-    let inherits: bool = row.try_get(5)?;
-    let typed: bool = row.try_get(6)?;
     let definition = || -> Result<String, LoadError> {
-        row.try_get::<_, Option<String>>(10)?
+        row.try_get::<_, Option<String>>(8)?
             .ok_or_else(|| LoadError::Unexpected("view without a definition".into()))
     };
-    Ok(match relkind.as_str() {
-        "r" if is_partition => Err(Unsupported::Partition),
-        "r" if inherits => Err(Unsupported::InheritingTable),
-        "r" if typed => Err(Unsupported::TypedTable),
-        "r" => Ok(RelationKind::Table {
-            unlogged: persistence == "u",
-        }),
-        "p" => Err(Unsupported::PartitionedTable),
-        "f" => Err(Unsupported::ForeignTable),
-        "v" => Ok(RelationKind::View {
+    Ok(Some(match relkind.as_str() {
+        "r" | "p" | "f" => RelationKind::Table(table(row, &relkind)?),
+        "v" => RelationKind::View {
             definition: definition()?,
-            check_option: row.try_get(9)?,
-        }),
-        "m" => Ok(RelationKind::MaterializedView {
+            check_option: row.try_get(7)?,
+        },
+        "m" => RelationKind::MaterializedView {
             definition: definition()?,
-        }),
-        "S" => Ok(RelationKind::Sequence),
-        _ => Err(Unsupported::OtherRelation),
+        },
+        "S" => RelationKind::Sequence,
+        _ => return Ok(None),
+    }))
+}
+
+/// What a [`Query::DdlRelation`] row says about a table of `relkind` `r`, `p` or `f`.
+fn table(row: &Row, relkind: &str) -> Result<TableDef, LoadError> {
+    let persistence: String = row.try_get(3)?;
+    let is_partition: bool = row.try_get(4)?;
+    let parent_schemas: Vec<String> = row.try_get(13)?;
+    let parent_names: Vec<String> = row.try_get(14)?;
+    let mut parents: Vec<(String, String)> = parent_schemas.into_iter().zip(parent_names).collect();
+    let storage = match relkind {
+        "p" => TableStorage::Partitioned {
+            key: row
+                .try_get::<_, Option<String>>(11)?
+                .ok_or_else(|| LoadError::Unexpected("partitioned table without a key".into()))?,
+        },
+        "f" => TableStorage::Foreign {
+            server: row
+                .try_get::<_, Option<String>>(15)?
+                .ok_or_else(|| LoadError::Unexpected("foreign table without a server".into()))?,
+            options: row.try_get::<_, Option<String>>(16)?.unwrap_or_default(),
+        },
+        _ => TableStorage::Heap,
+    };
+    let partition_of = if is_partition {
+        let bound: Option<String> = row.try_get(12)?;
+        let parent = (parents.len() == 1).then(|| parents.pop()).flatten();
+        match (parent, bound) {
+            (Some((schema, name)), Some(bound)) => Some(PartitionOf {
+                schema,
+                name,
+                bound,
+            }),
+            _ => {
+                return Err(LoadError::Unexpected(
+                    "partition without one parent and a bound".into(),
+                ));
+            }
+        }
+    } else {
+        None
+    };
+    Ok(TableDef {
+        unlogged: persistence == "u",
+        storage,
+        of_type: row.try_get(10)?,
+        inherits: parents,
+        partition_of,
     })
 }
 
@@ -116,8 +157,15 @@ fn column(row: &Row) -> Result<ColumnDef, LoadError> {
     Ok(ColumnDef {
         name: row.try_get(0)?,
         data_type: row.try_get(1)?,
+        local: row.try_get(10)?,
         not_null: row.try_get(2)?,
         not_null_name: row.try_get(3)?,
+        not_null_local: row.try_get(11)?,
+        parent_not_null: row.try_get(12)?,
+        parent_default: row.try_get(13)?,
+        parent_generated_same: row.try_get(14)?,
+        parent_generated_differs: row.try_get(15)?,
+        fdw_options: row.try_get::<_, Option<String>>(16)?.unwrap_or_default(),
         default: row.try_get(4)?,
         default_is_separate: row.try_get(5)?,
         generated: row.try_get(6)?,
@@ -137,14 +185,20 @@ fn constraint(row: &Row) -> Result<ConstraintDef, LoadError> {
         kind,
         definition: row.try_get(2)?,
         validated: row.try_get(3)?,
+        local: row.try_get(5)?,
+        has_parent: row.try_get(6)?,
         comment: row.try_get(4)?,
     })
 }
 
 fn index(row: &Row) -> Result<IndexDef, LoadError> {
+    let parent_schema: Option<String> = row.try_get(4)?;
+    let parent_name: Option<String> = row.try_get(5)?;
     Ok(IndexDef {
         name: row.try_get(0)?,
         definition: row.try_get(1)?,
+        of_constraint: row.try_get(3)?,
+        parent: parent_schema.zip(parent_name),
         comment: row.try_get(2)?,
     })
 }

@@ -15,12 +15,35 @@ SELECT a.attname::text, format_type(a.atttypid, a.atttypmod), a.attnotnull,
            WHERE uses.classid = 'pg_attrdef'::regclass AND uses.objid = d.oid
              AND uses.refclassid = 'pg_class'::regclass),
        a.attgenerated::text, coll_ns.nspname::text, coll.collname::text,
-       col_description(a.attrelid, a.attnum)
+       col_description(a.attrelid, a.attnum),
+       a.attislocal, false,
+       coalesce(parent.not_null, false), coalesce(parent.has_default, false),
+       coalesce(parent.generated_same, false), coalesce(parent.generated_differs, false),
+       array_to_string(ARRAY(
+           SELECT quote_ident(option_name) || ' ' || quote_literal(option_value)
+           FROM pg_options_to_table(a.attfdwoptions)
+           ORDER BY option_name), E',\n    ')
 FROM pg_attribute a
 JOIN pg_type t ON t.oid = a.atttypid
 LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
 LEFT JOIN pg_collation coll ON coll.oid = a.attcollation AND a.attcollation <> t.typcollation
 LEFT JOIN pg_namespace coll_ns ON coll_ns.oid = coll.collnamespace
+LEFT JOIN LATERAL (
+    SELECT bool_or(pa.attnotnull) AS not_null,
+           bool_or(pd.oid IS NOT NULL AND pa.attgenerated = '') AS has_default,
+           bool_or(pa.attgenerated <> ''
+                   AND pg_get_expr(pd.adbin, pd.adrelid) = pg_get_expr(d.adbin, d.adrelid))
+               AS generated_same,
+           bool_or(pa.attgenerated <> ''
+                   AND (pd.oid IS NULL OR d.oid IS NULL
+                        OR pg_get_expr(pd.adbin, pd.adrelid)
+                           <> pg_get_expr(d.adbin, d.adrelid)))
+               AS generated_differs
+    FROM pg_inherits inh
+    JOIN pg_attribute pa
+      ON pa.attrelid = inh.inhparent AND pa.attname = a.attname AND NOT pa.attisdropped
+    LEFT JOIN pg_attrdef pd ON pd.adrelid = pa.attrelid AND pd.adnum = pa.attnum
+    WHERE inh.inhrelid = a.attrelid) parent ON true
 WHERE a.attrelid = $1
   AND a.attnum > 0
   AND NOT a.attisdropped
