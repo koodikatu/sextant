@@ -1476,27 +1476,12 @@ fn show_connection_failure(
     }
     let mut lines: Vec<SharedString> = failure.fix(profile, cx).into_iter().collect();
     lines.extend(failure.details(cx));
-    let label: SharedString = lines
-        .iter()
-        .map(SharedString::as_ref)
-        .collect::<Vec<_>>()
-        .join("\n")
-        .into();
-    let note = gpui_kit::component::notification::Notification::new()
-        .with_type(gpui_kit::component::notification::NotificationType::Error)
-        .title(failure.title(profile, cx))
-        .autohide(false)
-        .content(move |_, _, _| {
-            v_flex()
-                .id("connection-failure")
-                .role(Role::Group)
-                .aria_label(label.clone())
-                .test_support()
-                .gap(scale::SPACE_XS)
-                .text_sm()
-                .children(lines.iter().map(|line| div().child(line.clone())))
-                .into_any_element()
-        });
+    let note = crate::notice::with_lines(
+        gpui_kit::component::notification::NotificationType::Error,
+        failure.title(profile, cx),
+        "connection-failure",
+        lines,
+    );
     window.push_notification(note, cx);
 }
 

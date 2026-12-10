@@ -11,6 +11,7 @@ pub mod fonts;
 pub mod i18n;
 pub mod keymap;
 pub mod list_gutter;
+mod notice;
 pub mod palette;
 pub mod prompts;
 pub mod queries;

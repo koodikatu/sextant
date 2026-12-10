@@ -47,6 +47,8 @@ pub const SIZE_SCROLLBAR: Pixels = px(16.);
 
 /// Size of interface text.
 pub const TEXT_UI: Pixels = px(13.);
+/// Height of a line of text in a notification. Its icon is centered on the first line.
+pub const SIZE_NOTIFICATION_LINE: Pixels = px(18.);
 /// Size of SQL and data.
 pub const TEXT_MONO: Pixels = px(13.);
 /// Width of the focus outline around the focused area.

@@ -40,7 +40,7 @@ use gpui_kit::base::input::{
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Editor;
-use gpui_kit::component::notification::{Notification, NotificationType};
+use gpui_kit::component::notification::NotificationType;
 use gpui_kit::component::{Sizable as _, h_flex, v_flex};
 use gpui_kit::{
     App, AppContext as _, Context, Entity, FocusHandle, Focusable, Global, PathPromptOptions,
@@ -59,6 +59,7 @@ pub use script_link::ScriptLink;
 
 use crate::commands::{self, CommandSpec};
 use crate::connections::{self, connection_tags, marker_color};
+use crate::notice;
 use crate::schema_model::schema_model;
 use crate::settings;
 use crate::theme::{ActiveTokens as _, scale};
@@ -1012,11 +1013,8 @@ const ERROR_ID: &str = "sql-editor-error";
 
 /// Shows an error in `window` until the user dismisses it.
 fn show_error(title: SharedString, detail: SharedString, window: &mut Window, cx: &mut App) {
-    let note = Notification::new().with_type(NotificationType::Error);
-    window.push_notification(
-        crate::keymap::notice(note, title, ERROR_ID, vec![detail]),
-        cx,
-    );
+    let note = notice::with_lines(NotificationType::Error, title, ERROR_ID, vec![detail]);
+    window.push_notification(note, cx);
 }
 
 /// Opens a new, empty SQL editor in `workspace` and focuses it.

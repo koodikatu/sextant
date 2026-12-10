@@ -52,6 +52,7 @@ use super::{
     SelectRight, SelectRows, SelectToBottom, SelectToRowEnd, SelectToRowStart, SelectToTop,
     SelectUp, SetCellNull, SortByColumn, WidenColumn, viewer,
 };
+use crate::notice::notice;
 use crate::settings;
 use crate::theme::{ActiveTokens as _, scale};
 
@@ -794,12 +795,7 @@ impl ResultsPanel {
             None
         };
         if let Some(message) = refusal {
-            window.push_notification(
-                Notification::new()
-                    .with_type(NotificationType::Info)
-                    .message(message),
-                cx,
-            );
+            window.push_notification(notice(NotificationType::Info).message(message), cx);
             return None;
         }
         let info = self.export_info(cx)?;
@@ -867,13 +863,11 @@ impl ResultsPanel {
                 }
                 let Some(events) = rerun(Script::new(sql), cx) else {
                     window.push_notification(
-                        Notification::new()
-                            .with_type(NotificationType::Error)
-                            .message(crate::t!(
-                                cx,
-                                "results-export-failed",
-                                reason = error_text(&QueryError::ConnectionLost, cx).to_string()
-                            )),
+                        notice(NotificationType::Error).message(crate::t!(
+                            cx,
+                            "results-export-failed",
+                            reason = error_text(&QueryError::ConnectionLost, cx).to_string()
+                        )),
                         cx,
                     );
                     return false;
@@ -952,14 +946,14 @@ impl ResultsPanel {
         let note = match &end {
             ExportEnd::Done { rows } => {
                 let folder = run.path.clone();
-                Notification::new()
-                    .with_type(NotificationType::Success)
+                notice(NotificationType::Success)
                     .message(crate::t!(
                         cx,
                         "results-export-done",
                         rows = *rows,
                         file = file
                     ))
+                    .build()
                     .action(move |_, _, cx| {
                         let folder = folder.clone();
                         Button::new("results-export-show")
@@ -967,16 +961,16 @@ impl ResultsPanel {
                             .on_click(move |_, _, cx| cx.reveal_path(&folder))
                     })
             }
-            ExportEnd::Canceled => Notification::new()
-                .with_type(NotificationType::Info)
-                .message(crate::t!(cx, "results-export-canceled")),
-            ExportEnd::Failed(failure) => Notification::new()
-                .with_type(NotificationType::Error)
+            ExportEnd::Canceled => notice(NotificationType::Info)
+                .message(crate::t!(cx, "results-export-canceled"))
+                .build(),
+            ExportEnd::Failed(failure) => notice(NotificationType::Error)
                 .message(crate::t!(
                     cx,
                     "results-export-failed",
                     reason = export_failure_text(failure, cx).to_string()
-                )),
+                ))
+                .build(),
         };
         window.push_notification(note, cx);
         self.last_export = Some((run.path, end));
@@ -1583,12 +1577,7 @@ impl ResultsPanel {
                     cx.notify();
                 });
                 self.schedule_order(index, cx);
-                window.push_notification(
-                    Notification::new()
-                        .with_type(NotificationType::Success)
-                        .message(message),
-                    cx,
-                );
+                window.push_notification(notice(NotificationType::Success).message(message), cx);
             }
             Err(failure) => {
                 let row = failure

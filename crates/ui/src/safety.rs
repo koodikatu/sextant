@@ -17,12 +17,13 @@ use std::rc::Rc;
 
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::button::ButtonVariant;
-use gpui_kit::component::notification::{Notification, NotificationType};
+use gpui_kit::component::notification::NotificationType;
 use gpui_kit::{App, SharedString, Window};
 use sextant_core::connection::ConnectionProfile;
 use sextant_pg::sql::Script;
 use sextant_pg::sql::safety::{Danger, Found, lifts_read_only, script_dangers};
 
+use crate::notice::notice;
 use crate::{settings, t};
 
 /// What to do with a script before it runs.
@@ -103,12 +104,7 @@ pub fn guard_or_else(
                 name = profile.name.as_str(),
                 statement = statements.first().map_or(1, |index| index + 1)
             );
-            window.push_notification(
-                Notification::new()
-                    .with_type(NotificationType::Error)
-                    .message(message),
-                cx,
-            );
+            window.push_notification(notice(NotificationType::Error).message(message), cx);
             stopped(Stopped::Refused, window, cx);
         }
         Verdict::Confirm(found) => confirm(profile, &found, window, cx, run, stopped),

@@ -13,7 +13,7 @@
 use gpui_kit::component::button::ButtonVariant;
 use gpui_kit::component::list::{List, ListDelegate, ListEvent, ListItem, ListState};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu};
-use gpui_kit::component::notification::{Notification, NotificationType};
+use gpui_kit::component::notification::NotificationType;
 use gpui_kit::component::{
     Icon, IconName, IndexPath, Sizable as _, WindowExt as _, h_flex, v_flex,
 };
@@ -35,6 +35,7 @@ use super::{
     connection_tags, environment_name, marker, marker_color,
 };
 use crate::list_gutter;
+use crate::notice::notice;
 use crate::t;
 use crate::theme::{ActiveTokens as _, scale};
 
@@ -721,18 +722,8 @@ impl ConnectionList {
                         name = folder.name(),
                         count = moved
                     );
-                    let note = Notification::new()
-                        .with_type(NotificationType::Info)
-                        .content(move |_, _, _| {
-                            div()
-                                .id("connection-folder-deleted")
-                                .test_support()
-                                .role(Role::Status)
-                                .aria_label(message.clone())
-                                .text_sm()
-                                .child(message.clone())
-                                .into_any_element()
-                        });
+                    let note =
+                        notice(NotificationType::Info).status("connection-folder-deleted", message);
                     window.push_notification(note, cx);
                 }
                 Err(failure) => {

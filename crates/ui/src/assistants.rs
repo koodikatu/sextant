@@ -28,7 +28,7 @@ use std::time::Duration;
 use futures_channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use futures_util::StreamExt as _;
 use gpui_kit::component::WindowExt as _;
-use gpui_kit::component::notification::{Notification, NotificationType};
+use gpui_kit::component::notification::NotificationType;
 use gpui_kit::{
     AnyWindowHandle, App, AppContext as _, AsyncApp, Context, Entity, Global, SharedString,
     Subscription, Task, Window, actions,
@@ -38,6 +38,7 @@ use sextant_mcp::tools::ToolError;
 use sextant_store::queries::{SavedQuery, SavedQueryId};
 
 use crate::commands::{self, CommandSpec};
+use crate::notice::notice;
 use crate::queries::{self, AssistantRun};
 use crate::sql_editor::{self, SqlEditor};
 use crate::workspace::{self, Workspace};
@@ -472,12 +473,7 @@ fn close_deleted(
 
 /// Shows `message` briefly in `window`.
 fn notify(message: SharedString, window: &mut Window, cx: &mut App) {
-    window.push_notification(
-        Notification::new()
-            .with_type(NotificationType::Info)
-            .message(message),
-        cx,
-    );
+    window.push_notification(notice(NotificationType::Info).message(message), cx);
 }
 
 /// Turns access off, from the command palette, and says so.

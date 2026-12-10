@@ -1644,6 +1644,14 @@ command-prompt-next-answer = Question: move to the next answer
 command-prompt-previous-answer = Question: move to the previous answer
 command-prompt-cancel = Question: cancel
 
+## Notifications: the short messages in a corner of the window
+
+# Accessible names of the icon that shows what kind of notification it is.
+notification-level-info = Information
+notification-level-success = Success
+notification-level-warning = Warning
+notification-level-error = Error
+
 ## Product tour: a few steps, each pointing at one area of the window with its shortcuts. Each
 ## step has a short title and one or two sentences. The shortcuts follow as a list of commands.
 

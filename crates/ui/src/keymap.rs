@@ -18,20 +18,19 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
 
-use gpui_kit::component::notification::{Notification, NotificationType};
-use gpui_kit::component::{WindowExt as _, v_flex};
+use gpui_kit::component::WindowExt as _;
+use gpui_kit::component::notification::NotificationType;
 use gpui_kit::{
-    App, AppContext as _, Global, InteractiveElement as _, IntoElement as _, KeyBinding,
-    KeyBindingContextPredicate, Keystroke, OperatingSystem, ParentElement as _, Role, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Task, TestSupportExt as _, Window, actions, div,
+    App, AppContext as _, Global, KeyBinding, KeyBindingContextPredicate, Keystroke,
+    OperatingSystem, SharedString, Task, Window, actions,
 };
 use sextant_store::keymap::{
     BindingChange, KEYMAP_FILE, KeymapEditError, KeymapFile, KeymapFileProblem,
 };
 
 use crate::commands::{self, CommandSpec};
+use crate::notice;
 use crate::t;
-use crate::theme::scale;
 
 mod editor;
 mod view;
@@ -509,37 +508,9 @@ pub fn show_problems(window: &mut Window, cx: &mut App) {
     }
     let lines: Vec<SharedString> = problems.iter().map(|problem| problem.message(cx)).collect();
     let title = t!(cx, "keymap-problems-title", file = KEYMAP_FILE);
-    let note = Notification::new()
-        .with_type(NotificationType::Warning)
+    let note = notice::with_lines(NotificationType::Warning, title, "keymap-problems", lines)
         .id::<KeymapWarning>();
-    window.push_notification(notice(note, title, "keymap-problems", lines), cx);
-}
-
-/// `note` with `title` and one line of text per entry of `lines`. The lines sit in an element
-/// with the id `id`, named after all of them for assistive technology. Stays until dismissed.
-pub(crate) fn notice(
-    note: Notification,
-    title: SharedString,
-    id: &'static str,
-    lines: Vec<SharedString>,
-) -> Notification {
-    let label: SharedString = lines
-        .iter()
-        .map(SharedString::as_ref)
-        .collect::<Vec<_>>()
-        .join("\n")
-        .into();
-    note.title(title).autohide(false).content(move |_, _, _| {
-        v_flex()
-            .id(id)
-            .role(Role::Group)
-            .aria_label(label.clone())
-            .test_support()
-            .gap(scale::SPACE_XS)
-            .text_sm()
-            .children(lines.iter().map(|line| div().child(line.clone())))
-            .into_any_element()
-    })
+    window.push_notification(note, cx);
 }
 
 /// Where the user's keymap file lives on this machine: [`KEYMAP_FILE`] in the configuration
@@ -733,15 +704,13 @@ fn show_change_failed(err: &ChangeError, cx: &mut App) {
     };
     let title = t!(cx, "keymap-change-failed-title", file = KEYMAP_FILE);
     for window in cx.windows() {
-        let note = Notification::new()
-            .with_type(NotificationType::Error)
-            .id::<ChangeFailed>();
-        let note = notice(
-            note,
+        let note = notice::with_lines(
+            NotificationType::Error,
             title.clone(),
             "keymap-change-failed",
             vec![message.clone()],
-        );
+        )
+        .id::<ChangeFailed>();
         window
             .update(cx, |_, window, cx| window.push_notification(note, cx))
             .ok();
@@ -769,9 +738,8 @@ fn open_keymap_file(cx: &mut App) {
                 let title = t!(cx, "keymap-create-failed-title", file = KEYMAP_FILE);
                 let message = t!(cx, "keymap-create-failed", detail = detail);
                 for window in cx.windows() {
-                    let note = Notification::new().with_type(NotificationType::Error);
-                    let note = notice(
-                        note,
+                    let note = notice::with_lines(
+                        NotificationType::Error,
                         title.clone(),
                         "keymap-create-failed",
                         vec![message.clone()],
