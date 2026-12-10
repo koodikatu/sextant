@@ -12,6 +12,7 @@ pub mod queries;
 pub mod results;
 pub mod safety;
 pub mod schema_browser;
+pub mod schema_model;
 pub mod settings;
 pub mod sql_editor;
 pub mod theme;
@@ -66,6 +67,7 @@ pub fn init(cx: &mut App) {
     workspace::init(cx);
     connections::init(cx);
     transactions::init(cx);
+    schema_model::init(cx);
     schema_browser::init(cx);
     sql_editor::init(cx);
     queries::init(cx);

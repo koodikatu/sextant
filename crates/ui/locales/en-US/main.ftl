@@ -594,7 +594,7 @@ command-outdent = Outdent
 command-show-completions = Show suggestions
 # Loads the schema that autocomplete suggests tables, columns and functions from again, after
 # the database changed.
-command-refresh-completions = Refresh autocomplete
+command-refresh-completions = Refresh schema
 # Runs the selected SQL, or the statement the cursor is on when nothing is selected.
 command-run-statement = Run statement
 # Runs every statement of the editor's script, one after another.
