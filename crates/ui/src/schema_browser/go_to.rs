@@ -36,6 +36,7 @@ use sextant_core::schema::{Oid, SchemaObject, SchemaObjectKind};
 
 use super::view::{object_kind_label, object_label};
 use super::{Catalog, Container, KINDS, SchemaBrowser};
+use crate::list_gutter;
 use crate::palette::{FuzzyMatcher, FuzzyQuery};
 use crate::t;
 use crate::theme::{ActiveTokens as _, scale};
@@ -591,18 +592,21 @@ impl Render for GoToObject {
                 } else {
                     target.kind_label.to_string()
                 };
-                h_flex()
-                    .flex_1()
-                    .gap(scale::SPACE_SM)
-                    .justify_between()
-                    .child(div().flex_1().min_w_0().truncate().child(text))
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_xs()
-                            .text_color(tokens.text_muted)
-                            .child(note),
-                    )
+                list_gutter::row_content(
+                    h_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap(scale::SPACE_SM)
+                        .justify_between()
+                        .child(div().flex_1().min_w_0().truncate().child(text))
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_xs()
+                                .text_color(tokens.text_muted)
+                                .child(note),
+                        ),
+                )
             })
         });
         let on_query = cx.entity().downgrade();

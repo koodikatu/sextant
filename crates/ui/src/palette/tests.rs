@@ -771,3 +771,51 @@ fn without_a_state_file_commands_are_remembered_for_the_session(cx: &mut TestApp
         ["workspace::ToggleSidebar"]
     );
 }
+
+#[gpui_kit::test]
+async fn the_scrollbar_leaves_the_shortcuts_readable(cx: &mut TestAppContext) {
+    let ws = Harness::open(cx).await;
+    ws.open_palette(cx);
+    cx.update_window(ws.window, |_, window, _| {
+        let elements = window.elements();
+        let rows = elements
+            .iter()
+            .filter(|element| {
+                element.label().is_some() && element.role() == Some(Role::ListBoxOption)
+            })
+            .collect::<Vec<_>>();
+        assert!(
+            rows.iter().any(|row| !row.visible()),
+            "the list is long enough to scroll"
+        );
+
+        let checked = crate::list_gutter::assert_rows_clear_the_scrollbar(
+            window,
+            "command-palette",
+            "command",
+        );
+        assert!(checked > 5, "{checked} rows checked");
+
+        // The shortcuts, at the end of the rows, are where the scrollbar would cover them.
+        let list = window.within("command-palette").find("command").bounds();
+        let shortcuts: Vec<_> = elements
+            .iter()
+            .filter(|element| {
+                element.visible()
+                    && element
+                        .path()
+                        .last()
+                        .is_some_and(|id| format!("{id:?}").contains("palette-shortcut-"))
+            })
+            .collect();
+        assert!(shortcuts.len() > 5, "{} shortcuts shown", shortcuts.len());
+        for shortcut in shortcuts {
+            assert!(
+                shortcut.bounds().right() <= list.right() - scale::SIZE_SCROLLBAR,
+                "{:?} ends under the scrollbar",
+                shortcut.label()
+            );
+        }
+    })
+    .unwrap();
+}

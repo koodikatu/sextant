@@ -21,8 +21,12 @@ use super::{
     DeleteConnection, DuplicateConnection, EditConnection, LIST_CONTEXT, OpenConnection,
     connection_tags, environment_name, marker, marker_color,
 };
+use crate::list_gutter;
 use crate::t;
 use crate::theme::{ActiveTokens as _, scale};
+
+/// The id of the area the list's rows scroll in.
+pub(crate) const ROWS: &str = "connection-list-rows";
 
 /// Whether a connection in the list is open.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -214,9 +218,10 @@ impl ListDelegate for ConnectionRows {
         let item = ListItem::new(ElementId::Name(scope.clone().into()))
             .accessibility_label(label)
             .selected(selected)
-            .child(
+            .child(list_gutter::row_content(
                 h_flex()
-                    .w_full()
+                    .flex_1()
+                    .min_w_0()
                     .gap(scale::SPACE_SM)
                     .child(marker(
                         format!("{scope}-color"),
@@ -255,7 +260,7 @@ impl ListDelegate for ConnectionRows {
                             })
                             .child(Icon::new(icon).small().text_color(color))
                     })),
-            );
+            ));
         Some(item)
     }
 
@@ -572,6 +577,8 @@ impl Render for ConnectionList {
             }))
             .child(
                 div()
+                    .id(ROWS)
+                    .test_support()
                     .flex_1()
                     .min_h_0()
                     .child(

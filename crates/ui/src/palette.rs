@@ -31,6 +31,7 @@ use sextant_store::state::RECENT_COMMANDS_LIMIT;
 pub use fuzzy::{FuzzyMatch, FuzzyMatcher, FuzzyQuery, fuzzy_match};
 
 use crate::commands;
+use crate::list_gutter;
 use crate::theme::{ActiveTokens as _, scale};
 use crate::workspace::OpenCommandPalette;
 
@@ -345,12 +346,15 @@ fn palette_row(
                 .gap(scale::SPACE_XS)
                 .children(strokes.into_iter().map(Kbd::new))
         });
-    h_flex()
-        .flex_1()
-        .gap(scale::SPACE_SM)
-        .justify_between()
-        .child(div().flex_1().truncate().child(text))
-        .children(shortcut)
+    list_gutter::row_content(
+        h_flex()
+            .flex_1()
+            .min_w_0()
+            .gap(scale::SPACE_SM)
+            .justify_between()
+            .child(div().flex_1().truncate().child(text))
+            .children(shortcut),
+    )
 }
 
 /// Opens the command palette over `window`, listing the commands the focused element can run,

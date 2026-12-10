@@ -1447,3 +1447,35 @@ fn periods_count_back_from_now() {
     assert_eq!(Period::Week.since(now), Some(now - 7 * day));
     assert_eq!(Period::Month.since(now), Some(now - 30 * day));
 }
+
+#[gpui_kit::test]
+async fn the_scrollbar_leaves_the_end_of_each_query_row_free(cx: &mut TestAppContext) {
+    let app = Harness::open(cx).await;
+    let dev = app.dev.clone();
+    for i in 0..30 {
+        let sql = format!("SELECT * FROM orders WHERE customer_id = {i} ORDER BY created_at DESC");
+        app.record(cx, &dev, &sql, i, Status::Succeeded);
+        app.save(cx, &format!("Orders of customer {i:02}"), &sql, &[])
+            .await;
+    }
+    app.editor(cx, &dev, "");
+    let rows_clear = |cx: &mut TestAppContext, scope: &str| {
+        cx.update_window(app.window, |_, window, _| {
+            crate::list_gutter::assert_rows_clear_the_scrollbar(window, scope, "command")
+        })
+        .unwrap()
+    };
+
+    app.press(cx, "secondary-e");
+    let checked = rows_clear(cx, "query-search");
+    assert!(checked > 5, "search: {checked} rows checked");
+    app.press(cx, "escape");
+
+    app.press(cx, "secondary-shift-h");
+    let checked = rows_clear(cx, "query-history");
+    assert!(checked > 5, "history: {checked} rows checked");
+
+    app.press(cx, "secondary-shift-o");
+    let checked = rows_clear(cx, "saved-queries");
+    assert!(checked > 5, "saved queries: {checked} rows checked");
+}

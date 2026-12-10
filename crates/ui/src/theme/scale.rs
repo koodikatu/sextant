@@ -41,6 +41,9 @@ pub const SIZE_ICON: Pixels = px(16.);
 pub const SIZE_DOT: Pixels = px(8.);
 /// Width of dividers and outlines. The focus ring is twice this.
 pub const SIZE_BORDER: Pixels = px(1.);
+/// Width of the scrollbar gpui-kit draws over the trailing edge of a scrolling list. List rows
+/// keep this much room free at their end, so the scrollbar never covers what they show there.
+pub const SIZE_SCROLLBAR: Pixels = px(16.);
 
 /// Size of interface text.
 pub const TEXT_UI: Pixels = px(13.);
@@ -100,3 +103,16 @@ pub const SIZE_SETTING_NUMBER: Pixels = px(140.);
 pub const SIZE_SCHEMA_TREE: Pixels = px(300.);
 /// The width of the name column in the schema details panel.
 pub const SIZE_DETAILS_NAME: Pixels = px(180.);
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::component::scroll::Scrollbar;
+
+    use super::*;
+
+    #[test]
+    fn the_scrollbar_room_is_as_wide_as_the_scrollbar() {
+        // gpui-kit owns the number; this fails when an upgrade changes it.
+        assert_eq!(SIZE_SCROLLBAR, Scrollbar::width());
+    }
+}
