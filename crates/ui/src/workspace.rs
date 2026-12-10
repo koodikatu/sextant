@@ -522,11 +522,12 @@ impl Workspace {
             PromptButton::new(crate::t!(cx, "workspace-replace-results-discard")),
             PromptButton::cancel(crate::t!(cx, "workspace-prompt-cancel")),
         ];
-        let answer = window.prompt(
+        let answer = crate::prompts::ask(
             PromptLevel::Warning,
             &crate::t!(cx, "workspace-replace-results-prompt", count = staged),
             Some(&crate::t!(cx, "workspace-replace-results-detail")),
             &answers,
+            window,
             cx,
         );
         cx.spawn_in(window, async move |this, cx| {
@@ -948,11 +949,12 @@ impl Workspace {
             PromptButton::new(crate::t!(cx, "workspace-prompt-dont-save")),
             PromptButton::cancel(crate::t!(cx, "workspace-prompt-cancel")),
         ];
-        let answer = window.prompt(
+        let answer = crate::prompts::ask(
             PromptLevel::Warning,
             &crate::t!(cx, "workspace-close-tab-prompt", title = title.to_string()),
             Some(&crate::t!(cx, "workspace-close-tab-detail")),
             &answers,
+            window,
             cx,
         );
         cx.spawn_in(window, async move |this, cx| {

@@ -61,12 +61,16 @@ impl Workspace {
 
 /// What the window's close button does: returns whether the window may close at once. If
 /// closing would lose something, it asks instead, like [`Workspace::close_window`], and the
-/// answer closes the window.
+/// answer closes the window. While the window is asking a question, it does nothing: that
+/// question is answered first.
 pub(super) fn should_close(
     workspace: &WeakEntity<Workspace>,
     window: &mut Window,
     cx: &mut App,
 ) -> bool {
+    if crate::prompts::is_asking(window, cx) {
+        return false;
+    }
     let asks = workspace
         .read_with(cx, |workspace, cx| {
             workspace.closing_would_lose_anything(cx)
@@ -230,11 +234,12 @@ fn ask_unsaved(unsaved: usize, closing: Discarding, window: &mut Window, cx: &mu
         PromptButton::new(discard),
         PromptButton::cancel(crate::t!(cx, "workspace-prompt-cancel")),
     ];
-    let answer = window.prompt(
+    let answer = crate::prompts::ask(
         PromptLevel::Warning,
         &crate::t!(cx, "workspace-discard-prompt", count = unsaved),
         Some(&crate::t!(cx, "workspace-discard-detail")),
         &answers,
+        window,
         cx,
     );
     window
@@ -276,11 +281,12 @@ fn ask_staged(
         PromptButton::new(discard),
         PromptButton::cancel(crate::t!(cx, "workspace-prompt-cancel")),
     ];
-    let answer = window.prompt(
+    let answer = crate::prompts::ask(
         PromptLevel::Warning,
         &crate::t!(cx, "workspace-replace-results-prompt", count = staged),
         Some(&detail),
         &answers,
+        window,
         cx,
     );
     let workspace = workspace.clone();

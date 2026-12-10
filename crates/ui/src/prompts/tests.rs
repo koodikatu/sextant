@@ -214,13 +214,54 @@ impl Harness {
         detail: Option<&str>,
         buttons: &[PromptButton],
     ) -> oneshot::Receiver<usize> {
+        self.ask_message(cx, MESSAGE, level, detail, buttons)
+    }
+
+    /// Asks `message` with `buttons`, as views do.
+    fn ask_message(
+        &self,
+        cx: &mut TestAppContext,
+        message: &str,
+        level: PromptLevel,
+        detail: Option<&str>,
+        buttons: &[PromptButton],
+    ) -> oneshot::Receiver<usize> {
         let answer = cx
             .update_window(self.window, |_, window, cx| {
-                window.prompt(level, MESSAGE, detail, buttons, cx)
+                ask(level, message, detail, buttons, window, cx)
             })
             .unwrap();
         self.render(cx);
         answer
+    }
+
+    fn is_asking(&self, cx: &mut TestAppContext) -> bool {
+        cx.update_window(self.window, |_, window, cx| is_asking(window, cx))
+            .unwrap()
+    }
+
+    /// The question shown in the window's prompt, if any.
+    fn question(&self, cx: &mut TestAppContext) -> Option<String> {
+        cx.update_window(self.window, |_, window, _| {
+            window
+                .try_find(PANEL_ID)
+                .and_then(|panel| panel.label().map(str::to_owned))
+        })
+        .unwrap()
+    }
+
+    /// The area of the workspace that has keyboard focus, if any.
+    fn focused_area(&self, cx: &mut TestAppContext) -> Option<crate::workspace::Area> {
+        cx.update_window(self.window, |_, window, cx| {
+            self.workspace.read(cx).focused_area(window, cx)
+        })
+        .unwrap()
+    }
+
+    /// Types `text` into the focused editor.
+    fn type_text(&self, cx: &mut TestAppContext, text: &str) {
+        cx.simulate_input(self.window, text);
+        self.render(cx);
     }
 
     fn prompt_shown(&self, cx: &mut TestAppContext) -> bool {
@@ -535,4 +576,164 @@ async fn closing_an_unsaved_editor_is_answered_with_the_keyboard(cx: &mut TestAp
     ws.press(cx, "enter");
     assert!(ws.titles(cx).is_empty());
     assert!(!ws.prompt_shown(cx));
+}
+
+const CLOSE_TAB: &str = "Save the changes to Untitled-1?";
+
+#[gpui_kit::test]
+async fn quit_leaves_the_close_tab_question_open_and_focus_comes_back(cx: &mut TestAppContext) {
+    let ws = Harness::open(cx).await;
+    let editor = ws.new_editor(cx);
+    ws.type_text(cx, "SELECT 1;");
+
+    // Quit while the question is open: the question stays, with its focus, and Escape answers
+    // it with Cancel.
+    ws.press(cx, "secondary-w");
+    assert_eq!(ws.question(cx).as_deref(), Some(CLOSE_TAB));
+    ws.press(cx, "secondary-q");
+    assert_eq!(
+        ws.question(cx).as_deref(),
+        Some(CLOSE_TAB),
+        "Quit asks nothing over it"
+    );
+    assert_eq!(ws.focused_label(cx).as_deref(), Some("Save"));
+    ws.press(cx, "escape");
+    assert!(!ws.prompt_shown(cx), "no question waits behind it");
+    assert_eq!(ws.titles(cx), ["Untitled-1"]);
+    assert!(ws.has_focus(cx, &editor));
+
+    // Quit and then Don't save: the tab closes and focus moves to the empty editor area.
+    ws.press(cx, "secondary-w");
+    ws.press(cx, "secondary-q");
+    ws.press(cx, "shift-tab");
+    ws.press(cx, "shift-tab");
+    assert_eq!(ws.focused_label(cx).as_deref(), Some("Don't save"));
+    ws.press(cx, "enter");
+    assert!(ws.titles(cx).is_empty());
+    assert!(!ws.prompt_shown(cx));
+    assert_eq!(ws.focused_area(cx), Some(crate::workspace::Area::Editor));
+}
+
+#[gpui_kit::test]
+async fn quit_asks_its_own_question_once_the_open_one_is_answered(cx: &mut TestAppContext) {
+    let ws = Harness::open(cx).await;
+    let editor = ws.new_editor(cx);
+    ws.type_text(cx, "SELECT 1;");
+    ws.press(cx, "secondary-w");
+    ws.press(cx, "secondary-q");
+    ws.press(cx, "escape");
+
+    ws.press(cx, "secondary-q");
+    assert_eq!(
+        ws.question(cx).as_deref(),
+        Some("A tab has unsaved changes.")
+    );
+    ws.press(cx, "escape");
+    assert!(!ws.prompt_shown(cx));
+    assert!(ws.has_focus(cx, &editor));
+}
+
+#[gpui_kit::test]
+async fn the_close_button_leaves_an_open_question_open(cx: &mut TestAppContext) {
+    let ws = Harness::open(cx).await;
+    let editor = ws.new_editor(cx);
+    ws.type_text(cx, "SELECT 1;");
+    ws.press(cx, "secondary-w");
+
+    let mut window = gpui_kit::VisualTestContext::from_window(ws.window, cx);
+    assert!(!window.simulate_close(), "the window stays open");
+    ws.render(cx);
+    assert_eq!(ws.question(cx).as_deref(), Some(CLOSE_TAB));
+    ws.press(cx, "escape");
+    assert!(!ws.prompt_shown(cx));
+    assert_eq!(ws.titles(cx), ["Untitled-1"]);
+    assert!(ws.has_focus(cx, &editor));
+}
+
+#[gpui_kit::test]
+async fn the_system_quitting_is_refused_while_a_question_is_open(cx: &mut TestAppContext) {
+    let ws = Harness::open(cx).await;
+    ws.new_editor(cx);
+    ws.type_text(cx, "SELECT 1;");
+    ws.press(cx, "secondary-w");
+
+    let replies = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let sent = replies.clone();
+    let answer =
+        cx.update(|cx| crate::system_quit::answer(cx, move |quit| sent.borrow_mut().push(quit)));
+    ws.render(cx);
+    assert_eq!(answer, crate::system_quit::Answer::Cancel);
+    assert!(replies.borrow().is_empty());
+    assert_eq!(ws.question(cx).as_deref(), Some(CLOSE_TAB));
+}
+
+/// The answers of a question with nothing to lose.
+fn ok_buttons() -> Vec<PromptButton> {
+    vec![PromptButton::ok("OK"), PromptButton::cancel("Cancel")]
+}
+
+#[gpui_kit::test]
+async fn a_question_asked_while_another_is_open_waits_its_turn(cx: &mut TestAppContext) {
+    let ws = Harness::open(cx).await;
+    let editor = ws.new_editor(cx);
+    assert!(!ws.is_asking(cx));
+
+    let first = ws.ask(cx, PromptLevel::Warning, Some(DETAIL), &save_buttons());
+    let mut second = ws.ask_message(cx, "Second?", PromptLevel::Info, None, &ok_buttons());
+    let mut third = ws.ask_message(cx, "Third?", PromptLevel::Info, None, &ok_buttons());
+    assert!(ws.is_asking(cx));
+    assert_eq!(ws.question(cx).as_deref(), Some(MESSAGE), "the first stays");
+    assert_eq!(ws.focused_label(cx).as_deref(), Some("Save"));
+    assert_eq!(second.try_recv(), Ok(None));
+
+    // Each answer shows the next question, in the order asked, with its own focus.
+    ws.press(cx, "escape");
+    assert_eq!(answered(first), 2);
+    assert_eq!(ws.question(cx).as_deref(), Some("Second?"));
+    assert_eq!(ws.focused_label(cx).as_deref(), Some("OK"));
+    assert_eq!(third.try_recv(), Ok(None));
+    ws.press(cx, "enter");
+    assert_eq!(answered(second), 0);
+    assert_eq!(ws.question(cx).as_deref(), Some("Third?"));
+    ws.click(cx, answer_id(0));
+    assert_eq!(answered(third), 1);
+
+    // Focus goes back where it was before the first question.
+    assert!(!ws.prompt_shown(cx));
+    assert!(!ws.is_asking(cx));
+    assert!(ws.has_focus(cx, &editor));
+}
+
+#[gpui_kit::test]
+async fn a_waiting_question_nobody_waits_for_is_skipped(cx: &mut TestAppContext) {
+    let ws = Harness::open(cx).await;
+    let first = ws.ask(cx, PromptLevel::Warning, None, &save_buttons());
+    drop(ws.ask_message(cx, "Dropped?", PromptLevel::Info, None, &ok_buttons()));
+    let last = ws.ask_message(cx, "Last?", PromptLevel::Info, None, &ok_buttons());
+
+    ws.press(cx, "escape");
+    assert_eq!(answered(first), 2);
+    assert_eq!(ws.question(cx).as_deref(), Some("Last?"));
+    ws.press(cx, "enter");
+    assert_eq!(answered(last), 0);
+    assert!(!ws.is_asking(cx));
+}
+
+#[gpui_kit::test]
+async fn questions_waiting_in_a_closed_window_are_cancelled(cx: &mut TestAppContext) {
+    let ws = Harness::open(cx).await;
+    let mut first = ws.ask(cx, PromptLevel::Warning, None, &save_buttons());
+    let mut second = ws.ask_message(cx, "Second?", PromptLevel::Info, None, &ok_buttons());
+
+    cx.update_window(ws.window, |_, window, _| window.remove_window())
+        .unwrap();
+    cx.run_until_parked();
+    assert!(cx.windows().is_empty());
+    assert!(first.try_recv().is_err(), "cancelled");
+    assert!(second.try_recv().is_err(), "cancelled");
+    let waiting = cx.update(|cx| {
+        cx.try_global::<Waiting>()
+            .map_or(0, |waiting| waiting.0.len())
+    });
+    assert_eq!(waiting, 0, "nothing is kept for the closed window");
 }

@@ -14,4 +14,7 @@ disallowed-methods = [
     { path = "gpui::green", reason = "take colors from the theme tokens (`cx.tokens()`, ADR 0006)" },
     { path = "gpui::blue", reason = "take colors from the theme tokens (`cx.tokens()`, ADR 0006)" },
     { path = "gpui::yellow", reason = "take colors from the theme tokens (`cx.tokens()`, ADR 0006)" },
+    # Questions are asked through `prompts::ask`, which waits for a question already open (#167).
+    { path = "gpui::Window::prompt", reason = "ask with `prompts::ask`, which never replaces an open question" },
+    { path = "gpui::AsyncWindowContext::prompt", reason = "ask with `prompts::ask`, which never replaces an open question" },
 ]

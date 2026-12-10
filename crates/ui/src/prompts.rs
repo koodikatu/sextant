@@ -1,20 +1,30 @@
-//! Sextant's own prompt: the questions views ask with [`Window::prompt`], such as whether to
+//! Sextant's own prompt: the questions views ask with [`ask`], such as whether to
 //! save the changes of a tab being closed, drawn with the theme instead of gpui's fallback.
 //!
-//! [`use_themed_prompts`] registers it with gpui; every `window.prompt(...)` call then shows it
-//! without a change and gets the same answer back: the index of the button chosen.
+//! [`use_themed_prompts`] registers it with gpui. Views ask with [`ask`], which answers like
+//! [`Window::prompt`]: the index of the button chosen.
+//!
+//! A window shows one question at a time. A question asked while another is open waits its turn
+//! instead of replacing it, so no question is dropped without an answer, and each one gives
+//! focus back to the element that had it when the question showed, which is still there.
+//! Closing the window and quitting ask nothing while a question is open ([`is_asking`]): the
+//! open question is answered first.
 //!
 //! The answers sit in a row on the end edge, in the order desktop guidelines use: answers that
 //! lose something first, then Cancel, then the default answer last. [`Question`] holds that
 //! order and which answer Enter, Escape and Tab reach; [`PromptView`] only draws it.
 
+use std::collections::{HashMap, VecDeque};
+
+use futures_channel::oneshot;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dialog::{DialogDescription, DialogFooter, DialogHeader, DialogTitle};
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, h_flex, v_flex};
 use gpui_kit::{
-    App, AppContext as _, Context, ElementId, EventEmitter, FocusHandle, Focusable, PromptButton,
-    PromptHandle, PromptLevel, PromptResponse, RenderablePromptHandle, Role, SharedString,
-    TestSupportExt as _, Window, actions, div, prelude::*,
+    AnyWindowHandle, App, AppContext as _, Context, ElementId, EventEmitter, FocusHandle,
+    Focusable, Global, PromptButton, PromptHandle, PromptLevel, PromptResponse,
+    RenderablePromptHandle, Role, SharedString, TestSupportExt as _, Window, WindowId, actions,
+    div, prelude::*,
 };
 
 use crate::commands::{self, CommandSpec};
@@ -68,6 +78,129 @@ pub fn use_themed_prompts(cx: &mut App) {
     cx.set_prompt_builder(build);
 }
 
+/// Asks `message`, explained by `detail`, in `window`'s prompt, and returns the index among
+/// `answers` of the answer chosen, like [`Window::prompt`]. The answer is cancelled if the
+/// question is never answered, for example because the window closed.
+///
+/// If the window is already asking a question ([`is_asking`]), this one waits its turn and shows
+/// once the questions asked before it are answered.
+pub fn ask(
+    level: PromptLevel,
+    message: &str,
+    detail: Option<&str>,
+    answers: &[PromptButton],
+    window: &mut Window,
+    cx: &mut App,
+) -> oneshot::Receiver<usize> {
+    if !is_asking(window, cx) {
+        return show(level, message, detail, answers, window, cx);
+    }
+    let (reply, answer) = oneshot::channel();
+    cx.default_global::<Waiting>()
+        .0
+        .entry(window.window_handle().window_id())
+        .or_default()
+        .push_back(WaitingQuestion {
+            level,
+            message: message.to_owned(),
+            detail: detail.map(str::to_owned),
+            answers: answers.to_vec(),
+            reply,
+        });
+    answer
+}
+
+/// Whether `window` is asking a question: one shows in its prompt, or waits its turn.
+pub fn is_asking(window: &Window, cx: &App) -> bool {
+    let id = window.window_handle().window_id();
+    window.has_active_prompt()
+        || cx
+            .try_global::<Waiting>()
+            .and_then(|waiting| waiting.0.get(&id))
+            .is_some_and(|questions| !questions.is_empty())
+}
+
+/// The first window that is asking a question ([`is_asking`]), if any.
+pub fn window_asking(cx: &mut App) -> Option<AnyWindowHandle> {
+    cx.windows().into_iter().find(|handle| {
+        handle
+            .update(cx, |_, window, cx| is_asking(window, cx))
+            .unwrap_or(false)
+    })
+}
+
+/// Shows a question in `window`'s prompt at once, replacing the one it shows, if any.
+// The one place that shows a question: everything else asks through `ask`, which waits for the
+// question already open.
+#[allow(clippy::disallowed_methods)]
+fn show(
+    level: PromptLevel,
+    message: &str,
+    detail: Option<&str>,
+    answers: &[PromptButton],
+    window: &mut Window,
+    cx: &mut App,
+) -> oneshot::Receiver<usize> {
+    window.prompt(level, message, detail, answers, cx)
+}
+
+/// A question asked while its window was asking another.
+struct WaitingQuestion {
+    level: PromptLevel,
+    message: String,
+    detail: Option<String>,
+    answers: Vec<PromptButton>,
+    /// Where its answer goes.
+    reply: oneshot::Sender<usize>,
+}
+
+/// The questions waiting their turn, by window, in the order they were asked.
+#[derive(Default)]
+struct Waiting(HashMap<WindowId, VecDeque<WaitingQuestion>>);
+
+impl Global for Waiting {}
+
+/// Shows the next question waiting in `handle`'s window, unless its prompt shows one. Skips the
+/// questions whose answer nobody waits for any more. Once the window has closed, drops the
+/// questions that waited in it, which cancels their answers.
+fn show_next(handle: AnyWindowHandle, cx: &mut App) {
+    let id = handle.window_id();
+    let open = handle.update(cx, |_, window, cx| {
+        while !window.has_active_prompt() {
+            let Some(next) = cx
+                .default_global::<Waiting>()
+                .0
+                .get_mut(&id)
+                .and_then(VecDeque::pop_front)
+            else {
+                break;
+            };
+            if next.reply.is_canceled() {
+                continue;
+            }
+            let answer = show(
+                next.level,
+                &next.message,
+                next.detail.as_deref(),
+                &next.answers,
+                window,
+                cx,
+            );
+            let reply = next.reply;
+            cx.spawn(async move |_| {
+                if let Ok(index) = answer.await {
+                    reply.send(index).ok();
+                }
+            })
+            .detach();
+        }
+    });
+    let waiting = &mut cx.default_global::<Waiting>().0;
+    if open.is_err() || waiting.get(&id).is_some_and(VecDeque::is_empty) {
+        waiting.remove(&id);
+    }
+}
+
 /// Builds the prompt for one question. Its signature is the one gpui's prompt builder takes.
 fn build(
     level: PromptLevel,
@@ -80,6 +213,13 @@ fn build(
 ) -> RenderablePromptHandle {
     let question = Question::new(level, message, detail, buttons);
     let view = cx.new(|cx| PromptView::new(question, cx));
+    // Once the question is answered, or its window closes, the next question waiting shows.
+    // Deferred: gpui is still closing this prompt and giving focus back.
+    let window_handle = window.window_handle();
+    cx.observe_release(&view, move |_, cx| {
+        cx.defer(move |cx| show_next(window_handle, cx))
+    })
+    .detach();
     // Focuses the view's focus handle, the first answer's, and gives focus back to where it was
     // once the question is answered.
     handle.with_view(view, window, cx)
