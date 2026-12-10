@@ -109,6 +109,19 @@ impl FormProblem {
     }
 }
 
+/// What the form's protected switch means for the connection, explained under it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Protection {
+    /// Protected because it is tagged production, with the mark left unset.
+    Production,
+    /// Protected because the user marked it.
+    Marked,
+    /// Not protected.
+    Off,
+    /// Tagged production, but the user turned the mark off.
+    ProductionOff,
+}
+
 /// The values of the connection form.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConnectionForm {
@@ -116,6 +129,8 @@ pub struct ConnectionForm {
     ssl_mode: SslMode,
     environment: Option<Environment>,
     read_only: bool,
+    /// The protected mark; `None` follows the environment.
+    protected: Option<bool>,
     keep_history: bool,
     save_password: bool,
     /// Kept as the profile had it: the form doesn't change it.
@@ -147,6 +162,7 @@ impl ConnectionForm {
             ssl_mode: SslMode::default(),
             environment: None,
             read_only: false,
+            protected: None,
             keep_history: true,
             save_password: true,
             color: None,
@@ -164,6 +180,7 @@ impl ConnectionForm {
         form.texts[Field::Name.index()] = profile.name.clone();
         form.environment = profile.environment;
         form.read_only = profile.read_only;
+        form.protected = profile.protected;
         form.keep_history = profile.keep_history;
         form.save_password = profile.save_password;
         form.color = profile.color;
@@ -222,6 +239,32 @@ impl ConnectionForm {
     /// Marks the connection read-only, or not.
     pub fn set_read_only(&mut self, read_only: bool) {
         self.read_only = read_only;
+    }
+
+    /// Whether the connection is protected: what the user set, or else whether the chosen
+    /// environment is production.
+    pub fn protected(&self) -> bool {
+        self.protected.unwrap_or(self.is_production())
+    }
+
+    /// Marks the connection protected, or not. Choosing what the environment gives anyway
+    /// clears the mark, so the connection follows its environment again.
+    pub fn set_protected(&mut self, protected: bool) {
+        self.protected = (protected != self.is_production()).then_some(protected);
+    }
+
+    /// What the protected switch means for the connection as the form stands.
+    pub fn protection(&self) -> Protection {
+        match (self.protected(), self.is_production(), self.protected) {
+            (true, true, None) => Protection::Production,
+            (true, _, _) => Protection::Marked,
+            (false, true, _) => Protection::ProductionOff,
+            (false, false, _) => Protection::Off,
+        }
+    }
+
+    fn is_production(&self) -> bool {
+        self.environment == Some(Environment::Production)
     }
 
     /// Whether the statements run on the connection are kept in the query history.
@@ -378,6 +421,7 @@ impl ConnectionForm {
             },
             environment: self.environment,
             read_only: self.read_only,
+            protected: self.protected,
             keep_history: self.keep_history,
             color: self.color,
             options,
@@ -505,6 +549,8 @@ mod tests {
         assert_eq!(form.ssl_mode(), SslMode::Prefer);
         assert!(form.save_password() && !form.read_only());
         assert!(form.keep_history(), "history is kept unless turned off");
+        assert!(!form.protected());
+        assert_eq!(form.protection(), Protection::Off);
         assert_eq!(form.environment(), None);
         assert!(!form.has_advanced_settings());
 
@@ -515,6 +561,58 @@ mod tests {
         assert_eq!(profile.options, BTreeMap::new());
         assert_eq!(form.password(), None);
         assert_eq!(form.password_change(), PasswordChange::Keep);
+    }
+
+    #[test]
+    fn the_protected_switch_follows_the_environment_until_it_is_set() {
+        let mut form = ConnectionForm::new();
+        form.set_environment(Some(Environment::Production));
+        assert!(form.protected(), "production is protected");
+        assert_eq!(form.protection(), Protection::Production);
+        assert_eq!(form.profile().unwrap().protected, None);
+
+        form.set_protected(false);
+        assert!(!form.protected());
+        assert_eq!(form.protection(), Protection::ProductionOff);
+        let profile = form.profile().unwrap();
+        assert_eq!(profile.protected, Some(false));
+        assert!(!profile.is_protected());
+
+        // Turning it back on is what production gives anyway: the mark is cleared.
+        form.set_protected(true);
+        assert_eq!(form.protection(), Protection::Production);
+        assert_eq!(form.profile().unwrap().protected, None);
+
+        form.set_environment(Some(Environment::Staging));
+        assert!(!form.protected(), "unset, the mark follows the environment");
+        assert_eq!(form.protection(), Protection::Off);
+        form.set_protected(true);
+        assert_eq!(form.protection(), Protection::Marked);
+        let profile = form.profile().unwrap();
+        assert_eq!(profile.protected, Some(true));
+        assert!(profile.is_protected());
+
+        // A mark the user set stays when the environment changes.
+        form.set_environment(None);
+        assert!(form.protected());
+        form.set_environment(Some(Environment::Production));
+        assert_eq!(form.protection(), Protection::Marked);
+        form.set_protected(false);
+        form.set_environment(Some(Environment::Development));
+        assert_eq!(form.protection(), Protection::Off);
+        form.set_protected(false);
+        assert_eq!(form.profile().unwrap().protected, None);
+    }
+
+    #[test]
+    fn editing_keeps_the_saved_mark() {
+        let mut profile = ConnectionProfile::new("Shop copy", "db.test");
+        profile.environment = Some(Environment::Staging);
+        profile.protected = Some(true);
+        let form = ConnectionForm::edit(&profile);
+        assert!(form.protected());
+        assert_eq!(form.protection(), Protection::Marked);
+        assert_eq!(form.profile().unwrap().protected, Some(true));
     }
 
     #[test]
@@ -742,6 +840,7 @@ mod tests {
             mode in proptest::sample::select(SslMode::ALL.to_vec()),
             environment in proptest::option::of(proptest::sample::select(Environment::ALL.to_vec())),
             read_only: bool,
+            protected: Option<bool>,
             keep_history: bool,
             save_password: bool,
             options in proptest::collection::btree_map("application_name|connect_timeout", "[ -~]{0,8}", 0..2),
@@ -753,6 +852,7 @@ mod tests {
             profile.tls.mode = mode;
             profile.environment = environment;
             profile.read_only = read_only;
+            profile.protected = protected;
             profile.keep_history = keep_history;
             profile.save_password = save_password;
             profile.options = options;

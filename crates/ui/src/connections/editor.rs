@@ -26,7 +26,7 @@ use sextant_pg::{CancelHandle, ConnectError, ConnectParams, Encryption, Verifica
 use sextant_store::import::ImportError;
 use sextant_store::profiles::PasswordChange;
 
-use super::form::{ConnectionForm, Field, FieldError};
+use super::form::{ConnectionForm, Field, FieldError, Protection};
 use super::manager::{StoreFailure, manager};
 use super::problem::ConnectionFailure;
 use super::{
@@ -256,6 +256,12 @@ impl ConnectionEditor {
     /// Marks the connection read-only, or not.
     pub fn set_read_only(&mut self, read_only: bool, cx: &mut Context<Self>) {
         self.form.set_read_only(read_only);
+        self.settings_changed(cx);
+    }
+
+    /// Marks the connection protected, or not.
+    pub fn set_protected(&mut self, protected: bool, cx: &mut Context<Self>) {
+        self.form.set_protected(protected);
         self.settings_changed(cx);
     }
 
@@ -775,6 +781,33 @@ impl ConnectionEditor {
     }
 }
 
+impl ConnectionEditor {
+    /// What the protected switch means for this connection, under the switches.
+    fn render_protection(&self, cx: &App) -> impl IntoElement {
+        let tokens = cx.tokens();
+        let protection = self.form.protection();
+        let text = match protection {
+            Protection::Production => t!(cx, "connection-protection-production"),
+            Protection::Marked => t!(cx, "connection-protection-marked"),
+            Protection::Off => t!(cx, "connection-protection-off"),
+            Protection::ProductionOff => t!(cx, "connection-protection-production-off"),
+        };
+        let color = if protection == Protection::ProductionOff {
+            tokens.status_warning
+        } else {
+            tokens.text_muted
+        };
+        div()
+            .id("connection-protection")
+            .test_support()
+            .role(Role::Note)
+            .aria_label(text.clone())
+            .text_xs()
+            .text_color(color)
+            .child(text)
+    }
+}
+
 impl Render for ConnectionEditor {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = *cx.tokens();
@@ -860,16 +893,33 @@ impl Render for ConnectionEditor {
                     .child(warning)
             }))
             .child(
+                v_flex()
+                    .gap(scale::SPACE_XS)
+                    .child(
+                        h_flex()
+                            .gap(scale::SPACE_XL)
+                            .child(
+                                Switch::new("connection-read-only")
+                                    .label(t!(cx, "connection-field-read-only"))
+                                    .checked(self.form.read_only())
+                                    .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                                        this.set_read_only(*checked, cx)
+                                    })),
+                            )
+                            .child(
+                                Switch::new("connection-protected")
+                                    .label(t!(cx, "connection-field-protected"))
+                                    .checked(self.form.protected())
+                                    .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                                        this.set_protected(*checked, cx)
+                                    })),
+                            ),
+                    )
+                    .child(self.render_protection(cx)),
+            )
+            .child(
                 h_flex()
                     .gap(scale::SPACE_XL)
-                    .child(
-                        Switch::new("connection-read-only")
-                            .label(t!(cx, "connection-field-read-only"))
-                            .checked(self.form.read_only())
-                            .on_change(cx.listener(|this, checked: &bool, _, cx| {
-                                this.set_read_only(*checked, cx)
-                            })),
-                    )
                     .child(
                         Switch::new("connection-save-password")
                             .label(t!(cx, "connection-field-save-password"))
