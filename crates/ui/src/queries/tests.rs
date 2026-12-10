@@ -263,12 +263,17 @@ impl Harness {
 
     /// The rows the query history's list highlights, by their label.
     fn highlighted(&self, cx: &mut TestAppContext) -> Vec<String> {
-        let history = ElementId::Name("query-history".into());
+        self.highlighted_in(cx, "query-history")
+    }
+
+    /// The rows the list of the view `view` highlights, by their label.
+    fn highlighted_in(&self, cx: &mut TestAppContext, view: &str) -> Vec<String> {
+        let view = ElementId::Name(view.to_owned().into());
         cx.update_window(self.window, |_, window, _| {
             window
                 .find_all_by_role(Role::ListBoxOption)
                 .into_iter()
-                .filter(|row| row.path().contains(&history) && row.selected() == Some(true))
+                .filter(|row| row.path().contains(&view) && row.selected() == Some(true))
                 .filter_map(|row| row.label().map(str::to_owned))
                 .collect()
         })
@@ -1147,6 +1152,123 @@ async fn the_saved_queries_tab_renames_tags_opens_and_deletes(cx: &mut TestAppCo
         view.read_with(cx, |view, _| view.names()),
         Vec::<String>::new()
     );
+}
+
+#[gpui_kit::test]
+async fn the_highlighted_saved_query_is_the_one_acted_on_whenever_the_queries_change(
+    cx: &mut TestAppContext,
+) {
+    let app = Harness::open(cx).await;
+    app.save(cx, "Revenue", "SELECT sum(total) FROM orders", &["finance"])
+        .await;
+    app.save(cx, "active users", "SELECT * FROM users WHERE active", &[])
+        .await;
+    app.press(cx, "secondary-shift-o");
+    let view = app
+        .workspace
+        .read_with(cx, |workspace, _| workspace.saved_view())
+        .expect("the saved queries opened");
+    let names = |cx: &mut TestAppContext| view.read_with(cx, |view, _| view.names());
+    // The highlighted row, and the query open, edit and delete act on.
+    let selection = |cx: &mut TestAppContext| {
+        let selected = view.read_with(cx, |view, _| {
+            view.selected_query().map(|query| query.name.clone())
+        });
+        (app.highlighted_in(cx, "saved-queries"), selected)
+    };
+    let selected = |name: &str| (vec![name.to_owned()], Some(name.to_owned()));
+    let rename = |cx: &mut TestAppContext, id: SavedQueryId, name: &str| {
+        let name = name.to_owned();
+        cx.update(|cx| {
+            library(cx).update(cx, |library, cx| {
+                library.update_query(id, name, Vec::new(), cx)
+            })
+        })
+    };
+    let delete = |cx: &mut TestAppContext, id: SavedQueryId| {
+        cx.update(|cx| library(cx).update(cx, |library, cx| library.delete_query(id, cx)))
+    };
+    assert_eq!(selection(cx), selected("active users"));
+    app.press(cx, "down");
+    assert_eq!(selection(cx), selected("Revenue"));
+
+    // A query saved elsewhere lands above the selected one, which stays selected and
+    // highlighted in its new row.
+    let customers = app
+        .save(cx, "Customers", "SELECT * FROM customers", &[])
+        .await;
+    assert_eq!(names(cx), ["active users", "Customers", "Revenue"]);
+    assert_eq!(selection(cx), selected("Revenue"));
+    // The arrows move from the highlighted row.
+    app.press(cx, "up");
+    assert_eq!(selection(cx), selected("Customers"));
+
+    // Renamed elsewhere, the selected query moves to another row and stays selected.
+    assert!(rename(cx, customers.id, "Zebra customers").await);
+    app.render(cx);
+    assert_eq!(names(cx), ["active users", "Revenue", "Zebra customers"]);
+    assert_eq!(selection(cx), selected("Zebra customers"));
+    app.press(cx, "up");
+    assert_eq!(selection(cx), selected("Revenue"));
+
+    // Deleted elsewhere: the first row is selected.
+    let revenue = view
+        .read_with(cx, |view, _| view.selected_query().cloned())
+        .expect("a query is selected");
+    delete(cx, revenue.id).await;
+    app.render(cx);
+    assert_eq!(names(cx), ["active users", "Zebra customers"]);
+    assert_eq!(selection(cx), selected("active users"));
+
+    // Deleting with the shortcut removes the highlighted query.
+    app.press(cx, "down");
+    assert_eq!(selection(cx), selected("Zebra customers"));
+    app.press(cx, "secondary-shift-backspace");
+    assert_eq!(names(cx), ["active users"]);
+    assert_eq!(selection(cx), selected("active users"));
+
+    // A changed search selects its best match.
+    app.save(cx, "Orders", "SELECT * FROM orders", &[]).await;
+    assert_eq!(names(cx), ["active users", "Orders"]);
+    assert_eq!(selection(cx), selected("active users"));
+    app.type_text(cx, "orders");
+    assert_eq!(names(cx), ["Orders"]);
+    assert_eq!(selection(cx), selected("Orders"));
+    app.press(cx, "secondary-a backspace");
+    assert_eq!(selection(cx), selected("active users"));
+    app.press(cx, "down");
+    assert_eq!(selection(cx), selected("Orders"));
+
+    // With no queries listed nothing is selected, and open, edit and delete do nothing.
+    for query in app.saved(cx) {
+        delete(cx, query.id).await;
+    }
+    app.render(cx);
+    assert_eq!(names(cx), Vec::<String>::new());
+    assert_eq!(selection(cx), (Vec::new(), None));
+    let editors = app.editors(cx).len();
+    app.press(cx, "secondary-enter");
+    app.press(cx, "enter");
+    assert_eq!(app.editors(cx).len(), editors, "no editor opened");
+    app.press(cx, "f2");
+    assert!(!app.has_dialog(cx), "no rename dialog opened");
+
+    // Queries again: the first one is selected, and stays so as another lands above it.
+    app.save(cx, "Orders by day", "SELECT 1 AS by_day", &[])
+        .await;
+    assert_eq!(selection(cx), selected("Orders by day"));
+    app.save(cx, "Customers", "SELECT 2 AS customers", &[])
+        .await;
+    assert_eq!(names(cx), ["Customers", "Orders by day"]);
+    assert_eq!(selection(cx), selected("Orders by day"));
+    app.press(cx, "up");
+    assert_eq!(selection(cx), selected("Customers"));
+    app.press(cx, "down");
+    assert_eq!(selection(cx), selected("Orders by day"));
+    // Open acts on the highlighted query.
+    app.press(cx, "secondary-enter");
+    let opened = app.editors(cx).last().cloned().expect("an editor opened");
+    assert_eq!(app.text(cx, &opened), "SELECT 1 AS by_day");
 }
 
 #[gpui_kit::test]

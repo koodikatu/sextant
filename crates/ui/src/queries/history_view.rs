@@ -14,15 +14,15 @@ use gpui_kit::component::select::{Select, SelectEvent, SelectState};
 use gpui_kit::component::{IndexPath, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Entity, FocusHandle, Focusable, IntoElement,
-    PromptButton, PromptLevel, Render, RenderOnce, Role, SharedString, Subscription, Task,
-    TestSupportExt as _, WeakEntity, Window, div, prelude::*, relative,
+    PromptButton, PromptLevel, Render, Role, SharedString, Subscription, Task, TestSupportExt as _,
+    WeakEntity, Window, div, prelude::*, relative,
 };
 use sextant_core::connection::ProfileId;
 use sextant_store::queries::{HistoryEntry, HistoryFilter, HistoryPage, Status};
 
 use super::details::{
-    PREVIEW_CHARS, connection_name, entry_note, fact, list_row, sql_block, status_color,
-    status_label, time_text,
+    PREVIEW_CHARS, connection_name, entry_note, fact, list_row, render_list, sql_block,
+    status_color, status_label, time_text,
 };
 use super::{
     DeleteQuery, Destination, LIST_KEY_CONTEXT, LibraryState, OpenQueryInNewEditor,
@@ -496,16 +496,14 @@ impl QueryHistoryView {
                     })
                     .ok();
             });
-        // The list takes its new rows when it is rendered, and keeps its highlight on the row
-        // number it had: render it first, then highlight the selected entry's row.
-        let list = RenderOnce::render(list, window, cx).into_any_element();
-        if std::mem::take(&mut self.highlight_outdated) {
-            let row = self.selected.map(IndexPath::new);
-            self.list.update(cx, |list, cx| {
-                list.set_selected_index(row, window, cx);
-            });
-        }
-        list
+        render_list(
+            list,
+            &self.list,
+            self.selected,
+            &mut self.highlight_outdated,
+            window,
+            cx,
+        )
     }
 
     fn render_details(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {

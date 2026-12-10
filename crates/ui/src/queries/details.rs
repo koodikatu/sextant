@@ -3,10 +3,11 @@
 use std::ops::Range;
 use std::time::SystemTime;
 
-use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
+use gpui_kit::component::command::{Command, CommandState};
+use gpui_kit::component::{ActiveTheme as _, IndexPath, h_flex, v_flex};
 use gpui_kit::{
-    App, FontWeight, IntoElement, Role, SharedString, StyledText, TestSupportExt as _, div,
-    prelude::*,
+    AnyElement, App, Entity, FontWeight, IntoElement, RenderOnce, Role, SharedString, StyledText,
+    TestSupportExt as _, Window, div, prelude::*,
 };
 use jiff::tz::TimeZone;
 use sextant_core::connection::ProfileId;
@@ -19,6 +20,27 @@ use crate::theme::{ActiveTokens as _, Color, Tokens, scale};
 
 /// The most characters of a query a list row shows.
 pub const PREVIEW_CHARS: usize = 240;
+
+/// Renders a query view's `list`, whose state is `state`. When `rows_changed`, it then moves the
+/// list's highlight to `selected`, the row the view's actions use, and clears `rows_changed`.
+///
+/// The list takes its new rows when it is rendered, and keeps its highlight on the row number it
+/// had, which can hold another query by then: so it is rendered first, then highlighted.
+pub fn render_list(
+    list: Command,
+    state: &Entity<CommandState>,
+    selected: Option<usize>,
+    rows_changed: &mut bool,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    let list = RenderOnce::render(list, window, cx).into_any_element();
+    if std::mem::take(rows_changed) {
+        let row = selected.map(IndexPath::new);
+        state.update(cx, |state, cx| state.set_selected_index(row, window, cx));
+    }
+    list
+}
 
 /// How a status is named in the interface.
 pub fn status_label(status: Status, cx: &App) -> SharedString {
