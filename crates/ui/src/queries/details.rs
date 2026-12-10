@@ -50,12 +50,14 @@ pub fn time_text(time: SystemTime) -> SharedString {
     }
 }
 
-/// The name of the saved connection `id`, or a note that it was deleted.
+/// The name of the saved connection `id`, "saved name · database" when it ran on another
+/// database of the saved connection's server (also in an earlier run of the app), or a note that
+/// the connection was deleted.
 pub fn connection_name(id: &ProfileId, cx: &App) -> SharedString {
     manager(cx)
         .read(cx)
-        .profile(id)
-        .map(|profile| SharedString::from(profile.name.clone()))
+        .connection_name(id, cx)
+        .map(SharedString::from)
         .unwrap_or_else(|| t!(cx, "queries-deleted-connection"))
 }
 

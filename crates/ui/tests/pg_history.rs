@@ -1,13 +1,14 @@
 //! The query history of statements run against a real PostgreSQL server: what each statement
-//! recorded, how it ended, and that a connection that keeps no history records nothing. The UI
-//! runs headless and the history database is in memory; the connection, the query engine and
-//! the server are real.
+//! recorded, how it ended, that a connection that keeps no history records nothing, and that an
+//! entry run on another database of a saved connection opens that database again after a
+//! restart. The UI runs headless and the history database is in memory or in a temporary file;
+//! the connection, the query engine and the server are real.
 
 // The harness below is shared by the tests, which clippy doesn't count as test code; a failed
 // setup step should fail the test loudly.
 #![allow(clippy::unwrap_used)]
 
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AnyWindowHandle, App, AppContext as _, Entity, TestAppContext};
@@ -17,7 +18,7 @@ use sextant_pg::test_support::TestDatabase;
 use sextant_pg::{ConnectParams, Outcome};
 use sextant_store::keychain::{Keychain, KeychainError};
 use sextant_store::profiles::PROFILES_FILE;
-use sextant_store::queries::{HistoryEntry, HistoryFilter, Status};
+use sextant_store::queries::{DATABASE_FILE, HistoryEntry, HistoryFilter, NewEntry, Status};
 use sextant_ui::connections;
 use sextant_ui::queries;
 use sextant_ui::sql_editor::SqlEditor;
@@ -64,6 +65,19 @@ impl Database {
 
     fn params(&self) -> ConnectParams {
         self.db.as_ref().unwrap().connect_params()
+    }
+
+    /// Another database on the same server, set up with `statements`, and its name.
+    fn create_another(&self, statements: &[&str]) -> String {
+        let db = self.db.as_ref().unwrap();
+        self.runtime.block_on(async {
+            let other = db.create_another().await.unwrap();
+            let client = other.connect().await.unwrap();
+            for statement in statements {
+                client.batch_execute(statement).await.unwrap();
+            }
+            other.name().to_owned()
+        })
     }
 
     fn profile(&self, name: &str, keep_history: bool) -> ConnectionProfile {
@@ -297,4 +311,104 @@ async fn a_connection_that_keeps_no_history_records_nothing(cx: &mut TestAppCont
         .map(|entry| entry.sql)
         .collect();
     assert_eq!(texts, ["SELECT 'kept'"]);
+}
+
+#[gpui_kit::test]
+async fn an_entry_run_on_another_database_opens_that_database_again_after_a_restart(
+    cx: &mut TestAppContext,
+) {
+    let db = Database::create();
+    let other = db.create_another(&[
+        "CREATE TABLE only_here (n int)",
+        "INSERT INTO only_here VALUES (7)",
+    ]);
+    let app = Harness::open(cx, &db).await;
+    let saved = app.connection(cx, db.profile("Local", true)).await;
+    // The history in a file, opened again as the next run of the app opens it.
+    let path = app._dir.path().join(DATABASE_FILE);
+    cx.update(|cx| queries::open(path.clone(), cx)).await;
+
+    // An earlier run ran the statement on the other database, opened from the schema browser:
+    // the entry names the saved connection and that database. No profile of this run has the id.
+    let earlier = ProfileId::on_database(&saved, &other);
+    let entry = NewEntry {
+        connection: earlier.clone(),
+        sql: String::from("SELECT n FROM only_here"),
+        executed_at: SystemTime::now() - Duration::from_secs(60),
+        duration: Duration::from_millis(3),
+        rows: Some(1),
+        status: Status::Succeeded,
+        error: None,
+    };
+    cx.update(|cx| queries::library(cx).update(cx, |library, cx| library.record(entry, cx)));
+    app.render(cx);
+    cx.update(|cx| queries::open(path.clone(), cx)).await;
+    app.render(cx);
+    let manager = cx.update(|cx| connections::manager(cx));
+    assert!(cx.update(|cx| manager.read(cx).profile(&earlier).is_none()));
+    let name = cx.update(|cx| manager.read(cx).connection_name(&earlier, cx));
+    assert_eq!(name, Some(format!("Local · {other}")));
+
+    // The history's filter offers it; opening the entry in a new editor and running it runs on
+    // that database again (the table exists only there), and records under the same id.
+    app.press(cx, "secondary-shift-h");
+    let view = app
+        .workspace
+        .read_with(cx, |workspace, _| workspace.history_view())
+        .unwrap();
+    app.render(cx);
+    let offered = view.read_with(cx, |view, _| {
+        view.connection_choices()
+            .any(|(label, id)| id == Some(&earlier) && label == format!("Local · {other}"))
+    });
+    assert!(offered, "the filter offers the other database");
+    view.update(cx, |view, cx| {
+        view.set_connection_filter(Some(earlier.clone()), cx)
+    });
+    app.render(cx);
+    assert_eq!(view.read_with(cx, |view, _| view.entries().len()), 1);
+    app.press(cx, "secondary-enter");
+    let editor = app
+        .workspace
+        .read_with(cx, |workspace, _| workspace.tabs_of::<SqlEditor>().last())
+        .unwrap();
+    assert_eq!(
+        editor.read_with(cx, |editor, _| editor.connection().cloned()),
+        Some(earlier.clone())
+    );
+    app.press(cx, "secondary-enter");
+    assert_eq!(ended(cx, &editor).await, Phase::Ended(Outcome::Completed));
+    app.render(cx);
+
+    let entries = history(cx).await;
+    let found: Vec<(&ProfileId, &str, Status, Option<u64>)> = entries
+        .iter()
+        .map(|entry| {
+            (
+                &entry.connection,
+                entry.sql.as_str(),
+                entry.status,
+                entry.rows,
+            )
+        })
+        .collect();
+    assert_eq!(
+        found,
+        [
+            (
+                &earlier,
+                "SELECT n FROM only_here",
+                Status::Succeeded,
+                Some(1)
+            ),
+            (
+                &earlier,
+                "SELECT n FROM only_here",
+                Status::Succeeded,
+                Some(1)
+            ),
+        ]
+    );
+    let opened_on = cx.update(|cx| manager.read(cx).profile(&earlier).unwrap().database.clone());
+    assert_eq!(opened_on, other);
 }

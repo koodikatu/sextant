@@ -928,6 +928,55 @@ async fn a_saved_connection_opens_on_another_database_without_changing_it(cx: &m
 }
 
 #[gpui_kit::test]
+async fn a_connection_on_another_database_from_an_earlier_run_is_named_and_made_again(
+    cx: &mut TestAppContext,
+) {
+    let app = Harness::open(cx).await;
+    let id = app
+        .create(cx, profile("Orders", "orders.example.test"), None)
+        .await;
+    let manager = cx.update(|cx| manager(cx));
+    let name = |cx: &mut TestAppContext, id: &ProfileId| {
+        cx.update(|cx| manager.read(cx).connection_name(id, cx))
+    };
+    let resolve = |cx: &mut TestAppContext, id: &ProfileId| {
+        cx.update(|cx| manager.update(cx, |m, cx| m.resolve(id, cx)))
+    };
+    // As the query history recorded it in an earlier run: no profile has this id now.
+    let archive = ProfileId::on_database(&id, "archive");
+    let gone = ProfileId::on_database(&ProfileId::new("missing"), "archive");
+
+    assert_eq!(name(cx, &id).as_deref(), Some("Orders"));
+    assert_eq!(name(cx, &archive).as_deref(), Some("Orders · archive"));
+    assert_eq!(name(cx, &gone), None, "its saved connection was deleted");
+    assert_eq!(name(cx, &ProfileId::new("missing")), None);
+    assert!(
+        cx.update(|cx| manager.read(cx).on_databases().next().is_none()),
+        "naming it opens nothing"
+    );
+
+    assert_eq!(resolve(cx, &id).as_ref(), Some(&id));
+    assert_eq!(
+        resolve(cx, &archive).as_ref(),
+        Some(&archive),
+        "made again under the same id"
+    );
+    let made = cx.update(|cx| manager.read(cx).profile(&archive).cloned());
+    let made = made.expect("the profile of the other database exists again");
+    assert_eq!(made.database, "archive");
+    assert_eq!(made.host, "orders.example.test");
+    assert_eq!(resolve(cx, &archive).as_ref(), Some(&archive), "and stays");
+    assert_eq!(cx.update(|cx| manager.read(cx).on_databases().count()), 1);
+    assert_eq!(
+        resolve(cx, &ProfileId::on_database(&id, "shop")).as_ref(),
+        Some(&id),
+        "the saved profile's own database is the saved profile"
+    );
+    assert_eq!(resolve(cx, &gone), None);
+    assert_eq!(resolve(cx, &ProfileId::new("missing")), None);
+}
+
+#[gpui_kit::test]
 async fn an_unreadable_profile_file_is_reported_in_the_sidebar(cx: &mut TestAppContext) {
     let app = Harness::open_with(cx, |path| {
         std::fs::write(path, "this is = not [valid toml").unwrap();

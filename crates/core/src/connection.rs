@@ -48,6 +48,21 @@ impl ProfileId {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    /// The identity of the saved profile `saved` opened on another database of its server,
+    /// `database` (ADR 0023): the saved id, a slash and the database's name. Saved ids never
+    /// contain a slash, so it is no saved profile's, and [`ProfileId::on_database_of`] gives the
+    /// saved id and the database back, also in a later run of the app.
+    pub fn on_database(saved: &ProfileId, database: &str) -> Self {
+        Self(format!("{saved}/{database}"))
+    }
+
+    /// The saved profile and the database this id names, when it is one that
+    /// [`ProfileId::on_database`] made; `None` for a saved profile's own id.
+    pub fn on_database_of(&self) -> Option<(ProfileId, &str)> {
+        let (saved, database) = self.0.split_once('/')?;
+        (!saved.is_empty() && !database.is_empty()).then(|| (ProfileId::new(saved), database))
+    }
 }
 
 impl fmt::Display for ProfileId {
@@ -606,5 +621,35 @@ mod tests {
         assert_eq!(id.as_str(), "0b6c");
         assert_eq!(id.to_string(), "0b6c");
         assert_eq!(id, ProfileId::new(String::from("0b6c")));
+        assert_eq!(
+            id.on_database_of(),
+            None,
+            "a saved id names no other database"
+        );
+    }
+
+    #[test]
+    fn an_id_on_another_database_names_its_saved_profile_and_database() {
+        let saved = ProfileId::new("0b6c");
+        let id = ProfileId::on_database(&saved, "archive");
+        assert_eq!(id.as_str(), "0b6c/archive");
+        assert_eq!(id.on_database_of(), Some((saved.clone(), "archive")));
+        // A database name may itself contain a slash: the saved id never does.
+        let id = ProfileId::on_database(&saved, "a/b");
+        assert_eq!(id.on_database_of(), Some((saved, "a/b")));
+        assert_eq!(ProfileId::new("/archive").on_database_of(), None);
+        assert_eq!(ProfileId::new("0b6c/").on_database_of(), None);
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn ids_on_other_databases_round_trip(
+            saved in "[0-9a-f-]{1,36}",
+            database in "\\PC{1,63}",
+        ) {
+            let saved = ProfileId::new(saved);
+            let id = ProfileId::on_database(&saved, &database);
+            proptest::prop_assert_eq!(id.on_database_of(), Some((saved, database.as_str())));
+        }
     }
 }

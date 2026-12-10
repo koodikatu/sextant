@@ -60,6 +60,9 @@ fn store() -> QueryStore {
 
 fn search(c: &mut Criterion) {
     let store = store();
+    c.bench_function("history/connections", |b| {
+        b.iter(|| store.history_connections().unwrap())
+    });
     let mut search = |name: &str, filter: HistoryFilter| {
         c.bench_function(name, |b| {
             b.iter(|| store.search_history(&filter, SHOWN).unwrap())
