@@ -3,7 +3,7 @@
 
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::{Arc, PoisonError};
+use std::sync::{Arc, PoisonError, Weak};
 use std::task::Poll;
 use std::time::Duration;
 
@@ -12,7 +12,7 @@ use sextant_core::connection::SslMode;
 use sextant_core::transaction::TransactionState;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio_postgres::config::SslMode as PgSslMode;
-use tokio_postgres::{AsyncMessage, CancelToken, Client, SimpleQueryMessage};
+use tokio_postgres::{AsyncMessage, CancelToken, Client, SimpleQueryMessage, Statement};
 
 use crate::connect::{ChannelBinding, ConnectParams, TargetSession, connection_attempt};
 use crate::error::{ConnectError, LostReason, Notice, QueryError};
@@ -20,6 +20,7 @@ use crate::operation::{self, CancelRequest, Control, Interruption, Operation};
 use crate::runtime::RuntimeHandle;
 use crate::socket::{Address, Socket, Target};
 use crate::tls::{self, Attempt, ChannelBindingProblem, Connector, Encryption, TlsStream};
+use crate::type_lookup::TypeSource;
 use crate::wire::{self, Observer, Ready};
 
 /// How long delivering a cancel request may take when the connection has no timeout.
@@ -172,6 +173,9 @@ struct SessionInner {
     queue: std::sync::Mutex<Option<oneshot::Receiver<()>>>,
     runtime: RuntimeHandle,
     cancel_timeout: Duration,
+    /// Where the types of the session's statements are looked up: on the user's session, the
+    /// metadata session.
+    types: TypeSource,
 }
 
 impl std::fmt::Debug for Session {
@@ -357,6 +361,11 @@ impl Session {
         result.map_err(|err| err.into_query_error(control.is_canceled()))
     }
 
+    /// A reference to this session that doesn't keep it open.
+    pub(crate) fn downgrade(&self) -> WeakSession {
+        WeakSession(Arc::downgrade(&self.inner))
+    }
+
     /// The control of a new operation on this session, which cancels with a cancel request.
     pub(crate) fn control(&self) -> Arc<Control> {
         Control::for_session(CancelRequest {
@@ -377,6 +386,21 @@ impl Session {
     /// The driver's client, for an operation that has its turn.
     pub(crate) fn client(&self) -> &Client {
         &self.inner.client
+    }
+
+    /// Prepares `sql` for an operation that has its turn. The types the driver doesn't know are
+    /// looked up on the connection's metadata session, never on this one (see
+    /// [`TypeSource::look_up`]), so nothing but `sql` runs here. Check `control` afterwards: a
+    /// cancel while the lookup waited reaches no statement on this session.
+    pub(crate) async fn prepare(
+        &self,
+        control: &Control,
+        sql: &str,
+    ) -> Result<Statement, tokio_postgres::Error> {
+        self.inner
+            .client
+            .prepare_with_type_lookup(sql, |oids| self.inner.types.look_up(control, oids))
+            .await
     }
 
     /// A place at the end of the queue of operations, for an operation being started. Taken
@@ -445,6 +469,17 @@ impl Session {
             receiver,
             listener: self.inner.notices.clone(),
         }
+    }
+}
+
+/// A [`Session`] that may have been closed: it doesn't keep the session open.
+#[derive(Clone)]
+pub(crate) struct WeakSession(Weak<SessionInner>);
+
+impl WeakSession {
+    /// The session, while something else keeps it open.
+    pub(crate) fn upgrade(&self) -> Option<Session> {
+        self.0.upgrade().map(|inner| Session { inner })
     }
 }
 
@@ -629,6 +664,7 @@ async fn open(runtime: RuntimeHandle, params: ConnectParams) -> Result<Connectio
             open_session(SessionKind::User, &runtime, &params, &user, &attempts),
             open_session(SessionKind::Metadata, &runtime, &params, &user, &attempts),
         )?;
+        user_session.inner.types.set_metadata(metadata.downgrade());
         Ok(Connection {
             user: user_session,
             metadata,
@@ -812,6 +848,7 @@ async fn open_once(
             queue: std::sync::Mutex::new(None),
             runtime: runtime.clone(),
             cancel_timeout: params.connect_timeout.unwrap_or(CANCEL_TIMEOUT),
+            types: TypeSource::default(),
         }),
     })
 }

@@ -228,6 +228,29 @@ impl Client {
         self.prepare_typed(query, &[]).await
     }
 
+    /// Like [`prepare`](Client::prepare), but never runs a query of its own on this connection.
+    ///
+    /// `prepare` looks up the parameter and column types the client doesn't know, such as enums,
+    /// domains, composites and extension types, with queries on `pg_catalog` on this connection,
+    /// inside whatever transaction is open there. This method passes their OIDs to `lookup`
+    /// instead, once each, and uses the types it returns, so the caller can look them up
+    /// elsewhere, such as on another connection to the same database. `lookup` is not called when
+    /// every type is built in or in the client's type cache, and what it returns is not cached.
+    ///
+    /// A type `lookup` doesn't return becomes a [`Kind::Simple`](crate::types::Kind::Simple) type
+    /// named by its OID, with an empty schema.
+    pub async fn prepare_with_type_lookup<F, Fut>(
+        &self,
+        query: &str,
+        lookup: F,
+    ) -> Result<Statement, Error>
+    where
+        F: FnOnce(Vec<Oid>) -> Fut,
+        Fut: Future<Output = Vec<Type>>,
+    {
+        prepare::prepare_with_type_lookup(&self.inner, query, lookup).await
+    }
+
     /// Like `prepare`, but allows the types of query parameters to be explicitly specified.
     ///
     /// The list of types may be smaller than the number of parameters - the types of the remaining parameters will be

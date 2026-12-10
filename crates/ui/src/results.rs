@@ -24,7 +24,7 @@ mod selection;
 mod set;
 mod source;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 mod viewer;
 
 use gpui_kit::{App, actions};

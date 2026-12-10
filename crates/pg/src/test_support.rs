@@ -66,7 +66,7 @@ use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use testcontainers_modules::testcontainers::{
     ContainerAsync, ContainerRequest, CopyTargetOptions, ImageExt, TestcontainersError,
 };
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -313,6 +313,55 @@ impl TestServer {
         }
     }
 
+    /// Starts PostgreSQL `major` in a new container that logs every statement it runs
+    /// (`log_statement = 'all'`). Read the log with [`TestServer::logged_statements`]. The
+    /// container is removed when the server is dropped.
+    pub async fn start_logging_statements(major: u32) -> Result<Self, Error> {
+        Self::start_container(image(major).with_cmd(STATEMENT_LOG_SETTINGS)).await
+    }
+
+    /// Every statement the server has logged until now, in order, on a server started with
+    /// [`TestServer::start_logging_statements`].
+    ///
+    /// Runs a statement of its own on a new session, which marks the end, and reads the log up
+    /// to it: whatever was logged before that statement ran is in the result.
+    pub async fn logged_statements(&self) -> Result<Vec<LoggedStatement>, Error> {
+        let container = self.container.as_ref().ok_or_else(|| {
+            Error::Tool("the server's log needs a server started by the test harness".into())
+        })?;
+        let marker = format!("end of the log {}", unique_database_name());
+        connect(&self.config)
+            .await?
+            .simple_query(&format!("SELECT '{marker}'"))
+            .await?;
+        let mut log = container.stderr(true);
+        let mut statements: Vec<LoggedStatement> = Vec::new();
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let read = log
+                .read_line(&mut line)
+                .await
+                .map_err(|err| Error::Tool(format!("cannot read the server's log: {err}")))?;
+            if read == 0 {
+                return Err(Error::Tool("the server's log ended early".into()));
+            }
+            if line.contains(&marker) {
+                return Ok(statements);
+            }
+            match parse_log_line(&line) {
+                LogLine::Statement(statement) => statements.push(statement),
+                LogLine::Continued(more) => {
+                    if let Some(last) = statements.last_mut() {
+                        last.sql.push('\n');
+                        last.sql.push_str(more);
+                    }
+                }
+                LogLine::Other => {}
+            }
+        }
+    }
+
     /// Creates a new, empty database with a unique name. It lives as long as the server.
     pub async fn create_database(&self) -> Result<TestDatabase, Error> {
         let name = unique_database_name();
@@ -337,6 +386,66 @@ fn image(major: u32) -> ContainerRequest<Postgres> {
         .with_password(PASSWORD)
         .with_db_name(ADMIN_DATABASE)
         .with_tag(format!("{major}-alpine"))
+}
+
+/// The server settings of [`TestServer::start_logging_statements`]: the module's own (`fsync`
+/// off), every statement logged, and each log line starting with the server process's ID.
+const STATEMENT_LOG_SETTINGS: [&str; 6] = [
+    "-c",
+    "fsync=off",
+    "-c",
+    "log_statement=all",
+    "-c",
+    "log_line_prefix=%p|",
+];
+
+/// A statement the server logged. See [`TestServer::logged_statements`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LoggedStatement {
+    /// The server process that ran it: the session's `pg_backend_pid()`.
+    pub process_id: u32,
+    /// The statement's text, as the session sent it.
+    pub sql: String,
+}
+
+/// What a line of the server's log says.
+#[derive(Debug, PartialEq, Eq)]
+enum LogLine<'a> {
+    /// A statement starts: sent with the simple query protocol, or executed through the extended
+    /// protocol (the statement or portal name is left out).
+    Statement(LoggedStatement),
+    /// The next line of the statement before.
+    Continued(&'a str),
+    /// Anything else.
+    Other,
+}
+
+/// Reads a line of the log of a server with [`STATEMENT_LOG_SETTINGS`].
+fn parse_log_line(line: &str) -> LogLine<'_> {
+    let line = line.strip_suffix('\n').unwrap_or(line);
+    if let Some(more) = line.strip_prefix('\t') {
+        return LogLine::Continued(more);
+    }
+    let Some((process_id, message)) = line.split_once('|') else {
+        return LogLine::Other;
+    };
+    let Ok(process_id) = process_id.parse() else {
+        return LogLine::Other;
+    };
+    let sql = if let Some(sql) = message.strip_prefix("LOG:  statement: ") {
+        sql
+    } else if let Some(execute) = message.strip_prefix("LOG:  execute ") {
+        match execute.split_once(": ") {
+            Some((_, sql)) => sql,
+            None => return LogLine::Other,
+        }
+    } else {
+        return LogLine::Other;
+    };
+    LogLine::Statement(LoggedStatement {
+        process_id,
+        sql: sql.to_owned(),
+    })
 }
 
 /// Who may connect to the TLS test server, and how. The first matching line wins.
@@ -980,6 +1089,38 @@ mod tests {
     use super::*;
 
     const SUPPORTED: &str = r#"["15", "16", "17", "18", "19"]"#;
+
+    #[test]
+    fn log_lines_give_the_statements_and_who_ran_them() {
+        let statement = |process_id, sql: &str| {
+            LogLine::Statement(LoggedStatement {
+                process_id,
+                sql: sql.to_owned(),
+            })
+        };
+        assert_eq!(
+            parse_log_line("42|LOG:  statement: SELECT 1\n"),
+            statement(42, "SELECT 1")
+        );
+        assert_eq!(
+            parse_log_line("7|LOG:  execute s3: SELECT $1: x"),
+            statement(7, "SELECT $1: x")
+        );
+        assert_eq!(
+            parse_log_line("7|LOG:  execute <unnamed>: COMMIT"),
+            statement(7, "COMMIT")
+        );
+        assert_eq!(parse_log_line("\tFROM t\n"), LogLine::Continued("FROM t"));
+        for other in [
+            "7|DETAIL:  parameters: $1 = '1'",
+            "7|LOG:  execute without a colon",
+            "7|LOG:  database system is ready to accept connections",
+            "x|LOG:  statement: SELECT 1",
+            "initdb: done",
+        ] {
+            assert_eq!(parse_log_line(other), LogLine::Other, "{other}");
+        }
+    }
 
     #[test]
     fn extra_settings_go_into_the_tls_servers_configuration() {

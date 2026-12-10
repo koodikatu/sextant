@@ -64,7 +64,100 @@ pub async fn prepare(
     types: &[Type],
 ) -> Result<Statement, Error> {
     let name = format!("s{}", NEXT_ID.fetch_add(1, Ordering::SeqCst));
-    let buf = encode(client, &name, query, types)?;
+    let (parameter_oids, fields) = describe(client, &name, query, types).await?;
+
+    let mut parameters = vec![];
+    for oid in parameter_oids {
+        parameters.push(get_type(client, oid).await?);
+    }
+
+    let mut columns = vec![];
+    for field in fields {
+        let type_ = get_type(client, field.type_oid).await?;
+        columns.push(field.into_column(type_));
+    }
+
+    Ok(Statement::new(client, name, parameters, columns))
+}
+
+/// Like `prepare`, but the types the client doesn't know are looked up with `lookup` instead of
+/// with queries on this connection.
+pub async fn prepare_with_type_lookup<F, Fut>(
+    client: &Arc<InnerClient>,
+    query: &str,
+    lookup: F,
+) -> Result<Statement, Error>
+where
+    F: FnOnce(Vec<Oid>) -> Fut,
+    Fut: Future<Output = Vec<Type>>,
+{
+    let name = format!("s{}", NEXT_ID.fetch_add(1, Ordering::SeqCst));
+    let (parameter_oids, fields) = describe(client, &name, query, &[]).await?;
+
+    let known = |oid: Oid| Type::from_oid(oid).or_else(|| client.type_(oid));
+    let mut unknown: Vec<Oid> = vec![];
+    for oid in parameter_oids
+        .iter()
+        .copied()
+        .chain(fields.iter().map(|field| field.type_oid))
+    {
+        if known(oid).is_none() && !unknown.contains(&oid) {
+            unknown.push(oid);
+        }
+    }
+    let found = if unknown.is_empty() {
+        vec![]
+    } else {
+        lookup(unknown).await
+    };
+    let type_of = |oid: Oid| {
+        known(oid)
+            .or_else(|| found.iter().find(|type_| type_.oid() == oid).cloned())
+            .unwrap_or_else(|| Type::new(oid.to_string(), oid, Kind::Simple, String::new()))
+    };
+
+    let parameters = parameter_oids.into_iter().map(type_of).collect();
+    let columns = fields
+        .into_iter()
+        .map(|field| {
+            let type_ = type_of(field.type_oid);
+            field.into_column(type_)
+        })
+        .collect();
+
+    Ok(Statement::new(client, name, parameters, columns))
+}
+
+/// A result column as the server describes it, before its type is known.
+struct FieldDescription {
+    name: String,
+    table_oid: Oid,
+    column_id: i16,
+    type_modifier: i32,
+    type_oid: Oid,
+}
+
+impl FieldDescription {
+    fn into_column(self, type_: Type) -> Column {
+        Column {
+            name: self.name,
+            table_oid: Some(self.table_oid).filter(|n| *n != 0),
+            column_id: Some(self.column_id).filter(|n| *n != 0),
+            type_modifier: self.type_modifier,
+            r#type: type_,
+        }
+    }
+}
+
+/// Parses and describes `query` as the statement `name`: the type OIDs of its parameters, and its
+/// result columns.
+async fn describe(
+    client: &Arc<InnerClient>,
+    name: &str,
+    query: &str,
+    types: &[Type],
+) -> Result<(Vec<Oid>, Vec<FieldDescription>), Error> {
+    let buf = encode(client, name, query, types)?;
     let mut responses = client.send(RequestMessages::Single(FrontendMessage::Raw(buf)))?;
 
     match responses.next().await? {
@@ -83,30 +176,26 @@ pub async fn prepare(
         _ => return Err(Error::unexpected_message()),
     };
 
-    let mut parameters = vec![];
-    let mut it = parameter_description.parameters();
-    while let Some(oid) = it.next().map_err(Error::parse)? {
-        let type_ = get_type(client, oid).await?;
-        parameters.push(type_);
-    }
+    let parameters: Vec<Oid> = parameter_description
+        .parameters()
+        .collect()
+        .map_err(Error::parse)?;
 
-    let mut columns = vec![];
+    let mut fields = vec![];
     if let Some(row_description) = row_description {
         let mut it = row_description.fields();
         while let Some(field) = it.next().map_err(Error::parse)? {
-            let type_ = get_type(client, field.type_oid()).await?;
-            let column = Column {
+            fields.push(FieldDescription {
                 name: field.name().to_string(),
-                table_oid: Some(field.table_oid()).filter(|n| *n != 0),
-                column_id: Some(field.column_id()).filter(|n| *n != 0),
+                table_oid: field.table_oid(),
+                column_id: field.column_id(),
                 type_modifier: field.type_modifier(),
-                r#type: type_,
-            };
-            columns.push(column);
+                type_oid: field.type_oid(),
+            });
         }
     }
 
-    Ok(Statement::new(client, name, parameters, columns))
+    Ok((parameters, fields))
 }
 
 fn prepare_rec<'a>(

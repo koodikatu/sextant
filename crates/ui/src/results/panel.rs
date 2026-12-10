@@ -1402,6 +1402,29 @@ impl ResultsPanel {
         self.applying.is_some()
     }
 
+    /// How many rows have changes that were not applied, in all the results shown. New
+    /// results replace them, so the workspace asks before it shows any.
+    pub fn staged_changes(&self, cx: &App) -> usize {
+        self.tabs
+            .iter()
+            .map(|tab| tab.table.read(cx).delegate().set().edits().counts().total())
+            .sum()
+    }
+
+    /// Shows the first result that has changes not applied, and opens their review. Does
+    /// nothing if there are none.
+    pub fn review_staged_changes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let staged = self
+            .tabs
+            .iter()
+            .position(|tab| !tab.table.read(cx).delegate().set().edits().is_empty());
+        let Some(index) = staged else {
+            return;
+        };
+        self.activate(index, window, cx);
+        self.review_changes(window, cx);
+    }
+
     /// Opens the review of the changes of the result shown: the SQL that will run. Applying
     /// them from there runs it.
     pub fn review_changes(&mut self, window: &mut Window, cx: &mut Context<Self>) {

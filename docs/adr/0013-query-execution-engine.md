@@ -78,5 +78,5 @@ it (development rules §4).
   its snapshot and locks. If that turns out to matter, a patched driver (#55 is the natural
   place) can fetch from the unnamed portal with a row limit behind the same `Execution` API.
 - Preparing a statement makes `tokio-postgres` look up result types it doesn't know (enums,
-  domains, extension types) with a read-only catalog query on the user's session. #60 moves
-  those lookups off the user's session.
+  domains, extension types) with a read-only catalog query on the same session. The engine
+  hands those lookups to the metadata session instead (#60, ADR 0021).

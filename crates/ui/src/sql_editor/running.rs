@@ -41,6 +41,7 @@ use crate::safety::Stopped;
 use crate::schema_model::existing_schema_model;
 use crate::t;
 use crate::theme::{ActiveTokens as _, scale};
+use crate::workspace::ReplaceResults;
 
 /// How long the statements of a run stay highlighted after it starts.
 pub const FLASH_DURATION: Duration = Duration::from_millis(600);
@@ -148,6 +149,9 @@ pub enum RunNotice {
     /// The safety checks stopped the script: the user declined to run its destructive
     /// statements, or the read-only connection refused it.
     Stopped(Stopped),
+    /// The script would replace results whose row changes were not applied, and the user
+    /// chose to keep them, or to review them first.
+    ChangesKept,
 }
 
 impl RunNotice {
@@ -162,6 +166,7 @@ impl RunNotice {
             Self::ConnectFailed(reason) => reason.clone(),
             Self::Stopped(Stopped::Declined) => t!(cx, "run-notice-declined"),
             Self::Stopped(Stopped::Refused) => t!(cx, "run-notice-refused"),
+            Self::ChangesKept => t!(cx, "run-notice-changes-kept"),
         }
     }
 }
@@ -512,8 +517,12 @@ impl SqlEditor {
         }
     }
 
-    /// Runs `script` on `connection`, which is open, once the safety checks let it. When they
-    /// stop it, the status line says why.
+    /// Runs `script` on `connection`, which is open, once the results it replaces may go and
+    /// the safety checks let it. Results with row changes that were not applied are replaced
+    /// only if the user agrees ([`Workspace::ask_before_replacing_results`]). When the script
+    /// doesn't run, the status line says why.
+    ///
+    /// [`Workspace::ask_before_replacing_results`]: crate::workspace::Workspace::ask_before_replacing_results
     fn execute(
         &mut self,
         connection: ProfileId,
@@ -521,11 +530,50 @@ impl SqlEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // A confirmation takes the focus: give it back to the editor once it is answered.
+        let had_focus = self.editor.focus_handle(cx).contains_focused(window, cx);
+        let Some(workspace) = self.workspace.as_ref().and_then(WeakEntity::upgrade) else {
+            // No results panel to replace.
+            return self.check_and_launch(connection, script, had_focus, window, cx);
+        };
+        let editor = cx.weak_entity();
+        workspace.update(cx, |workspace, cx| {
+            workspace.ask_before_replacing_results(window, cx, move |answer, window, cx| {
+                editor
+                    .update(cx, |this, cx| match answer {
+                        ReplaceResults::Replace => {
+                            this.check_and_launch(connection, script, had_focus, window, cx)
+                        }
+                        ReplaceResults::Review => {
+                            // The review has the focus now.
+                            this.notify_run(RunNotice::ChangesKept, cx);
+                        }
+                        ReplaceResults::Keep => {
+                            this.notify_run(RunNotice::ChangesKept, cx);
+                            if had_focus {
+                                this.editor.update(cx, |state, cx| state.focus(window, cx));
+                            }
+                        }
+                    })
+                    .ok();
+            });
+        });
+    }
+
+    /// Runs `script` on `connection` once the safety checks let it ([`super::guard_script`]).
+    /// When they stop it, the status line says why. With `had_focus`, the editor gets the
+    /// focus back after a confirmation.
+    fn check_and_launch(
+        &mut self,
+        connection: ProfileId,
+        script: Script,
+        had_focus: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let editor = cx.weak_entity();
         let declined = editor.clone();
         let checked = script.clone();
-        // A confirmation takes the focus: give it back to the editor once it is answered.
-        let had_focus = self.editor.focus_handle(cx).contains_focused(window, cx);
         super::guard_script(
             &connection.clone(),
             &checked,
