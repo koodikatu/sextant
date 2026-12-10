@@ -16,6 +16,7 @@ pub mod schema_browser;
 pub mod schema_model;
 pub mod settings;
 pub mod sql_editor;
+pub mod system_quit;
 pub mod theme;
 pub mod transactions;
 pub mod workspace;

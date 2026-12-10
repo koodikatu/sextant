@@ -335,3 +335,44 @@ async fn without_anything_to_lose_quitting_asks_nothing(cx: &mut TestAppContext)
     assert!(!cx.has_pending_prompt());
     assert!(quit_now.get());
 }
+
+#[gpui_kit::test]
+async fn a_system_quit_with_changes_not_applied_asks_and_replies_later(cx: &mut TestAppContext) {
+    use crate::system_quit::{Answer, answer};
+
+    let app = Harness::open(cx).await;
+    app.only_staged_changes(cx);
+    let ask = |cx: &mut TestAppContext| {
+        let replies = Rc::new(std::cell::RefCell::new(Vec::new()));
+        let sent = replies.clone();
+        let answered = cx.update(|cx| answer(cx, move |quit| sent.borrow_mut().push(quit)));
+        app.render(cx);
+        assert_eq!(answered, Answer::Later);
+        assert_eq!(
+            cx.pending_prompt(),
+            Some((STAGED_ONE.to_owned(), QUIT_DETAIL.to_owned()))
+        );
+        replies
+    };
+
+    // Cancelling keeps the app and the change.
+    let replies = ask(cx);
+    cx.simulate_prompt_answer("Cancel");
+    app.render(cx);
+    assert_eq!(*replies.borrow(), [false]);
+    assert_eq!(app.staged(cx), 1);
+
+    // Reviewing keeps them too, and opens the review.
+    let replies = ask(cx);
+    cx.simulate_prompt_answer("Review changes");
+    app.render(cx);
+    assert_eq!(*replies.borrow(), [false]);
+    assert!(app.has_dialog(cx), "the review is open");
+    app.press(cx, "escape");
+
+    // Quitting without applying quits.
+    let replies = ask(cx);
+    cx.simulate_prompt_answer("Quit without applying");
+    app.render(cx);
+    assert_eq!(*replies.borrow(), [true]);
+}
