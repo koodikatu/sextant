@@ -78,10 +78,20 @@ pub struct Database {
     pub is_template: bool,
     /// Whether it accepts connections.
     pub allows_connections: bool,
+    /// Whether the user has the `CONNECT` privilege on it.
+    pub can_connect: bool,
     /// Whether this is the database the connection is open on. Only its schemas can be loaded.
     pub is_current: bool,
     /// The comment on the database.
     pub comment: Option<String>,
+}
+
+impl Database {
+    /// Whether a user could open it to browse: it accepts connections, the user may connect
+    /// to it, and it isn't a template. The current database always can.
+    pub fn can_be_opened(&self) -> bool {
+        self.is_current || (self.allows_connections && self.can_connect && !self.is_template)
+    }
 }
 
 /// A schema in the current database.
@@ -702,6 +712,44 @@ mod tests {
             "dropped and created again"
         );
         assert_eq!(id.oid.to_string(), "16384");
+    }
+
+    #[test]
+    fn only_databases_the_user_can_connect_to_can_be_opened() {
+        let database = Database {
+            id: ObjectId::new(16_384, "shop"),
+            owner: "app".into(),
+            encoding: "UTF8".into(),
+            is_template: false,
+            allows_connections: true,
+            can_connect: true,
+            is_current: false,
+            comment: None,
+        };
+        assert!(database.can_be_opened());
+        let template = Database {
+            is_template: true,
+            ..database.clone()
+        };
+        assert!(!template.can_be_opened(), "a template");
+        let closed = Database {
+            allows_connections: false,
+            ..database.clone()
+        };
+        assert!(!closed.can_be_opened(), "connections not allowed");
+        let forbidden = Database {
+            can_connect: false,
+            ..database.clone()
+        };
+        assert!(!forbidden.can_be_opened(), "no CONNECT privilege");
+        let current = Database {
+            is_current: true,
+            ..forbidden
+        };
+        assert!(
+            current.can_be_opened(),
+            "the current database is open already"
+        );
     }
 
     fn view(populated: bool) -> SchemaObject {

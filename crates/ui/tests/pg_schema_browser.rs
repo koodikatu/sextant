@@ -98,6 +98,11 @@ struct Database {
 
 impl Database {
     fn create() -> Self {
+        Self::create_with(fixture())
+    }
+
+    /// A test database set up with `statements`.
+    fn create_with(statements: Vec<String>) -> Self {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             .enable_all()
@@ -106,7 +111,7 @@ impl Database {
         let db = runtime.block_on(async {
             let db = TestDatabase::create().await.unwrap();
             let client = db.connect().await.unwrap();
-            for statement in fixture() {
+            for statement in statements {
                 client.batch_execute(&statement).await.unwrap();
             }
             db
@@ -115,6 +120,23 @@ impl Database {
             runtime,
             db: Some(db),
         }
+    }
+
+    fn name(&self) -> &str {
+        self.db.as_ref().unwrap().name()
+    }
+
+    /// Another database on the same server, set up with `statements`, and its name.
+    fn create_another(&self, statements: &[&str]) -> String {
+        let db = self.db.as_ref().unwrap();
+        self.runtime.block_on(async {
+            let other = db.create_another().await.unwrap();
+            let client = other.connect().await.unwrap();
+            for statement in statements {
+                client.batch_execute(statement).await.unwrap();
+            }
+            other.name().to_owned()
+        })
     }
 
     fn profile(&self, name: &str) -> (ConnectionProfile, Secret) {
@@ -538,4 +560,119 @@ fn schema_oid_in(browser: &SchemaBrowser, name: &str) -> Oid {
         .find(|s| s.id.name == name)
         .map(|s| s.id.oid)
         .unwrap()
+}
+
+/// The schemas loaded in `browser`, by name.
+fn schema_names(cx: &mut TestAppContext, browser: &Entity<SchemaBrowser>) -> Vec<String> {
+    browser.read_with(cx, |b, _| {
+        b.tree()
+            .schemas()
+            .iter()
+            .map(|s| s.id.name.clone())
+            .collect()
+    })
+}
+
+#[gpui_kit::test]
+async fn another_database_of_the_server_opens_in_its_own_tab(cx: &mut TestAppContext) {
+    let first = Database::create_with(vec!["CREATE SCHEMA first_only".to_owned()]);
+    let second = first.create_another(&["CREATE SCHEMA second_only"]);
+    let app = Harness::open(cx).await;
+    let id = app.connect(cx, first.profile("Local")).await;
+    let browser = app.browser(cx, &id);
+    wait_for_loads(cx, &browser).await;
+    assert!(schema_names(cx, &browser).contains(&"first_only".to_owned()));
+
+    // "Show databases" opens the folder above the schemas, loading it on the metadata session.
+    app.press(cx, "secondary-shift-d");
+    wait_for_loads(cx, &browser).await;
+    app.render(cx);
+    let (names, current) = browser.read_with(cx, |b, _| {
+        let databases = b.tree().databases();
+        (
+            databases
+                .iter()
+                .map(|d| d.id.name.clone())
+                .collect::<Vec<_>>(),
+            databases
+                .iter()
+                .filter(|d| d.is_current)
+                .map(|d| d.id.name.clone())
+                .collect::<Vec<_>>(),
+        )
+    });
+    assert!(names.contains(&second.as_str().to_owned()), "{names:?}");
+    assert!(!names.iter().any(|name| name.starts_with("template")));
+    assert_eq!(current, [first.name()]);
+    let connected = format!("{}, connected", first.name());
+    app.type_text(cx, first.name());
+    assert_eq!(
+        app.selected(cx, &browser).as_deref(),
+        Some(connected.as_str())
+    );
+
+    // Typing the other database's name selects it; Enter opens it in a tab of its own.
+    app.press(cx, "escape");
+    app.type_text(cx, second.as_str());
+    assert_eq!(app.selected(cx, &browser).as_deref(), Some(second.as_str()));
+    app.press(cx, "enter");
+    let manager = cx.update(|cx| connections::manager(cx));
+    wait_until(cx, &manager, |m, _| {
+        m.on_databases()
+            .any(|saved| matches!(m.state(&saved.id), Some(SessionState::Open(_))))
+    })
+    .await;
+    app.render(cx);
+    let other = cx.update(|cx| manager.read(cx).on_databases().next().unwrap().id.clone());
+    let titles = app.window(cx, |_, cx| app.workspace.read(cx).tab_titles(cx));
+    assert_eq!(
+        titles.iter().map(|t| t.to_string()).collect::<Vec<_>>(),
+        ["Local".to_owned(), format!("Local · {}", second.as_str())]
+    );
+    let other_browser = app.browser(cx, &other);
+    wait_for_loads(cx, &other_browser).await;
+    let other_schemas = schema_names(cx, &other_browser);
+    assert!(
+        other_schemas.contains(&"second_only".to_owned()),
+        "{other_schemas:?}"
+    );
+    assert!(!other_schemas.contains(&"first_only".to_owned()));
+    let focused = app.window(cx, |window, cx| {
+        other_browser
+            .read(cx)
+            .focus_handle(cx)
+            .contains_focused(window, cx)
+    });
+    assert!(focused, "the new tab's tree has the focus");
+
+    // The original tab and the saved connection are unchanged.
+    assert!(schema_names(cx, &browser).contains(&"first_only".to_owned()));
+    let saved = cx.update(|cx| {
+        let manager = manager.read(cx);
+        (
+            manager.profiles().len(),
+            manager.profile(&id).unwrap().database.clone(),
+        )
+    });
+    assert_eq!(saved, (1, first.name().to_owned()));
+    let opened_on = cx.update(|cx| manager.read(cx).profile(&other).unwrap().database.clone());
+    assert_eq!(opened_on, second.as_str());
+
+    // From the new tab, the first database is the saved connection: its tab comes back.
+    app.press(cx, "secondary-shift-d");
+    wait_for_loads(cx, &other_browser).await;
+    app.type_text(cx, first.name());
+    app.press(cx, "enter");
+    app.render(cx);
+    let active = app.window(cx, |_, cx| {
+        let workspace = app.workspace.read(cx);
+        workspace
+            .active_tab_index()
+            .map(|i| workspace.tab_titles(cx)[i].to_string())
+    });
+    assert_eq!(active.as_deref(), Some("Local"));
+    assert_eq!(
+        app.window(cx, |_, cx| app.workspace.read(cx).tab_count()),
+        2
+    );
 }

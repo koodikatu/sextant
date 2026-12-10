@@ -60,7 +60,7 @@ use crate::queries::{
 use crate::results::editing::{EditBackend, ManagerBackend};
 use crate::results::{CancelExport, ExportResults, ResultsPanel, ScriptEvents};
 use crate::schema_browser::go_to::{self, GoToObject as GoToObjectDialog, Target};
-use crate::schema_browser::{GoToObject, SchemaBrowser};
+use crate::schema_browser::{GoToObject, SchemaBrowser, ShowDatabases};
 use crate::settings::{self, OpenSettings, SettingsView};
 use crate::sql_editor::{NewSqlEditor, OpenSqlFile, SqlEditor};
 use crate::theme::{ActiveTokens as _, scale};
@@ -1259,7 +1259,47 @@ impl Workspace {
             ConnectionTabEvent::OpenData { profile, sql, .. } => {
                 self.open_data(profile, sql, window, cx)
             }
+            ConnectionTabEvent::OpenDatabase { profile, database } => {
+                self.open_database(profile, database, window, cx)
+            }
         }
+    }
+
+    /// Opens the saved connection behind `profile` on `database`, in a tab of its own, without
+    /// changing the saved profile. A connection already open on it has its tab activated.
+    pub fn open_database(
+        &mut self,
+        profile: &ProfileId,
+        database: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let manager = connections::manager(cx);
+        let Some(id) = manager.update(cx, |manager, cx| manager.on_database(profile, database, cx))
+        else {
+            return;
+        };
+        let origin = Some(window.window_handle());
+        manager
+            .update(cx, |manager, cx| manager.open(id, None, origin, cx))
+            .detach();
+    }
+
+    /// Shows the databases of the active connection's server in its tab's schema browser, and
+    /// focuses them. Does nothing when no connection is open in the active tab.
+    pub fn show_databases(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.end_resize_mode(cx);
+        let Some(tab) = self
+            .active_connection(cx)
+            .and_then(|id| self.connection_tab(&id))
+        else {
+            return;
+        };
+        let Some(browser) = tab.read(cx).browser().cloned() else {
+            return;
+        };
+        self.open_tab(tab, window, cx);
+        browser.update(cx, |browser, cx| browser.show_databases(window, cx));
     }
 
     /// Shows the rows of a table or view of the connection `profile`: runs `sql` on the
@@ -1314,13 +1354,14 @@ impl Workspace {
     }
 
     /// The schema browsers of the open connections, with each connection's name, in the order
-    /// of the saved connections.
+    /// of the saved connections, then of those opened on other databases.
     pub fn schema_browsers(&self, cx: &App) -> Vec<(SharedString, Entity<SchemaBrowser>)> {
         let manager = connections::manager(cx);
         let manager = manager.read(cx);
         manager
             .profiles()
             .iter()
+            .chain(manager.on_databases())
             .filter_map(|saved| {
                 let tab = self.connection_tab(&saved.id)?;
                 let browser = tab.read(cx).browser()?.clone();
@@ -1591,6 +1632,9 @@ impl Render for Workspace {
                 cx.listener(|this, _: &OpenSettings, window, cx| this.open_settings(window, cx)),
             )
             .on_action(cx.listener(|this, _: &GoToObject, window, cx| this.open_go_to(window, cx)))
+            .on_action(
+                cx.listener(|this, _: &ShowDatabases, window, cx| this.show_databases(window, cx)),
+            )
             .on_action(
                 cx.listener(|this, _: &SearchQueries, window, cx| {
                     this.open_query_search(window, cx)

@@ -103,10 +103,12 @@ fn keys(tree: &SchemaTree) -> Vec<RowKey> {
 fn the_schemas_load_first_with_a_loading_row_until_they_arrive() {
     let mut tree = SchemaTree::new(10);
     tree.start();
-    assert_eq!(keys(&tree), [RowKey::Loading(Container::Root)]);
+    let databases = node(NodeId::Databases);
+    assert_eq!(keys(&tree), [databases, RowKey::Loading(Container::Root)]);
     assert_eq!(tree.state(Container::Root), &LoadState::Loading);
+    assert_eq!(tree.state(Container::Databases), &LoadState::NotLoaded);
     tree.finish(Container::Root, Err("no route".into()));
-    assert_eq!(keys(&tree), [RowKey::Failed(Container::Root)]);
+    assert_eq!(keys(&tree), [databases, RowKey::Failed(Container::Root)]);
     assert_eq!(
         tree.state(Container::Root),
         &LoadState::Failed("no route".into())
@@ -117,7 +119,7 @@ fn the_schemas_load_first_with_a_loading_row_until_they_arrive() {
         Container::Root,
         Ok(Loaded::Schemas(last_page(vec![schema(PUBLIC, "public")]))),
     );
-    assert_eq!(keys(&tree), [node(NodeId::Schema(PUBLIC))]);
+    assert_eq!(keys(&tree), [databases, node(NodeId::Schema(PUBLIC))]);
     assert_eq!(tree.schemas().len(), 1);
     assert_eq!(
         tree.schema(PUBLIC).map(|s| s.id.name.as_str()),
@@ -259,9 +261,9 @@ fn moving_the_selection_stays_within_the_rows() {
     tree.move_selection(-5);
     assert_eq!(tree.selected_index(), Some(0));
     tree.move_selection(10);
-    assert_eq!(tree.selected_index(), Some(2));
+    assert_eq!(tree.selected_index(), Some(3));
     tree.select_first();
-    assert_eq!(tree.selected(), Some(node(NodeId::Schema(CATALOG))));
+    assert_eq!(tree.selected(), Some(node(NodeId::Databases)));
     tree.select_last();
     assert_eq!(tree.selected(), Some(node(NodeId::Schema(SHOP))));
     tree.select(Some(table_node(42)));
@@ -529,4 +531,258 @@ proptest! {
             prop_assert_eq!(Some(rows[index].key), tree.selected());
         }
     }
+}
+
+fn database(oid: u32, name: &str) -> Database {
+    Database {
+        id: ObjectId::new(oid, name),
+        owner: "app".into(),
+        encoding: "UTF8".into(),
+        is_template: false,
+        allows_connections: true,
+        can_connect: true,
+        is_current: false,
+        comment: None,
+    }
+}
+
+fn database_node(oid: u32) -> RowKey {
+    node(NodeId::Database(Oid(oid)))
+}
+
+/// The databases the server reports: the current one, one more the user can open, and three
+/// that can't be opened.
+fn server_databases() -> Vec<Database> {
+    vec![
+        database(10, "archive"),
+        Database {
+            can_connect: false,
+            ..database(11, "payroll")
+        },
+        Database {
+            is_current: true,
+            ..database(12, "shop")
+        },
+        Database {
+            is_template: true,
+            ..database(1, "template1")
+        },
+        Database {
+            allows_connections: false,
+            ..database(4, "template0")
+        },
+    ]
+}
+
+/// [`loaded`], with the databases folder expanded and loaded.
+fn with_databases() -> SchemaTree {
+    let mut tree = loaded();
+    let request = tree.expand(NodeId::Databases);
+    assert_eq!(
+        request.map(|request| request.container),
+        Some(Container::Databases)
+    );
+    tree.finish(
+        Container::Databases,
+        Ok(Loaded::Databases(server_databases())),
+    );
+    tree
+}
+
+#[test]
+fn the_databases_load_when_their_folder_opens_and_only_those_that_can_be_opened_show() {
+    let mut tree = loaded();
+    assert!(!tree.is_expanded(NodeId::Databases));
+    assert_eq!(tree.state(Container::Databases), &LoadState::NotLoaded);
+    tree.select_first();
+    assert_eq!(tree.selected(), Some(node(NodeId::Databases)));
+
+    let request = tree.move_right();
+    assert_eq!(
+        request.map(|request| request.container),
+        Some(Container::Databases)
+    );
+    let shown: Vec<(RowKey, usize)> = tree.rows().iter().map(|r| (r.key, r.depth)).collect();
+    assert_eq!(
+        shown[..3],
+        [
+            (node(NodeId::Databases), 0),
+            (RowKey::Loading(Container::Databases), 1),
+            (node(NodeId::Schema(CATALOG)), 0),
+        ]
+    );
+
+    tree.finish(
+        Container::Databases,
+        Ok(Loaded::Databases(server_databases())),
+    );
+    assert_eq!(
+        keys(&tree)[..4],
+        [
+            node(NodeId::Databases),
+            database_node(10),
+            database_node(12),
+            node(NodeId::Schema(CATALOG)),
+        ],
+        "templates, and databases the user may not connect to, are left out"
+    );
+    let names: Vec<&str> = tree
+        .databases()
+        .iter()
+        .map(|d| d.id.name.as_str())
+        .collect();
+    assert_eq!(names, ["archive", "shop"]);
+    assert!(!tree.has_more(Container::Databases));
+
+    // Right moves to the first database; a database has nothing to expand.
+    assert_eq!(tree.move_right(), None);
+    assert_eq!(tree.selected(), Some(database_node(10)));
+    assert_eq!(
+        tree.selected_database().map(|d| d.id.name.as_str()),
+        Some("archive")
+    );
+    assert_eq!(tree.move_right(), None);
+    assert!(!tree.is_expanded(NodeId::Database(Oid(10))));
+    // Left moves back to the folder, and again collapses it.
+    tree.move_left();
+    assert_eq!(tree.selected(), Some(node(NodeId::Databases)));
+    assert_eq!(tree.selected_database(), None);
+    tree.move_left();
+    assert_eq!(
+        keys(&tree)[..2],
+        [node(NodeId::Databases), node(NodeId::Schema(CATALOG))]
+    );
+
+    // Opening it again shows what was loaded without loading again.
+    assert_eq!(tree.expand(NodeId::Databases), None);
+    assert_eq!(tree.databases().len(), 2);
+}
+
+#[test]
+fn collapsing_the_databases_while_they_load_cancels_and_a_late_result_is_dropped() {
+    let mut tree = loaded();
+    tree.expand(NodeId::Databases);
+    assert_eq!(
+        tree.cancel(Container::Databases),
+        Some(Container::Databases)
+    );
+    assert_eq!(tree.cancel(Container::Databases), None, "nothing loads now");
+    assert_eq!(tree.state(Container::Databases), &LoadState::NotLoaded);
+
+    tree.expand(NodeId::Databases);
+    tree.select(Some(RowKey::Loading(Container::Databases)));
+    assert_eq!(
+        tree.collapse(NodeId::Databases),
+        Some(Container::Databases),
+        "collapsing cancels the load"
+    );
+    assert_eq!(
+        tree.selected(),
+        Some(node(NodeId::Databases)),
+        "the selection moves out of the folder"
+    );
+    tree.finish(
+        Container::Databases,
+        Ok(Loaded::Databases(server_databases())),
+    );
+    assert!(
+        tree.databases().is_empty(),
+        "a cancelled load's result is dropped"
+    );
+}
+
+#[test]
+fn the_databases_refresh_and_a_failed_load_says_why() {
+    let mut tree = with_databases();
+    tree.select(Some(database_node(12)));
+    assert_eq!(
+        tree.refresh_targets(NodeId::Database(Oid(12))),
+        [Container::Databases]
+    );
+    assert_eq!(
+        tree.refresh_targets(NodeId::Databases),
+        [Container::Databases]
+    );
+    let request = tree.reload(Container::Databases);
+    assert_eq!(request.container, Container::Databases);
+    assert_eq!(
+        tree.selected(),
+        Some(database_node(12)),
+        "what was loaded stays until the new list arrives"
+    );
+    tree.finish(Container::Databases, Err("permission denied".into()));
+    assert_eq!(
+        tree.state(Container::Databases),
+        &LoadState::Failed("permission denied".into())
+    );
+    assert!(keys(&tree).contains(&RowKey::Failed(Container::Databases)));
+
+    // A schema's result never lands in the databases, nor the other way round.
+    tree.reload(Container::Databases);
+    tree.finish(
+        Container::Databases,
+        Ok(Loaded::Schemas(last_page(Vec::new()))),
+    );
+    assert_eq!(tree.state(Container::Databases), &LoadState::Loading);
+    tree.finish(
+        Container::Databases,
+        Ok(Loaded::Databases(vec![Database {
+            is_current: true,
+            ..database(12, "shop")
+        }])),
+    );
+    assert_eq!(
+        keys(&tree)[..2],
+        [node(NodeId::Databases), database_node(12)]
+    );
+    assert_eq!(tree.selected(), Some(database_node(12)));
+}
+
+#[test]
+fn the_filter_finds_loaded_databases_after_objects() {
+    let mut tree = with_shop_tables();
+    tree.expand(NodeId::Databases);
+    tree.finish(
+        Container::Databases,
+        Ok(Loaded::Databases(vec![
+            database(10, "archive"),
+            database(13, "orders_archive"),
+        ])),
+    );
+    tree.collapse(NodeId::Databases);
+
+    tree.set_filter("arch");
+    let shown: Vec<(RowKey, usize)> = tree.rows().iter().map(|r| (r.key, r.depth)).collect();
+    assert_eq!(
+        shown,
+        [
+            (node(NodeId::Databases), 0),
+            (database_node(10), 1),
+            (database_node(13), 1),
+        ],
+        "collapsed, the databases are searched too"
+    );
+    assert_eq!(tree.selected(), Some(database_node(10)));
+    assert!(tree.is_expanded(NodeId::Databases));
+    assert!(!tree.is_expanded(NodeId::Database(Oid(10))));
+
+    // An object that matches comes first; the databases stay listed above the schemas.
+    tree.set_filter("orders");
+    assert_eq!(
+        keys(&tree),
+        [
+            node(NodeId::Databases),
+            database_node(13),
+            node(NodeId::Schema(SHOP)),
+            node(NodeId::Folder(SHOP, SchemaObjectKind::Table)),
+            table_node(2),
+        ]
+    );
+    assert_eq!(tree.selected(), Some(table_node(2)));
+
+    // Clearing the filter shows a selected database in its folder.
+    tree.select(Some(database_node(13)));
+    tree.set_filter("");
+    assert!(tree.is_expanded(NodeId::Databases));
+    assert_eq!(tree.selected(), Some(database_node(13)));
 }

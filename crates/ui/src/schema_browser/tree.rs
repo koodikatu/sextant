@@ -2,6 +2,9 @@
 //! that shows, flattened for a virtualized list.
 //!
 //! ```text
+//! Databases                   the server's databases, loaded on expand
+//!   postgres
+//!   shop (current)            the database the connection is open on
 //! public                      schema
 //!   Tables (2)                folder: one per kind of object, loaded on expand
 //!     customers               object
@@ -11,6 +14,7 @@
 //! shop
 //! ```
 //!
+//! The databases load when their folder is expanded; only those the user can open are listed.
 //! The schemas, and the objects of each folder, load a page at a time. [`SchemaTree`] does no
 //! I/O: methods that need a page return a [`LoadRequest`], the caller loads it and hands the
 //! result to [`SchemaTree::finish`]. Methods that make a running load pointless (collapsing a
@@ -22,7 +26,7 @@
 use std::collections::{HashMap, HashSet};
 
 use sextant_core::schema::{
-    Oid, Page, PageCursor, PageRequest, Schema, SchemaObject, SchemaObjectKind,
+    Database, Oid, Page, PageCursor, PageRequest, Schema, SchemaObject, SchemaObjectKind,
 };
 
 /// The kinds of object, in the order their folders appear under a schema.
@@ -35,10 +39,12 @@ pub const KINDS: [SchemaObjectKind; 6] = [
     SchemaObjectKind::Type,
 ];
 
-/// What loads its children a page at a time: the root, whose children are the schemas, or a
-/// folder of one kind of object in a schema.
+/// What loads its children: the databases folder, the root, whose children are the schemas, or
+/// a folder of one kind of object in a schema. Schemas and objects load a page at a time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Container {
+    /// The databases of the server, all at once.
+    Databases,
     /// The schemas of the database.
     Root,
     /// The objects of one kind in a schema.
@@ -48,6 +54,10 @@ pub enum Container {
 /// A node of the tree.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum NodeId {
+    /// The folder of the server's databases.
+    Databases,
+    /// A database of the server, by OID.
+    Database(Oid),
     /// A schema, by OID.
     Schema(Oid),
     /// The folder of one kind of object in a schema.
@@ -104,6 +114,8 @@ pub struct LoadRequest {
 /// A loaded page, for [`SchemaTree::finish`].
 #[derive(Clone, Debug, PartialEq)]
 pub enum Loaded {
+    /// The server's databases.
+    Databases(Vec<Database>),
     /// A page of schemas.
     Schemas(Page<Schema>),
     /// A page of the objects in a folder.
@@ -167,14 +179,17 @@ impl<T> Paged<T> {
     }
 
     /// Forgets a load in flight: a first page never loaded leaves the container unloaded.
-    fn cancel(&mut self) {
-        if self.state == LoadState::Loading {
-            self.state = if self.replacing && self.items.is_empty() && self.next.is_none() {
-                LoadState::NotLoaded
-            } else {
-                LoadState::Loaded
-            };
+    /// Returns whether a load was in flight.
+    fn cancel(&mut self) -> bool {
+        if self.state != LoadState::Loading {
+            return false;
         }
+        self.state = if self.replacing && self.items.is_empty() && self.next.is_none() {
+            LoadState::NotLoaded
+        } else {
+            LoadState::Loaded
+        };
+        true
     }
 
     fn has_more(&self) -> bool {
@@ -185,6 +200,7 @@ impl<T> Paged<T> {
 /// The schema tree of one connection. See the [module documentation](self).
 #[derive(Clone, Debug)]
 pub struct SchemaTree {
+    databases: Paged<Database>,
     schemas: Paged<Schema>,
     folders: HashMap<(Oid, SchemaObjectKind), Paged<SchemaObject>>,
     expanded: HashSet<NodeId>,
@@ -199,6 +215,7 @@ impl SchemaTree {
     /// An empty tree that loads pages of `page_size` objects.
     pub fn new(page_size: u32) -> Self {
         Self {
+            databases: Paged::default(),
             schemas: Paged::default(),
             folders: HashMap::new(),
             expanded: HashSet::new(),
@@ -243,6 +260,27 @@ impl SchemaTree {
         }
     }
 
+    /// The database `oid`, if it is loaded.
+    pub fn database(&self, oid: Oid) -> Option<&Database> {
+        self.databases
+            .items
+            .iter()
+            .find(|database| database.id.oid == oid)
+    }
+
+    /// The loaded databases the user can open, in order.
+    pub fn databases(&self) -> &[Database] {
+        &self.databases.items
+    }
+
+    /// The selected database, if a database row is selected.
+    pub fn selected_database(&self) -> Option<&Database> {
+        match self.selected? {
+            RowKey::Node(NodeId::Database(oid)) => self.database(oid),
+            _ => None,
+        }
+    }
+
     /// The schema `oid`, if it is loaded.
     pub fn schema(&self, oid: Oid) -> Option<&Schema> {
         self.schemas
@@ -283,6 +321,7 @@ impl SchemaTree {
     /// Where a container's loading stands.
     pub fn state(&self, container: Container) -> &LoadState {
         match container {
+            Container::Databases => &self.databases.state,
             Container::Root => &self.schemas.state,
             Container::Folder(schema, kind) => self
                 .folders
@@ -294,6 +333,7 @@ impl SchemaTree {
     /// Whether a container has more objects than it loaded.
     pub fn has_more(&self, container: Container) -> bool {
         match container {
+            Container::Databases => self.databases.has_more(),
             Container::Root => self.schemas.has_more(),
             Container::Folder(schema, kind) => self
                 .folders
@@ -302,9 +342,9 @@ impl SchemaTree {
         }
     }
 
-    /// Whether `node` is expanded. Objects never are.
+    /// Whether `node` is expanded. Objects and databases never are.
     pub fn is_expanded(&self, node: NodeId) -> bool {
-        (self.filtering() && !matches!(node, NodeId::Object(..))) || self.expanded.contains(&node)
+        (self.filtering() && !is_leaf(node)) || self.expanded.contains(&node)
     }
 
     /// The filter typed so far.
@@ -334,15 +374,21 @@ impl SchemaTree {
             self.expand_ancestors(node);
         }
         self.rebuild();
-        // Typing keeps a selected object that still matches, and otherwise selects the first
-        // match: the schemas and folders shown are only the way to the matches.
-        let on_object = self.selected_index.is_some()
-            && matches!(self.selected, Some(RowKey::Node(NodeId::Object(..))));
-        if self.filtering() && (self.selected_index.is_none() || typed && !on_object) {
+        // Typing keeps a selected object or database that still matches, and otherwise selects
+        // the first matching object, else database: the schemas and folders shown are only the
+        // way to the matches.
+        let on_match = self.selected_index.is_some()
+            && matches!(self.selected, Some(RowKey::Node(node)) if is_leaf(node));
+        if self.filtering() && (self.selected_index.is_none() || typed && !on_match) {
             let first_object = self
                 .rows
                 .iter()
                 .find(|row| matches!(row.key, RowKey::Node(NodeId::Object(..))))
+                .or_else(|| {
+                    self.rows
+                        .iter()
+                        .find(|row| matches!(row.key, RowKey::Node(NodeId::Database(_))))
+                })
                 .or_else(|| self.rows.first())
                 .map(|row| row.key);
             self.select(first_object);
@@ -385,8 +431,15 @@ impl SchemaTree {
     /// whose last load failed.
     pub fn expand(&mut self, node: NodeId) -> Option<LoadRequest> {
         let request = match node {
-            NodeId::Object(..) => return None,
+            NodeId::Object(..) | NodeId::Database(_) => return None,
             NodeId::Schema(_) => None,
+            NodeId::Databases => match self.databases.state {
+                LoadState::NotLoaded | LoadState::Failed(_) => Some(LoadRequest {
+                    container: Container::Databases,
+                    page: self.databases.start_first(self.page_size),
+                }),
+                LoadState::Loading | LoadState::Loaded => None,
+            },
             NodeId::Folder(schema, kind) => {
                 let paged = self.folders.entry((schema, kind)).or_default();
                 match paged.state {
@@ -414,6 +467,7 @@ impl SchemaTree {
             .is_some_and(|selected| self.is_inside(selected, node));
         let cancel = match node {
             NodeId::Folder(schema, kind) => self.cancel(Container::Folder(schema, kind)),
+            NodeId::Databases => self.cancel(Container::Databases),
             _ => None,
         };
         self.rebuild();
@@ -439,7 +493,7 @@ impl SchemaTree {
         let Some(RowKey::Node(node)) = self.selected else {
             return None;
         };
-        if matches!(node, NodeId::Object(..)) {
+        if is_leaf(node) {
             return None;
         }
         if self.is_expanded(node) {
@@ -463,7 +517,7 @@ impl SchemaTree {
     pub fn move_left(&mut self) -> Option<Container> {
         let selected = self.selected?;
         if let RowKey::Node(node) = selected
-            && !matches!(node, NodeId::Object(..))
+            && !is_leaf(node)
             && self.expanded.contains(&node)
             && !self.filtering()
         {
@@ -486,6 +540,7 @@ impl SchemaTree {
     pub fn load_more(&mut self, container: Container) -> Option<LoadRequest> {
         let limit = self.page_size;
         let page = match container {
+            Container::Databases => self.databases.start_next(limit),
             Container::Root => self.schemas.start_next(limit),
             Container::Folder(schema, kind) => {
                 self.folders.get_mut(&(schema, kind))?.start_next(limit)
@@ -500,6 +555,7 @@ impl SchemaTree {
     pub fn reload(&mut self, container: Container) -> LoadRequest {
         let limit = self.page_size;
         let page = match container {
+            Container::Databases => self.databases.start_first(limit),
             Container::Root => self.schemas.start_first(limit),
             Container::Folder(schema, kind) => self
                 .folders
@@ -511,10 +567,12 @@ impl SchemaTree {
         LoadRequest { container, page }
     }
 
-    /// The containers a refresh of `node` loads again: an object's folder, a folder, or for a
-    /// schema the schemas and its folders that were loaded.
+    /// The containers a refresh of `node` loads again: an object's folder, a folder, the
+    /// databases for the databases folder or a database, or for a schema the schemas and its
+    /// folders that were loaded.
     pub fn refresh_targets(&self, node: NodeId) -> Vec<Container> {
         match node {
+            NodeId::Databases | NodeId::Database(_) => vec![Container::Databases],
             NodeId::Object(kind, oid) => self
                 .object(kind, oid)
                 .map(|object| vec![Container::Folder(object.schema(), kind)])
@@ -535,13 +593,31 @@ impl SchemaTree {
     /// any more (its load was canceled) is dropped.
     pub fn finish(&mut self, container: Container, result: Result<Loaded, String>) {
         match container {
+            Container::Databases => {
+                if self.databases.state != LoadState::Loading {
+                    return;
+                }
+                let page = match result {
+                    // Only the databases the user can open are worth listing.
+                    Ok(Loaded::Databases(databases)) => Ok(Page {
+                        items: databases
+                            .into_iter()
+                            .filter(Database::can_be_opened)
+                            .collect(),
+                        next: None,
+                    }),
+                    Ok(_) => return,
+                    Err(message) => Err(message),
+                };
+                self.databases.finish(page);
+            }
             Container::Root => {
                 if self.schemas.state != LoadState::Loading {
                     return;
                 }
                 let page = match result {
                     Ok(Loaded::Schemas(page)) => Ok(page),
-                    Ok(Loaded::Objects(_)) => return,
+                    Ok(_) => return,
                     Err(message) => Err(message),
                 };
                 self.schemas.finish(page);
@@ -562,7 +638,7 @@ impl SchemaTree {
                 }
                 let page = match result {
                     Ok(Loaded::Objects(page)) => Ok(page),
-                    Ok(Loaded::Schemas(_)) => return,
+                    Ok(_) => return,
                     Err(message) => Err(message),
                 };
                 paged.finish(page);
@@ -574,22 +650,14 @@ impl SchemaTree {
     /// Forgets the load in flight for `container`, returning it if there was one, so the caller
     /// cancels it.
     pub fn cancel(&mut self, container: Container) -> Option<Container> {
-        let paged_state = match container {
-            Container::Root => &mut self.schemas,
-            Container::Folder(schema, kind) => {
-                let paged = self.folders.get_mut(&(schema, kind))?;
-                if paged.state != LoadState::Loading {
-                    return None;
-                }
-                paged.cancel();
-                self.rebuild_keeping_selection();
-                return Some(container);
-            }
+        let cancelled = match container {
+            Container::Databases => self.databases.cancel(),
+            Container::Root => self.schemas.cancel(),
+            Container::Folder(schema, kind) => self.folders.get_mut(&(schema, kind))?.cancel(),
         };
-        if paged_state.state != LoadState::Loading {
+        if !cancelled {
             return None;
         }
-        paged_state.cancel();
         self.rebuild_keeping_selection();
         Some(container)
     }
@@ -662,18 +730,20 @@ impl SchemaTree {
                     NodeId::Folder(schema, folder_kind) => {
                         object.schema() == schema && folder_kind == kind
                     }
-                    NodeId::Object(..) => false,
+                    NodeId::Object(..) | NodeId::Databases | NodeId::Database(_) => false,
                 };
             }
             RowKey::Node(NodeId::Folder(schema, _)) => {
                 return node == NodeId::Schema(schema);
             }
-            RowKey::Node(NodeId::Schema(_)) => return false,
+            RowKey::Node(NodeId::Database(_)) => return node == NodeId::Databases,
+            RowKey::Node(NodeId::Schema(_) | NodeId::Databases) => return false,
             RowKey::Loading(container)
             | RowKey::Failed(container)
             | RowKey::LoadMore(container) => container,
         };
         match (container, node) {
+            (Container::Databases, NodeId::Databases) => true,
             (Container::Folder(schema, _), NodeId::Schema(parent)) => schema == parent,
             (Container::Folder(schema, kind), NodeId::Folder(parent, parent_kind)) => {
                 schema == parent && kind == parent_kind
@@ -693,7 +763,10 @@ impl SchemaTree {
             NodeId::Folder(schema, _) => {
                 self.expanded.insert(NodeId::Schema(schema));
             }
-            NodeId::Schema(_) => {}
+            NodeId::Database(_) => {
+                self.expanded.insert(NodeId::Databases);
+            }
+            NodeId::Schema(_) | NodeId::Databases => {}
         }
     }
 
@@ -721,6 +794,16 @@ impl SchemaTree {
     }
 
     fn tree_rows(&self, rows: &mut Vec<Row>) {
+        rows.push(node_row(NodeId::Databases, 0));
+        if self.expanded.contains(&NodeId::Databases) {
+            rows.extend(
+                self.databases
+                    .items
+                    .iter()
+                    .map(|database| node_row(NodeId::Database(database.id.oid), 1)),
+            );
+            status_rows(rows, &self.databases, Container::Databases, 1);
+        }
         for schema in &self.schemas.items {
             let schema_oid = schema.id.oid;
             rows.push(node_row(NodeId::Schema(schema_oid), 0));
@@ -750,6 +833,16 @@ impl SchemaTree {
     fn filtered_rows(&self, rows: &mut Vec<Row>) {
         let filter = self.filter.to_lowercase();
         let matches = |name: &str| name.to_lowercase().contains(&filter);
+        let mut databases = self
+            .databases
+            .items
+            .iter()
+            .filter(|database| matches(&database.id.name))
+            .peekable();
+        if databases.peek().is_some() {
+            rows.push(node_row(NodeId::Databases, 0));
+            rows.extend(databases.map(|database| node_row(NodeId::Database(database.id.oid), 1)));
+        }
         for schema in &self.schemas.items {
             let schema_oid = schema.id.oid;
             let start = rows.len();
@@ -782,6 +875,11 @@ pub enum Toggled {
     Expanded(Option<LoadRequest>),
     /// Collapsed, with the container whose load to cancel if any.
     Collapsed(Option<Container>),
+}
+
+/// Whether `node` never has children: an object or a database.
+fn is_leaf(node: NodeId) -> bool {
+    matches!(node, NodeId::Object(..) | NodeId::Database(_))
 }
 
 fn node_row(node: NodeId, depth: usize) -> Row {

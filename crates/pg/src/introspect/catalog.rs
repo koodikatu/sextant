@@ -179,6 +179,7 @@ WHERE name = 'search_path'";
 const DATABASES: &str = "\
 SELECT d.oid, d.datname::text, pg_get_userbyid(d.datdba)::text,
        pg_encoding_to_char(d.encoding)::text, d.datistemplate, d.datallowconn,
+       has_database_privilege(d.oid, 'CONNECT'),
        d.datname = current_database(), shobj_description(d.oid, 'pg_database')
 FROM pg_database d
 ORDER BY d.datname, d.oid";

@@ -511,6 +511,8 @@ command-schema-scroll-details-down = Schema browser: scroll details down
 command-schema-scroll-details-up = Schema browser: scroll details up
 # Finds a table, view or other database object by name in every open connection, and shows it.
 command-go-to-object = Go to object
+# Shows the server's databases in the schema browser of the active tab's connection, to open one.
+command-show-databases = Show databases
 
 # Commits the open transaction of the active tab's connection.
 command-commit = Commit
@@ -824,6 +826,10 @@ connection-list-search = Search connections
 connection-list-no-match = No matching connections
 # The name of a copy of a connection.
 connection-copy-name = { $name } (copy)
+# The name of a saved connection opened on another database of its server, from the schema
+# browser: on its tab and wherever the connection is named. $name is the saved connection's
+# name, $database the database's.
+connection-on-database = { $name } · { $database }
 
 # The confirmation before deleting a connection.
 connection-delete-title = Delete "{ $name }"?
@@ -1212,6 +1218,11 @@ schema-kind-materialized-views = Materialized views
 schema-kind-sequences = Sequences
 schema-kind-functions = Functions
 schema-kind-types = Types
+# The folder above the schemas that lists the server's databases. Enter on a database opens
+# it in a tab of its own.
+schema-kind-databases = Databases
+# Beside the database the connection is open on, in the list of databases.
+schema-database-current = connected
 # After a folder's name: how many objects it holds.
 schema-folder-count = { $count }
 # After a folder's name, when more objects remain to load: how many are loaded so far.

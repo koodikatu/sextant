@@ -47,8 +47,9 @@ pub(crate) fn database(row: &Row) -> Result<Database, LoadError> {
         encoding: row.try_get(3)?,
         is_template: row.try_get(4)?,
         allows_connections: row.try_get(5)?,
-        is_current: row.try_get(6)?,
-        comment: row.try_get(7)?,
+        can_connect: row.try_get(6)?,
+        is_current: row.try_get(7)?,
+        comment: row.try_get(8)?,
     })
 }
 

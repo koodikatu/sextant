@@ -58,9 +58,14 @@ pub enum BrowserEvent {
     /// Show the rows of `object` by running `sql`.
     OpenData {
         /// The table or view.
-        object: SchemaObject,
+        object: Box<SchemaObject>,
         /// The query that reads it.
         sql: String,
+    },
+    /// Open the same saved connection on another database of the server, in a tab of its own.
+    OpenDatabase {
+        /// The database's name.
+        database: String,
     },
 }
 
@@ -187,6 +192,12 @@ impl SchemaBrowser {
         let id = self.next_load;
         self.next_load += 1;
         let (result, cancel) = match container {
+            Container::Databases => {
+                let load = self.source.databases();
+                let result: std::pin::Pin<Box<dyn Future<Output = _> + Send>> =
+                    Box::pin(async move { load.result.await.map(Loaded::Databases) });
+                (result, load.cancel)
+            }
             Container::Root => {
                 let load = self.source.schemas(page);
                 let result: std::pin::Pin<Box<dyn Future<Output = _> + Send>> =
@@ -394,14 +405,16 @@ impl SchemaBrowser {
         self.after_change(cx);
     }
 
-    /// Does what Enter does on the selected row: opens an object's data, expands or collapses
-    /// a schema or folder, loads the next page, or tries a failed load again.
+    /// Does what Enter does on the selected row: opens an object's data or a database,
+    /// expands or collapses a schema or folder, loads the next page, or tries a failed load
+    /// again.
     pub fn activate(&mut self, cx: &mut Context<Self>) {
         let Some(selected) = self.tree.selected() else {
             return;
         };
         match selected {
             RowKey::Node(NodeId::Object(..)) => self.open_data(cx),
+            RowKey::Node(NodeId::Database(_)) => self.open_database(cx),
             RowKey::Node(node) => self.toggle(node, cx),
             RowKey::LoadMore(container) | RowKey::Loading(container) => {
                 if let Some(request) = self.tree.load_more(container) {
@@ -440,11 +453,41 @@ impl SchemaBrowser {
             .map(|schema| schema.id.name.clone())
             .unwrap_or_default();
         let sql = data_preview_sql(&schema, &object.id().name, &self.keywords);
-        cx.emit(BrowserEvent::OpenData { object, sql });
+        cx.emit(BrowserEvent::OpenData {
+            object: Box::new(object),
+            sql,
+        });
     }
 
-    /// Loads the selected item again: an object's folder (and its details), a folder, or a
-    /// schema's folders and the list of schemas. Without a selection, the schemas.
+    /// Asks the owner to open the selected database in a tab of its own. The database the
+    /// connection is open on is here already: nothing happens.
+    pub fn open_database(&mut self, cx: &mut Context<Self>) {
+        let Some(database) = self
+            .tree
+            .selected_database()
+            .filter(|database| !database.is_current)
+        else {
+            return;
+        };
+        let database = database.id.name.clone();
+        cx.emit(BrowserEvent::OpenDatabase { database });
+    }
+
+    /// Shows the server's databases: expands their folder, loading it if needed, selects it
+    /// and focuses the tree, so the arrows and Enter open one.
+    pub fn show_databases(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.tree.set_filter("");
+        if let Some(request) = self.tree.expand(NodeId::Databases) {
+            self.run(request, cx);
+        }
+        self.tree.select(Some(RowKey::Node(NodeId::Databases)));
+        self.focus.focus(window, cx);
+        self.after_change(cx);
+    }
+
+    /// Loads the selected item again: an object's folder (and its details), a folder, the
+    /// databases, or a schema's folders and the list of schemas. Without a selection, the
+    /// schemas.
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         let targets = match self.tree.selected() {
             Some(RowKey::Node(node)) => self.tree.refresh_targets(node),
@@ -468,6 +511,11 @@ impl SchemaBrowser {
     /// The text "copy name" copies for the selected row.
     pub fn selected_name(&self, qualified: bool) -> Option<String> {
         match self.tree.selected()? {
+            RowKey::Node(NodeId::Database(oid)) => Some(
+                self.keywords
+                    .quote(&self.tree.database(oid)?.id.name)
+                    .into_owned(),
+            ),
             RowKey::Node(NodeId::Schema(oid)) => Some(
                 self.keywords
                     .quote(&self.tree.schema(oid)?.id.name)
@@ -637,6 +685,27 @@ fn filter_ranges(text: &str, filter: &str) -> Vec<Range<usize>> {
 impl SchemaBrowser {
     fn row_text(&self, key: RowKey, cx: &App) -> (SharedString, Option<SharedString>) {
         match key {
+            RowKey::Node(NodeId::Databases) => {
+                let container = Container::Databases;
+                let count = match self.tree.state(container) {
+                    LoadState::Loaded => Some(t!(
+                        cx,
+                        "schema-folder-count",
+                        count = self.tree.databases().len()
+                    )),
+                    _ => None,
+                };
+                (t!(cx, "schema-kind-databases"), count)
+            }
+            RowKey::Node(NodeId::Database(oid)) => {
+                let Some(database) = self.tree.database(oid) else {
+                    return (SharedString::default(), None);
+                };
+                let note = database
+                    .is_current
+                    .then(|| t!(cx, "schema-database-current"));
+                (SharedString::from(database.id.name.clone()), note)
+            }
             RowKey::Node(NodeId::Schema(oid)) => (
                 self.tree
                     .schema(oid)
@@ -704,7 +773,7 @@ impl SchemaBrowser {
         let selected = self.tree.selected_index() == Some(index);
         let (text, note) = self.row_text(row.key, cx);
         let chevron = match row.key {
-            RowKey::Node(node @ (NodeId::Schema(_) | NodeId::Folder(..))) => {
+            RowKey::Node(node @ (NodeId::Databases | NodeId::Schema(_) | NodeId::Folder(..))) => {
                 Some(if self.tree.is_expanded(node) {
                     IconName::ChevronDown
                 } else {
@@ -733,7 +802,9 @@ impl SchemaBrowser {
             ..HighlightStyle::default()
         };
         let highlights = match row.key {
-            RowKey::Node(NodeId::Object(..)) => filter_ranges(&text, self.tree.filter()),
+            RowKey::Node(NodeId::Object(..) | NodeId::Database(_)) => {
+                filter_ranges(&text, self.tree.filter())
+            }
             _ => Vec::new(),
         };
         let label = StyledText::new(text.clone())
@@ -786,8 +857,9 @@ impl SchemaBrowser {
                     this.select_row(index, cx);
                     let toggles = matches!(
                         this.tree.rows().get(index).map(|row| row.key),
-                        Some(RowKey::Node(NodeId::Schema(_) | NodeId::Folder(..)))
-                            | Some(RowKey::LoadMore(_) | RowKey::Failed(_))
+                        Some(RowKey::Node(
+                            NodeId::Databases | NodeId::Schema(_) | NodeId::Folder(..)
+                        )) | Some(RowKey::LoadMore(_) | RowKey::Failed(_))
                     );
                     if event.click_count() > 1 || toggles {
                         this.activate(cx);

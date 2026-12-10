@@ -571,11 +571,13 @@ impl QueryHistoryView {
     }
 }
 
-/// The connection filter's choices: every connection, then each saved one by name.
+/// The connection filter's choices: every connection, then each saved one by name, then those
+/// opened on other databases of their server.
 fn connection_choices(cx: &App) -> (Vec<SharedString>, Vec<Option<ProfileId>>) {
     let mut labels = vec![t!(cx, "history-connection-any")];
     let mut choices = vec![None];
-    for saved in manager(cx).read(cx).profiles() {
+    let manager = manager(cx).read(cx);
+    for saved in manager.profiles().iter().chain(manager.on_databases()) {
         labels.push(saved.profile.name.clone().into());
         choices.push(Some(saved.id.clone()));
     }

@@ -22,16 +22,18 @@ use crate::theme::{ActiveTokens as _, scale};
 pub struct ConnectionPicker {
     state: Entity<CommandState>,
     editor: WeakEntity<SqlEditor>,
-    /// The saved connections, in the order the connection list shows them.
+    /// The saved connections, in the order the connection list shows them, then those opened
+    /// on other databases of their server.
     choices: Vec<(ProfileId, ConnectionProfile)>,
 }
 
 impl ConnectionPicker {
     fn new(editor: WeakEntity<SqlEditor>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let choices = manager(cx)
-            .read(cx)
+        let manager = manager(cx).read(cx);
+        let choices = manager
             .profiles()
             .iter()
+            .chain(manager.on_databases())
             .map(|saved| (saved.id.clone(), saved.profile.clone()))
             .collect();
         Self {
