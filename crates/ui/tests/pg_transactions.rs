@@ -592,6 +592,53 @@ async fn quitting_warns_about_each_open_transaction_and_rolls_it_back(cx: &mut T
 }
 
 #[gpui_kit::test]
+async fn a_system_quit_with_an_open_transaction_rolls_back_once_confirmed(cx: &mut TestAppContext) {
+    use sextant_ui::system_quit::{Answer, answer};
+
+    let db = Database::create();
+    let app = Harness::open(cx).await;
+    let (id, session) = app.connect(cx, &db, db.profile("Shop")).await;
+    app.run(cx, &id, &session, "CREATE TABLE orders (id int)")
+        .await;
+    let ask = |cx: &mut TestAppContext| {
+        let replies: Rc<RefCell<Vec<bool>>> = Rc::default();
+        let sent = replies.clone();
+        let answered = cx.update(|cx| answer(cx, move |quit| sent.borrow_mut().push(quit)));
+        app.render(cx);
+        (answered, replies)
+    };
+
+    // With no transaction open, the system may quit at once: a logout is not delayed.
+    let (answered, replies) = ask(cx);
+    assert_eq!(answered, Answer::Now);
+    assert!(!app.shows(cx, "ok"));
+
+    app.run(cx, &id, &session, "BEGIN; INSERT INTO orders VALUES (1)")
+        .await;
+    wait_for_changes(cx, &id).await;
+
+    // Cancelling the warning replies "don't quit" and keeps the transaction.
+    let (answered, replies_after_cancel) = ask(cx);
+    assert_eq!(answered, Answer::Later);
+    assert_eq!(app.label(cx, "ok").as_deref(), Some("Roll back and quit"));
+    app.press(cx, "escape");
+    assert!(!app.shows(cx, "ok"));
+    assert_eq!(*replies_after_cancel.borrow(), [false]);
+    assert_eq!(session.user().transaction(), InTransaction);
+
+    // Confirming rolls the transaction back, then replies "quit".
+    let (answered, replies_after_confirm) = ask(cx);
+    assert_eq!(answered, Answer::Later);
+    app.click(cx, "ok");
+    wait_for_state(cx, &id, Idle).await;
+    app.render(cx);
+    assert_eq!(*replies_after_confirm.borrow(), [true]);
+    assert_eq!(session.user().transaction(), Idle);
+    assert_eq!(db.committed_rows("orders"), 0, "nothing was committed");
+    assert!(replies.borrow().is_empty());
+}
+
+#[gpui_kit::test]
 async fn destructive_statements_on_production_run_only_once_confirmed(cx: &mut TestAppContext) {
     let db = Database::create();
     let app = Harness::open(cx).await;

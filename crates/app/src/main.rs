@@ -34,6 +34,9 @@ fn main() {
         .with_assets(gpui_kit::assets::Assets)
         .run(|cx| {
             sextant_ui::init(cx);
+            // A quit from the Dock, a logout or a shutdown asks first, like the Quit command.
+            #[cfg(target_os = "macos")]
+            sextant_ui::system_quit::answer_macos_quits(cx);
             match sextant_ui::connections::default_path() {
                 Some(path) => sextant_ui::connections::load_with_os_keychain(path, cx).detach(),
                 None => tracing::warn!("no home directory: connections can't be saved"),

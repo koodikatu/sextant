@@ -37,3 +37,32 @@ proposed upstream.
   same manifest sections, apply the patch with `git apply --directory=third_party/tokio-postgres
   third_party/tokio-postgres.patch`, resolve what doesn't apply, and regenerate the patch by
   diffing `src/` with the unchanged release's.
+
+## gpui-pre-macos
+
+- **Release:** 0.3.16, the gpui macOS platform of the gpui release that gpui-kit 0.13.0 pins
+  (`src/`, license and manifest from the crates.io package).
+- **Patch:** [`gpui-pre-macos.patch`](gpui-pre-macos.patch) gives the app delegate an
+  `applicationShouldTerminate:` method, in the new module `src/termination.rs`:
+  - `on_should_terminate` sets a callback that answers when macOS asks whether the app may
+    terminate: now, cancel, or later (`NSTerminateLater`).
+  - `reply_to_should_terminate` sends the later answer (`replyToApplicationShouldTerminate:`).
+  - `Platform::quit` marks the app as having decided already, so its own quits terminate at once
+    without asking, as before; while a later answer is pending, it sends "terminate" instead.
+
+  Without a callback, every request terminates at once, as without the patch.
+- **Why:** a quit that comes from macOS rather than from the app (the Dock menu's Quit, logging
+  out, shutting down, an AppleScript `quit`) goes straight to `NSApplication terminate:`. The
+  released crate only implements `applicationWillTerminate:`, which runs once quitting is decided
+  and can't cancel it, so Sextant could not ask about unsaved editors, changes not applied and open
+  transactions first (`sextant_ui::system_quit`, #131).
+- **Remove when:** gpui (through a gpui-kit release) lets the app answer
+  `applicationShouldTerminate:` itself, including a later reply. Then switch
+  `sextant_ui::system_quit::answer_macos_quits` to that API, delete this directory's crate and
+  patch, and remove the `[patch.crates-io]` entry and the `gpui-pre-macos` dependency.
+- **Updating to a new release:** gpui-kit upgrades (ADR 0005) move to a new gpui release, and
+  this crate must move with them, to the same version. Copy the new release's package into
+  `gpui-pre-macos/` (without `Cargo.toml.orig` and `Cargo.lock`), apply the patch with
+  `git apply --directory=third_party/gpui-pre-macos third_party/gpui-pre-macos.patch`, resolve what
+  doesn't apply, regenerate the patch by diffing `src/` with the unchanged release's, and update
+  the version of `gpui-pre-macos` in the root `Cargo.toml`.
