@@ -469,3 +469,273 @@ async fn the_scrollbar_leaves_the_end_of_each_folder_free(cx: &mut TestAppContex
         "{checked} rows checked: the list scrolls"
     );
 }
+
+mod drag {
+    //! Moving connections into and out of folders with the mouse.
+
+    use gpui_kit::{
+        Bounds, InputEvent as _, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent,
+        MouseUpEvent, Pixels, Point, point, px,
+    };
+    use sextant_store::profiles::{PROFILES_FILE, ProfileStore};
+
+    use super::*;
+    use crate::connections::list::DROP_TOP_LEVEL;
+    use crate::connections::tree::DropTarget;
+
+    fn row_id(id: &ProfileId) -> String {
+        format!("connection-{id}")
+    }
+
+    impl Harness {
+        fn bounds(&self, cx: &mut TestAppContext, id: &str) -> Bounds<Pixels> {
+            self.window(cx, |window, _| window.find(element(id)).bounds())
+        }
+
+        /// The empty space below the last row, `id`.
+        fn below(&self, cx: &mut TestAppContext, id: &str) -> Point<Pixels> {
+            let last = self.bounds(cx, id);
+            let rows = self.bounds(cx, list::ROWS);
+            let below = point(last.center().x, last.bottom() + px(20.));
+            assert!(rows.contains(&below), "{below:?} is inside {rows:?}");
+            below
+        }
+
+        fn mouse(&self, cx: &mut TestAppContext, event: gpui_kit::PlatformInput) {
+            self.window(cx, |window, cx| {
+                window.dispatch_event(event, cx);
+                window.render_frame(cx);
+            });
+            self.render(cx);
+        }
+
+        /// Presses the mouse on `from` and moves it in steps to `to`, without letting go.
+        fn drag_start(&self, cx: &mut TestAppContext, from: &str, to: Point<Pixels>) {
+            let from = self.bounds(cx, from).center();
+            self.mouse(
+                cx,
+                MouseMoveEvent {
+                    position: from,
+                    pressed_button: None,
+                    modifiers: Modifiers::default(),
+                }
+                .to_platform_input(),
+            );
+            self.mouse(
+                cx,
+                MouseDownEvent {
+                    button: MouseButton::Left,
+                    position: from,
+                    modifiers: Modifiers::default(),
+                    click_count: 1,
+                    first_mouse: false,
+                }
+                .to_platform_input(),
+            );
+            for step in 1..=4 {
+                let fraction = step as f32 / 4.;
+                self.drag_move(
+                    cx,
+                    point(
+                        from.x + (to.x - from.x) * fraction,
+                        from.y + (to.y - from.y) * fraction,
+                    ),
+                );
+            }
+        }
+
+        fn drag_move(&self, cx: &mut TestAppContext, to: Point<Pixels>) {
+            self.mouse(
+                cx,
+                MouseMoveEvent {
+                    position: to,
+                    pressed_button: Some(MouseButton::Left),
+                    modifiers: Modifiers::default(),
+                }
+                .to_platform_input(),
+            );
+        }
+
+        fn release(&self, cx: &mut TestAppContext, at: Point<Pixels>) {
+            self.mouse(
+                cx,
+                MouseUpEvent {
+                    button: MouseButton::Left,
+                    position: at,
+                    modifiers: Modifiers::default(),
+                    click_count: 1,
+                }
+                .to_platform_input(),
+            );
+        }
+
+        /// Drags the row `from` to `to` and drops it there.
+        fn drag_to(&self, cx: &mut TestAppContext, from: &str, to: Point<Pixels>) {
+            self.drag_start(cx, from, to);
+            self.release(cx, to);
+        }
+
+        fn center(&self, cx: &mut TestAppContext, id: &str) -> Point<Pixels> {
+            self.bounds(cx, id).center()
+        }
+
+        fn drop_target(&self, cx: &mut TestAppContext) -> Option<DropTarget> {
+            let list = self.list(cx);
+            cx.update(|cx| list.read(cx).drop_target(cx))
+        }
+
+        /// The folder of `id` in the profile file, read again as at the next start.
+        fn saved_folder(&self, id: &ProfileId) -> Option<FolderPath> {
+            let store =
+                ProfileStore::open(self.dir.path().join(PROFILES_FILE), FakeKeychain::default())
+                    .unwrap();
+            store.get(id).unwrap().folder.clone()
+        }
+    }
+
+    #[gpui_kit::test]
+    async fn connections_are_dragged_into_between_and_out_of_folders(cx: &mut TestAppContext) {
+        let app = Harness::open(cx).await;
+        let orders = app
+            .create(cx, profile("Orders", "orders.example.test"), None)
+            .await;
+        let billing = app
+            .create(cx, profile("Billing", "billing.example.test"), None)
+            .await;
+        let blog = app.create(cx, in_folder("Blog", "Internal"), None).await;
+        app.create_folder(cx, "Clients").await;
+        cx.update(|cx| crate::connections::folders::set_collapsed(&folder("Clients"), true, cx));
+        app.render(cx);
+        assert_eq!(
+            app.outline(cx),
+            [
+                "▸ Clients (0)",
+                "▾ Internal (1)",
+                "  Blog",
+                "Orders",
+                "Billing"
+            ]
+        );
+
+        // Onto a collapsed folder: in it goes, and the folder opens to show it, selected.
+        let clients = app.center(cx, "connection-folder-Clients");
+        app.drag_to(cx, &row_id(&orders), clients);
+        assert_eq!(app.folder_of(cx, &orders), Some(folder("Clients")));
+        assert_eq!(app.saved_folder(&orders), Some(folder("Clients")));
+        assert_eq!(
+            app.outline(cx),
+            [
+                "▾ Clients (1)",
+                "  Orders",
+                "▾ Internal (1)",
+                "  Blog",
+                "Billing"
+            ]
+        );
+        assert_eq!(app.selected(cx), Some(orders.clone()));
+        assert_eq!(app.drop_target(cx), None, "the drag is over");
+
+        // Onto a connection in another folder: into that folder.
+        let blog_row = app.center(cx, &row_id(&blog));
+        app.drag_to(cx, &row_id(&orders), blog_row);
+        assert_eq!(app.folder_of(cx, &orders), Some(folder("Internal")));
+        assert_eq!(app.saved_folder(&orders), Some(folder("Internal")));
+        assert_eq!(app.selected(cx), Some(orders.clone()));
+
+        // Onto a connection at the top level: out of the folder.
+        let billing_row = app.center(cx, &row_id(&billing));
+        app.drag_to(cx, &row_id(&orders), billing_row);
+        assert_eq!(app.folder_of(cx, &orders), None);
+        assert_eq!(app.saved_folder(&orders), None);
+        assert_eq!(
+            app.outline(cx),
+            [
+                "▾ Clients (0)",
+                "▾ Internal (1)",
+                "  Blog",
+                "Orders",
+                "Billing"
+            ]
+        );
+
+        // Onto the empty space below the list: out of the folder too.
+        let below = app.below(cx, &row_id(&billing));
+        app.drag_to(cx, &row_id(&blog), below);
+        assert_eq!(app.folder_of(cx, &blog), None);
+        assert_eq!(app.saved_folder(&blog), None);
+        assert_eq!(app.selected(cx), Some(blog.clone()));
+        let opened = cx.update(|cx| manager(cx).read(cx).state(&blog).is_some());
+        assert!(!opened, "a drop opens nothing");
+    }
+
+    #[gpui_kit::test]
+    async fn the_drop_target_is_highlighted_and_esc_or_the_same_place_change_nothing(
+        cx: &mut TestAppContext,
+    ) {
+        let app = Harness::open(cx).await;
+        let orders = app.create(cx, in_folder("Orders", "Shop"), None).await;
+        let catalog = app.create(cx, in_folder("Catalog", "Shop"), None).await;
+        let billing = app
+            .create(cx, profile("Billing", "billing.example.test"), None)
+            .await;
+        app.create_folder(cx, "Archive").await;
+        let saved = std::fs::read_to_string(app.dir.path().join(PROFILES_FILE)).unwrap();
+
+        // While dragging, what would receive the connection is the drop target, and the top
+        // level outlines the list. Its own folder receives nothing.
+        let archive = app.center(cx, "connection-folder-Archive");
+        app.drag_start(cx, &row_id(&orders), archive);
+        assert!(app.shows(cx, "connection-drag-preview"));
+        assert_eq!(
+            app.drop_target(cx),
+            Some(DropTarget::Folder(folder("Archive")))
+        );
+        assert!(!app.shows(cx, DROP_TOP_LEVEL));
+        let catalog_row = app.center(cx, &row_id(&catalog));
+        app.drag_move(cx, catalog_row);
+        assert_eq!(app.drop_target(cx), None);
+        let below = app.below(cx, &row_id(&billing));
+        app.drag_move(cx, below);
+        assert_eq!(app.drop_target(cx), Some(DropTarget::TopLevel));
+        assert!(app.shows(cx, DROP_TOP_LEVEL));
+
+        // Esc cancels: nothing is highlighted, and letting go moves nothing.
+        app.press(cx, "escape");
+        assert_eq!(app.drop_target(cx), None);
+        assert!(!app.shows(cx, DROP_TOP_LEVEL));
+        assert!(!app.shows(cx, "connection-drag-preview"));
+        app.release(cx, below);
+        assert_eq!(app.folder_of(cx, &orders), Some(folder("Shop")));
+
+        // Dropped beside itself, in its own folder: nothing changes, nothing is written.
+        app.drag_to(cx, &row_id(&orders), catalog_row);
+        assert_eq!(app.folder_of(cx, &orders), Some(folder("Shop")));
+        // Let go outside the list: nothing either.
+        let outside = point(app.bounds(cx, list::ROWS).right() + px(40.), below.y);
+        app.drag_to(cx, &row_id(&orders), outside);
+        assert_eq!(app.folder_of(cx, &orders), Some(folder("Shop")));
+        assert_eq!(app.drop_target(cx), None);
+        assert_eq!(
+            std::fs::read_to_string(app.dir.path().join(PROFILES_FILE)).unwrap(),
+            saved
+        );
+    }
+
+    #[gpui_kit::test]
+    async fn connections_are_not_dragged_while_searching(cx: &mut TestAppContext) {
+        let app = Harness::open(cx).await;
+        let orders = app
+            .create(cx, profile("Orders", "orders.example.test"), None)
+            .await;
+        app.create(cx, in_folder("Old orders", "Archive"), None)
+            .await;
+        app.focus_list(cx);
+        app.type_text(cx, "orders");
+        assert_eq!(app.outline(cx), ["▾ Archive (1)", "  Old orders", "Orders"]);
+
+        let archive = app.center(cx, "connection-folder-Archive");
+        app.drag_to(cx, &row_id(&orders), archive);
+        assert_eq!(app.folder_of(cx, &orders), None);
+        assert!(!app.shows(cx, "connection-drag-preview"));
+    }
+}

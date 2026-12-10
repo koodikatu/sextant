@@ -41,7 +41,8 @@ Planned for the release after v0.1:
   window, and can be replayed from the command palette.
 - **Connection folders** (#178): group saved connections in folders in the sidebar, one level
   deep, with folders that collapse, keep their state between runs and stay visible while
-  searching. Everything works from the keyboard and the command palette.
+  searching. Everything works from the keyboard and the command palette; connections can also
+  be dragged into a folder, between folders and out to the top level with the mouse (#189).
 
 ## Later
 

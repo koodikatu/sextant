@@ -5,6 +5,10 @@
 //! collapse and expand folders, Enter opens the selected connection or folder, and the list's
 //! commands (edit, duplicate, delete, move to a folder, and the folder commands) act on the
 //! selection. What is shown and selected lives in [`ConnectionTree`]; this view draws it.
+//!
+//! A connection can also be dragged with the mouse onto a folder, or out to the top level. What
+//! would receive it is highlighted while dragging; `Esc` cancels. The drop makes the same move
+//! as the folder picker.
 
 use gpui_kit::component::button::ButtonVariant;
 use gpui_kit::component::list::{List, ListDelegate, ListEvent, ListItem, ListState};
@@ -14,8 +18,9 @@ use gpui_kit::component::{
     Icon, IconName, IndexPath, Sizable as _, WindowExt as _, h_flex, v_flex,
 };
 use gpui_kit::{
-    App, AppContext as _, Context, ElementId, Entity, FocusHandle, Focusable, Role, SharedString,
-    Subscription, Task, TestSupportExt as _, Window, div, prelude::*,
+    App, AppContext as _, Bounds, Context, DragMoveEvent, ElementId, Entity, FocusHandle,
+    Focusable, KeystrokeEvent, Pixels, Role, SharedString, Subscription, Task, TestSupportExt as _,
+    WeakEntity, Window, div, prelude::*,
 };
 use sextant_core::connection::ProfileId;
 use sextant_core::folder::FolderPath;
@@ -23,7 +28,7 @@ use sextant_core::folder::FolderPath;
 use super::folder_dialog::{self, FolderPurpose};
 use super::folders::{self, CollapsedFolders};
 use super::manager::{ConnectionManager, SessionState, manager};
-use super::tree::{Arrow, ConnectionTree, Entry, Row, RowState, Selection};
+use super::tree::{Arrow, ConnectionTree, DragPlace, DropTarget, Entry, Row, RowState, Selection};
 use super::{
     CollapseFolder, DeleteConnection, DeleteFolder, DuplicateConnection, EditConnection,
     ExpandFolder, LIST_CONTEXT, MoveToFolder, NewFolder, OpenConnection, RenameFolder,
@@ -36,10 +41,68 @@ use crate::theme::{ActiveTokens as _, scale};
 /// The id of the area the list's rows scroll in.
 pub(crate) const ROWS: &str = "connection-list-rows";
 
+/// The id of the outline drawn around the list while the top level would receive a dragged
+/// connection.
+pub(crate) const DROP_TOP_LEVEL: &str = "connection-list-drop-top-level";
+
+/// A connection being dragged in the list: what the drag carries, and the preview that follows
+/// the pointer.
+#[derive(Clone)]
+pub struct DraggedConnection {
+    id: ProfileId,
+    name: SharedString,
+}
+
+impl Render for DraggedConnection {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let tokens = *cx.tokens();
+        div()
+            .id("connection-drag-preview")
+            .test_support()
+            .px(scale::SPACE_SM)
+            .py(scale::SPACE_XS)
+            .rounded(scale::RADIUS_MD)
+            .border(scale::SIZE_BORDER)
+            .border_color(tokens.border_strong)
+            .bg(tokens.surface_popover)
+            .text_color(tokens.text_primary)
+            .text_sm()
+            .child(self.name.clone())
+    }
+}
+
+/// Starts the drag of `dragged` in `list`: returns the preview, and ends the drag in the model
+/// once gpui lets go of the preview, whether it was dropped, let go elsewhere or cancelled.
+fn start_drag(
+    dragged: &DraggedConnection,
+    list: &WeakEntity<ListState<ConnectionRows>>,
+    cx: &mut App,
+) -> Entity<DraggedConnection> {
+    let preview = cx.new(|_| dragged.clone());
+    list.update(cx, |list, cx| {
+        list.delegate_mut().tree.start_drag(dragged.id.clone());
+        cx.notify();
+    })
+    .ok();
+    let list = list.clone();
+    cx.observe_release(&preview, move |_, cx| {
+        list.update(cx, |list, cx| {
+            if list.delegate_mut().tree.cancel_drag() {
+                cx.notify();
+            }
+        })
+        .ok();
+    })
+    .detach();
+    preview
+}
+
 /// The list's rows: the tree model, and whether the profile file is still loading.
 pub struct ConnectionRows {
     tree: ConnectionTree,
     loading: bool,
+    /// Where the rows are on screen, as of the last pointer move of a drag.
+    drag_area: Option<Bounds<Pixels>>,
 }
 
 impl ConnectionRows {
@@ -47,7 +110,32 @@ impl ConnectionRows {
         Self {
             tree: ConnectionTree::new(),
             loading: false,
+            drag_area: None,
         }
+    }
+
+    /// Takes over a pointer move during a drag, seen from the entry at `index`, which spans
+    /// `bounds`: over it, or below it when it is the last entry.
+    fn drag_moved(
+        &mut self,
+        index: usize,
+        bounds: Bounds<Pixels>,
+        position: gpui_kit::Point<Pixels>,
+    ) -> bool {
+        let last = index + 1 == self.tree.entries().len();
+        let place = if bounds.contains(&position) {
+            DragPlace::Entry(index)
+        } else if last
+            && position.y >= bounds.bottom()
+            && position.x >= bounds.left()
+            && position.x < bounds.right()
+            && self.drag_area.is_some_and(|area| area.contains(&position))
+        {
+            DragPlace::Below
+        } else {
+            return false;
+        };
+        self.tree.drag_over(place)
     }
 
     fn render_folder(
@@ -55,6 +143,7 @@ impl ConnectionRows {
         count: usize,
         expanded: bool,
         selected: bool,
+        highlighted: bool,
         cx: &App,
     ) -> ListItem {
         let tokens = *cx.tokens();
@@ -80,6 +169,7 @@ impl ConnectionRows {
         ListItem::new(ElementId::Name(scope.clone().into()))
             .accessibility_label(label)
             .selected(selected)
+            .when(highlighted, |item| item.bg(tokens.accent_soft))
             .child(list_gutter::row_content(
                 h_flex()
                     .flex_1()
@@ -115,7 +205,13 @@ impl ConnectionRows {
             ))
     }
 
-    fn render_connection(row: &Row, nested: bool, selected: bool, cx: &App) -> ListItem {
+    fn render_connection(
+        row: &Row,
+        nested: bool,
+        selected: bool,
+        highlighted: bool,
+        cx: &App,
+    ) -> ListItem {
         let tokens = *cx.tokens();
         let scope = format!("connection-{}", row.id);
         let state_label = match row.state {
@@ -146,6 +242,7 @@ impl ConnectionRows {
         ListItem::new(ElementId::Name(scope.clone().into()))
             .accessibility_label(label)
             .selected(selected)
+            .when(highlighted, |item| item.bg(tokens.accent_soft))
             .child(list_gutter::row_content(
                 h_flex()
                     .flex_1()
@@ -223,18 +320,42 @@ impl ListDelegate for ConnectionRows {
         _: &mut Window,
         cx: &mut Context<ListState<Self>>,
     ) -> Option<Self::Item> {
-        let selected = self.tree.selected_index() == Some(ix.row);
-        match self.tree.entries().get(ix.row)? {
+        let index = ix.row;
+        let selected = self.tree.selected_index() == Some(index);
+        let highlighted = self.tree.is_drop_target(index);
+        let item = match self.tree.entries().get(index)? {
             Entry::Folder {
                 folder,
                 count,
                 expanded,
-            } => Some(Self::render_folder(folder, *count, *expanded, selected, cx)),
+            } => Self::render_folder(folder, *count, *expanded, selected, highlighted, cx),
             Entry::Connection { row, nested } => {
                 let row = self.tree.rows().get(*row)?;
-                Some(Self::render_connection(row, *nested, selected, cx))
+                let item = Self::render_connection(row, *nested, selected, highlighted, cx);
+                if self.tree.can_drag() {
+                    let dragged = DraggedConnection {
+                        id: row.id.clone(),
+                        name: row.profile.name.clone().into(),
+                    };
+                    let list = cx.entity().downgrade();
+                    item.on_drag(dragged, move |dragged, _, _, cx| {
+                        start_drag(dragged, &list, cx)
+                    })
+                } else {
+                    item
+                }
             }
-        }
+        };
+        Some(item.on_drag_move(cx.listener(
+            move |list, event: &DragMoveEvent<DraggedConnection>, _, cx| {
+                if list
+                    .delegate_mut()
+                    .drag_moved(index, event.bounds, event.event.position)
+                {
+                    cx.notify();
+                }
+            },
+        )))
     }
 
     fn render_empty(
@@ -309,6 +430,12 @@ impl ConnectionList {
                 if let ListEvent::Confirm(_) = event {
                     this.open_selected(window, cx);
                 }
+            }),
+            // The outline around the list follows the drop target, which the rows update.
+            cx.observe(&list, |_, _, cx| cx.notify()),
+            cx.intercept_keystrokes({
+                let list = list.downgrade();
+                move |event, window, cx| cancel_drag_on_escape(&list, event, window, cx)
             }),
         ];
         let mut this = Self {
@@ -618,12 +745,85 @@ impl ConnectionList {
         .detach();
     }
 
+    /// Where a connection dragged now would be dropped, if anywhere.
+    pub fn drop_target(&self, cx: &App) -> Option<DropTarget> {
+        self.tree(cx).drop_target().cloned()
+    }
+
+    /// Takes over a pointer move during a drag over the area of the rows, `area`. Until a row
+    /// says otherwise, nothing receives the connection.
+    fn drag_moved(&mut self, area: Bounds<Pixels>, cx: &mut Context<Self>) {
+        self.list.update(cx, |list, cx| {
+            let rows = list.delegate_mut();
+            rows.drag_area = Some(area);
+            if rows.tree.drag_over(DragPlace::Outside) {
+                cx.notify();
+            }
+        });
+    }
+
+    /// Moves the dropped connection where the drop target says, the same way as the folder
+    /// picker, then selects it. A collapsed folder that receives it expands, so it stays in
+    /// sight.
+    fn drop_dragged(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let dropped = self.list.update(cx, |list, cx| {
+            cx.notify();
+            list.delegate_mut().tree.drop_dragged()
+        });
+        let Some((id, folder)) = dropped else {
+            return;
+        };
+        if let Some(folder) = &folder {
+            folders::set_collapsed(folder, false, cx);
+        }
+        let moving = manager(cx).update(cx, |manager, cx| {
+            manager.move_to_folder(id.clone(), folder, cx)
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = moving.await;
+            this.update_in(cx, |this, window, cx| match result {
+                Ok(()) => this.select(&id, window, cx),
+                Err(failure) => {
+                    let message = failure.message(cx);
+                    super::editor::notify_error(message, window, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     /// Opens the folder picker for the selected connection.
     fn move_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(id) = self.selected(cx) {
             let focus = self.focus_handle(cx);
             super::folder_picker::open(id, Some(focus), window, cx);
         }
+    }
+}
+
+/// `Esc` while a connection is dragged in `list` cancels the drag, and does nothing else.
+fn cancel_drag_on_escape(
+    list: &WeakEntity<ListState<ConnectionRows>>,
+    event: &KeystrokeEvent,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    if event.keystroke.key != "escape" || event.keystroke.modifiers.modified() {
+        return;
+    }
+    let canceled = list
+        .update(cx, |list, cx| {
+            let canceled = list.delegate_mut().tree.cancel_drag();
+            if canceled {
+                cx.notify();
+            }
+            canceled
+        })
+        .unwrap_or(false);
+    if canceled {
+        cx.stop_active_drag(window);
+        cx.stop_propagation();
     }
 }
 
@@ -662,6 +862,7 @@ impl Render for ConnectionList {
             t!(cx, "command-delete-folder"),
         ];
         let focus = self.list.focus_handle(cx);
+        let top_level = self.tree(cx).drop_target() == Some(&DropTarget::TopLevel);
         v_flex()
             .id("connection-list")
             .test_support()
@@ -712,11 +913,34 @@ impl Render for ConnectionList {
                 div()
                     .id(ROWS)
                     .test_support()
+                    .relative()
                     .flex_1()
                     .min_h_0()
+                    // Registered before the rows' own, so a row under the pointer has the last
+                    // word on the drop target.
+                    .on_drag_move(cx.listener(
+                        |this, event: &DragMoveEvent<DraggedConnection>, _, cx| {
+                            this.drag_moved(event.bounds, cx)
+                        },
+                    ))
+                    .on_drop(cx.listener(|this, _: &DraggedConnection, window, cx| {
+                        this.drop_dragged(window, cx)
+                    }))
                     .child(
                         List::new(&self.list).search_placeholder(t!(cx, "connection-list-search")),
                     )
+                    .when(top_level, |rows| {
+                        rows.child(
+                            div()
+                                .id(DROP_TOP_LEVEL)
+                                .test_support()
+                                .absolute()
+                                .inset_0()
+                                .rounded(scale::RADIUS_MD)
+                                .border(scale::SIZE_FOCUS_RING)
+                                .border_color(tokens.accent),
+                        )
+                    })
                     .context_menu(move |menu: PopupMenu, _, _| {
                         let [
                             open,
