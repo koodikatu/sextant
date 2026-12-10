@@ -481,17 +481,32 @@ impl Tokens<'_> {
     }
 
     /// A run of operator characters. It stops before `--` or `/*`, which start a comment.
+    ///
+    /// Like PostgreSQL, and for SQL compatibility, an operator of more than one character can
+    /// only end in `+` or `-` if it also contains `~`, `!`, `@`, `#`, `^`, `&`, `|`, `` ` ``,
+    /// `?` or `%`. Otherwise its trailing `+` and `-` characters are left for the next tokens:
+    /// `=-1` is `=`, `-`, `1`, and `=+-` is `=`, `+`, `-`, while `@-` stays one operator.
     fn operator(&mut self) {
+        let start = self.pos;
         self.pos += 1;
-        while let Some(byte) = self.peek(0) {
+        while let Some(byte) = self.peek(0).filter(|&byte| is_operator_char(byte)) {
             let comment = matches!(
                 (byte, self.peek(1)),
                 (b'-', Some(b'-')) | (b'/', Some(b'*'))
             );
-            if !is_operator_char(byte) || comment {
+            if comment {
                 break;
             }
             self.pos += 1;
+        }
+        let run = &self.bytes[start..self.pos];
+        let sign = |byte: &u8| matches!(byte, b'+' | b'-');
+        if run.len() > 1
+            && run.last().is_some_and(sign)
+            && !run.iter().any(is_non_sql_operator_char)
+        {
+            let kept = run.iter().rposition(|byte| !sign(byte)).unwrap_or(0);
+            self.pos = start + kept + 1;
         }
     }
 }
@@ -562,6 +577,15 @@ fn is_operator_char(byte: u8) -> bool {
             | b'<'
             | b'>'
             | b'='
+    )
+}
+
+/// The operator characters that can't occur in an operator of the SQL standard. An operator
+/// that contains one of them may end in `+` or `-`.
+fn is_non_sql_operator_char(byte: &u8) -> bool {
+    matches!(
+        byte,
+        b'~' | b'!' | b'@' | b'#' | b'^' | b'&' | b'|' | b'`' | b'?' | b'%'
     )
 }
 

@@ -275,6 +275,61 @@ fn punctuation_and_operators() {
 }
 
 #[test]
+fn operators_end_in_plus_or_minus_only_with_a_non_sql_character() {
+    use TokenKind::{Number, Operator, Word};
+    // Trailing `+` and `-` are split off an operator made only of SQL operator characters.
+    assert_eq!(
+        lex("a=-1"),
+        [(Word, "a"), (Operator, "="), (Operator, "-"), (Number, "1")]
+    );
+    assert_eq!(
+        lex("x*-2"),
+        [(Word, "x"), (Operator, "*"), (Operator, "-"), (Number, "2")]
+    );
+    assert_eq!(lex("<+"), [(Operator, "<"), (Operator, "+")]);
+    assert_eq!(
+        lex("=+-"),
+        [(Operator, "="), (Operator, "+"), (Operator, "-")]
+    );
+    assert_eq!(lex("+-"), [(Operator, "+"), (Operator, "-")]);
+    assert_eq!(
+        lex("<=+-1"),
+        [
+            (Operator, "<="),
+            (Operator, "+"),
+            (Operator, "-"),
+            (Number, "1")
+        ]
+    );
+    // With a character that is in no SQL operator, they stay.
+    for operator in [
+        "@-", "~-", "|/-", "!-", "#+", "^-", "&+", "`-", "?-", "%-", "=@-", "@=+-",
+    ] {
+        assert_eq!(lex(operator), [(Operator, operator)], "{operator}");
+    }
+    // Only a trailing `+` or `-` is split off; one inside the operator stays.
+    assert_eq!(lex("+="), [(Operator, "+=")]);
+    assert_eq!(lex("=-="), [(Operator, "=-=")]);
+    // The rule applies to what is left once a comment has cut the run short.
+    assert_eq!(
+        lex("=+--c"),
+        [
+            (Operator, "="),
+            (Operator, "+"),
+            (TokenKind::LineComment, "--c")
+        ]
+    );
+    assert_eq!(
+        lex("@+/*c*/"),
+        [(Operator, "@+"), (TokenKind::BlockComment, "/*c*/")]
+    );
+    // The whole run decides the split, so the operator's reach covers it, up to the character
+    // that ends the run.
+    assert_eq!(reaches("=-1 ")[..2], [("=", 3), ("-", 3)]);
+    assert_eq!(reaches("=-@ ")[0], ("=-@", 4));
+}
+
+#[test]
 fn quoted_identifiers() {
     assert_eq!(
         lex(r#""a ""b"" c".x"#),
@@ -392,6 +447,11 @@ fn sql_text() -> impl Strategy<Value = String> {
             Just("€"),
             Just("select"),
             Just("<>"),
+            Just("="),
+            Just("+"),
+            Just("-"),
+            Just("@"),
+            Just("*"),
             Just(";"),
             Just("("),
             any::<char>().prop_map(|c| Box::leak(c.to_string().into_boxed_str()) as &str),
