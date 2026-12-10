@@ -7622,6 +7622,7 @@ dependencies = [
  "futures-util",
  "gpui-kit",
  "gpui-pre-macos",
+ "image",
  "insta",
  "jiff 1.1.0",
  "lsp-types",
