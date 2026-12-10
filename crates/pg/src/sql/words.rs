@@ -1,12 +1,12 @@
 //! A statement as a list of tokens with their text and nesting depth, for the checks that look
 //! at a statement's words: [`super::safety`] and [`super::autocommit`].
 
-use super::{Token, tokens};
+use crate::lexer::{TokenKind, tokenize};
 
 /// One token of a statement.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Word<'a> {
-    pub(crate) kind: Token,
+    pub(crate) kind: TokenKind,
     pub(crate) text: &'a str,
     pub(crate) start: usize,
     pub(crate) end: usize,
@@ -18,7 +18,7 @@ pub(crate) struct Word<'a> {
 impl Word<'_> {
     /// Whether the token is the unquoted word `keyword`, in any case.
     pub(crate) fn is(&self, keyword: &str) -> bool {
-        self.kind == Token::Word && self.text.eq_ignore_ascii_case(keyword)
+        self.kind == TokenKind::Word && self.text.eq_ignore_ascii_case(keyword)
     }
 
     /// Whether the token is one of the unquoted words `keywords`.
@@ -28,35 +28,28 @@ impl Word<'_> {
 
     /// Whether the token is the punctuation `text`, such as `,` or `(`.
     pub(crate) fn is_punct(&self, text: &str) -> bool {
-        self.kind != Token::Word && self.text == text
+        self.kind != TokenKind::Word && self.text == text
     }
 
     /// Whether the token can name something: a word or a quoted identifier.
     pub(crate) fn is_name(&self) -> bool {
-        match self.kind {
-            Token::Word => true,
-            Token::Other => {
-                self.text.starts_with('"')
-                    || self.text.starts_with("U&\"")
-                    || self.text.starts_with("u&\"")
-            }
-            _ => false,
-        }
+        matches!(self.kind, TokenKind::Word | TokenKind::QuotedIdentifier)
     }
 }
 
-/// The tokens of `sql`, with their depth.
+/// The tokens of `sql` that aren't white space or comments, with their depth.
 pub(crate) fn words(sql: &str) -> Vec<Word<'_>> {
     let mut depth = 0_usize;
-    tokens(sql)
-        .map(|lexeme| {
-            let kind = lexeme.kind;
+    tokenize(sql)
+        .filter(|token| !token.kind().is_trivia())
+        .map(|token| {
+            let kind = token.kind();
             let at = match kind {
-                Token::OpenParen => {
+                TokenKind::OpenParen => {
                     depth += 1;
                     depth - 1
                 }
-                Token::CloseParen => {
+                TokenKind::CloseParen => {
                     depth = depth.saturating_sub(1);
                     depth
                 }
@@ -64,9 +57,9 @@ pub(crate) fn words(sql: &str) -> Vec<Word<'_>> {
             };
             Word {
                 kind,
-                text: &sql[lexeme.start..lexeme.end],
-                start: lexeme.start,
-                end: lexeme.end,
+                text: &sql[token.range()],
+                start: token.start(),
+                end: token.end(),
                 depth: at,
             }
         })
