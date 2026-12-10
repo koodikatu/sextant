@@ -9,8 +9,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use gpui_kit::test::TestWindowExt as _;
-use gpui_kit::{AnyWindowHandle, ElementId, TestAppContext};
+use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
+use gpui_kit::{AnyWindowHandle, ElementId, Role, TestAppContext};
 use jiff::tz::TimeZone;
 use sextant_core::connection::{ConnectionProfile, Environment};
 use sextant_core::query::Column;
@@ -257,6 +257,20 @@ impl Harness {
     fn has_dialog(&self, cx: &mut TestAppContext) -> bool {
         cx.update_window(self.window, |_, window, cx| {
             gpui_kit::component::WindowExt::has_active_dialog(window, cx)
+        })
+        .unwrap()
+    }
+
+    /// The rows the query history's list highlights, by their label.
+    fn highlighted(&self, cx: &mut TestAppContext) -> Vec<String> {
+        let history = ElementId::Name("query-history".into());
+        cx.update_window(self.window, |_, window, _| {
+            window
+                .find_all_by_role(Role::ListBoxOption)
+                .into_iter()
+                .filter(|row| row.path().contains(&history) && row.selected() == Some(true))
+                .filter_map(|row| row.label().map(str::to_owned))
+                .collect()
         })
         .unwrap()
     }
@@ -681,10 +695,12 @@ async fn the_history_tab_filters_inserts_saves_and_deletes(cx: &mut TestAppConte
     set(cx, &|view, cx| view.set_period(Period::AnyTime, cx));
 
     // Typing searches; arrows select; Enter puts the entry into the editor worked in last.
+    // The entry found stays selected when the search is cleared.
     app.type_text(cx, "as OLD");
     assert_eq!(texts(cx), ["SELECT 1 AS old"]);
     app.press(cx, "secondary-a backspace");
-    app.press(cx, "down");
+    assert_eq!(app.highlighted(cx), ["SELECT 1 AS old"]);
+    app.press(cx, "up");
     assert_eq!(
         view.read_with(cx, |view, _| view.selected_entry().map(|e| e.sql.clone())),
         Some("SELECT 2 AS prod_query".to_owned())
@@ -879,16 +895,14 @@ async fn entries_on_another_database_keep_their_connection_after_a_restart(
     assert_eq!(profile.name, "Local dev · reports");
     assert_eq!(profile.database, "reports");
 
-    // An entry of a deleted connection opens on it still, not on another connection.
-    view.update(cx, |view, cx| {
-        view.set_connection_filter(Some(gone.clone()), cx)
-    });
-    app.render(cx);
+    // An entry of a deleted connection opens on it still, not on another connection. Back on
+    // every connection, the highlight stays on the entry opened above, and the deleted
+    // connection's entry is the one above it.
+    view.update(cx, |view, cx| view.set_connection_filter(None, cx));
     app.press(cx, "secondary-shift-h");
-    assert_eq!(
-        view.read_with(cx, |view, _| view.selected_entry().map(|e| e.sql.clone())),
-        Some("SELECT 3 AS on_gone".to_owned())
-    );
+    assert_eq!(app.highlighted(cx), ["SELECT 2 AS on_reports"]);
+    app.press(cx, "up");
+    assert_eq!(app.highlighted(cx), ["SELECT 3 AS on_gone"]);
     let before = app.editors(cx);
     app.press(cx, "secondary-enter");
     let opened = app
@@ -901,6 +915,112 @@ async fn entries_on_another_database_keep_their_connection_after_a_restart(
         opened.read_with(cx, |editor, _| editor.connection().cloned()),
         Some(gone)
     );
+}
+
+#[gpui_kit::test]
+async fn the_highlighted_history_row_is_the_entry_acted_on_whenever_the_entries_change(
+    cx: &mut TestAppContext,
+) {
+    let app = Harness::open(cx).await;
+    let (dev, prod) = (app.dev.clone(), app.prod.clone());
+    app.record(cx, &dev, "SELECT 1 AS one", 1, Status::Succeeded);
+    app.record(cx, &prod, "SELECT 2 AS two", 2, Status::Succeeded);
+    app.record(cx, &dev, "SELECT 3 AS three", 3, Status::Failed);
+    app.press(cx, "secondary-shift-h");
+    let view = app
+        .workspace
+        .read_with(cx, |workspace, _| workspace.history_view())
+        .expect("the history opened");
+    app.render(cx);
+    let set =
+        |cx: &mut TestAppContext,
+         change: &dyn Fn(&mut QueryHistoryView, &mut Context<QueryHistoryView>)| {
+            view.update(cx, |view, cx| change(view, cx));
+            app.render(cx);
+        };
+    // The highlighted row, and the entry open, save and delete act on.
+    let selection = |cx: &mut TestAppContext| {
+        let selected = view.read_with(cx, |view, _| view.selected_entry().map(|e| e.sql.clone()));
+        (app.highlighted(cx), selected)
+    };
+    let selected = |sql: &str| (vec![sql.to_owned()], Some(sql.to_owned()));
+    assert_eq!(selection(cx), selected("SELECT 3 AS three"));
+
+    // The selected entry is filtered out: the first row is selected, not the row of the same
+    // number.
+    app.press(cx, "down");
+    assert_eq!(selection(cx), selected("SELECT 2 AS two"));
+    set(cx, &|view, cx| {
+        view.set_connection_filter(Some(dev.clone()), cx)
+    });
+    assert_eq!(selection(cx), selected("SELECT 3 AS three"));
+    // The arrows move from the highlighted row.
+    app.press(cx, "down");
+    assert_eq!(selection(cx), selected("SELECT 1 AS one"));
+
+    // The selected entry is still listed, in another row: it stays selected.
+    set(cx, &|view, cx| view.set_connection_filter(None, cx));
+    assert_eq!(selection(cx), selected("SELECT 1 AS one"));
+    // Also when a new statement is recorded above it.
+    let now = SystemTime::now();
+    let newest = NewEntry {
+        connection: dev.clone(),
+        sql: String::from("SELECT 4 AS four"),
+        executed_at: now,
+        duration: Duration::from_millis(1),
+        rows: Some(1),
+        status: Status::Succeeded,
+        error: None,
+    };
+    cx.update(|cx| library(cx).update(cx, |library, cx| library.record(newest, cx)));
+    app.render(cx);
+    assert_eq!(
+        view.read_with(cx, |view, _| view.entries().len()),
+        4,
+        "the new statement is listed"
+    );
+    assert_eq!(selection(cx), selected("SELECT 1 AS one"));
+    app.press(cx, "up");
+    assert_eq!(selection(cx), selected("SELECT 2 AS two"));
+
+    // Deleting removes the highlighted entry; the first row is selected next.
+    app.press(cx, "secondary-shift-backspace");
+    assert_eq!(
+        app.history_texts(cx).await,
+        ["SELECT 4 AS four", "SELECT 3 AS three", "SELECT 1 AS one"]
+    );
+    assert_eq!(selection(cx), selected("SELECT 4 AS four"));
+
+    // Typing a search selects the first match.
+    app.press(cx, "down down");
+    assert_eq!(selection(cx), selected("SELECT 1 AS one"));
+    app.type_text(cx, "three");
+    app.render(cx);
+    assert_eq!(selection(cx), selected("SELECT 3 AS three"));
+    app.press(cx, "secondary-a backspace");
+    assert_eq!(selection(cx), selected("SELECT 3 AS three"));
+
+    // With no entries nothing is selected, and open, save and delete do nothing.
+    set(cx, &|view, cx| {
+        view.set_status_filter(Some(Status::Canceled), cx)
+    });
+    assert_eq!(selection(cx), (Vec::new(), None));
+    let editors = app.editors(cx).len();
+    app.press(cx, "secondary-enter");
+    assert_eq!(app.editors(cx).len(), editors, "no editor opened");
+    app.press(cx, "secondary-alt-s");
+    assert!(!app.has_dialog(cx), "no save dialog opened");
+    app.press(cx, "secondary-shift-backspace");
+    assert_eq!(app.history_texts(cx).await.len(), 3, "nothing was deleted");
+
+    // Entries again: the first row is selected, and opens in a new editor.
+    set(cx, &|view, cx| view.set_status_filter(None, cx));
+    assert_eq!(selection(cx), selected("SELECT 4 AS four"));
+    app.press(cx, "down");
+    assert_eq!(selection(cx), selected("SELECT 3 AS three"));
+    app.press(cx, "secondary-enter");
+    let opened = app.editors(cx).last().cloned().expect("an editor opened");
+    assert_eq!(app.text(cx, &opened), "SELECT 3 AS three");
 }
 
 #[gpui_kit::test]
