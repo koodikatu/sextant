@@ -236,9 +236,12 @@ impl Harness {
         });
         opening.await;
         self.render(cx);
-        let Some(SessionState::Open(connection)) = self.state(cx, &id) else {
-            panic!("the connection opened")
+        let connection = match self.state(cx, &id) {
+            Some(SessionState::Open(connection)) => Some(connection),
+            _ => None,
         };
+        // The connection opened.
+        let connection = connection.unwrap();
         assert!(self.shows(cx, "connection-tab"));
         (id, connection)
     }
@@ -324,10 +327,11 @@ async fn wait_for_reconnect(
         )
     })
     .await;
-    match cx.update(|cx| manager.read(cx).state(id).cloned()) {
-        Some(SessionState::Open(connection)) => connection,
-        _ => panic!("the connection reopened"),
-    }
+    let connection = match cx.update(|cx| manager.read(cx).state(id).cloned()) {
+        Some(SessionState::Open(connection)) => Some(connection),
+        _ => None,
+    };
+    connection.unwrap()
 }
 
 /// Runs `sql` on `connection`'s user session to the end.
