@@ -32,7 +32,8 @@ tracing.workspace = true
 unic-langid.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
-# Asks before a quit from the Dock, a logout or a shutdown (`system_quit`).
+# Asks before a quit from the Dock, a logout or a shutdown (`system_quit`), and shows the app icon
+# in the Dock when Sextant runs without an app bundle (`app_icon`).
 gpui-pre-macos.workspace = true
 
 [dev-dependencies]

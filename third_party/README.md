@@ -42,8 +42,10 @@ proposed upstream.
 
 - **Release:** 0.3.16, the gpui macOS platform of the gpui release that gpui-kit 0.13.0 pins
   (`src/`, license and manifest from the crates.io package).
-- **Patch:** [`gpui-pre-macos.patch`](gpui-pre-macos.patch) gives the app delegate an
-  `applicationShouldTerminate:` method, in the new module `src/termination.rs`:
+- **Patch:** [`gpui-pre-macos.patch`](gpui-pre-macos.patch) adds two things.
+
+  The app delegate gets an `applicationShouldTerminate:` method, in the new module
+  `src/termination.rs`:
   - `on_should_terminate` sets a callback that answers when macOS asks whether the app may
     terminate: now, cancel, or later (`NSTerminateLater`).
   - `reply_to_should_terminate` sends the later answer (`replyToApplicationShouldTerminate:`).
@@ -51,15 +53,27 @@ proposed upstream.
     without asking, as before; while a later answer is pending, it sends "terminate" instead.
 
   Without a callback, every request terminates at once, as without the patch.
-- **Why:** a quit that comes from macOS rather than from the app (the Dock menu's Quit, logging
-  out, shutting down, an AppleScript `quit`) goes straight to `NSApplication terminate:`. The
-  released crate only implements `applicationWillTerminate:`, which runs once quitting is decided
-  and can't cancel it, so Sextant could not ask about unsaved editors, changes not applied and open
-  transactions first (`sextant_ui::system_quit`, #131).
+
+  The new module `src/app_icon.rs` sets the running app's icon in the Dock and the app switcher:
+  - `runs_in_app_bundle` tells whether the app runs from an app bundle (it has a bundle
+    identifier).
+  - `set_app_icon` sets `NSApplication.applicationIconImage` from image data such as a PNG. It
+    returns an error, and leaves the icon as it was, off the main thread or when AppKit cannot
+    read the image.
+- **Why:**
+  - Quitting: a quit that comes from macOS rather than from the app (the Dock menu's Quit,
+    logging out, shutting down, an AppleScript `quit`) goes straight to `NSApplication
+    terminate:`. The released crate only implements `applicationWillTerminate:`, which runs once
+    quitting is decided and can't cancel it, so Sextant could not ask about unsaved editors, changes not applied and
+    open transactions first (`sextant_ui::system_quit`, #131).
+  - App icon: macOS takes an app's icon from its bundle, and gpui uses the window icon it is given
+    only on X11. A binary run without a bundle (`cargo run`, `cargo xtask run`) would show the
+    generic executable icon in the Dock (`sextant_ui::app_icon::show_in_dock`, #176).
 - **Remove when:** gpui (through a gpui-kit release) lets the app answer
-  `applicationShouldTerminate:` itself, including a later reply. Then switch
-  `sextant_ui::system_quit::answer_macos_quits` to that API, delete this directory's crate and
-  patch, and remove the `[patch.crates-io]` entry and the `gpui-pre-macos` dependency.
+  `applicationShouldTerminate:` itself, including a later reply, and set its icon on macOS. Then
+  switch `sextant_ui::system_quit::answer_macos_quits` and `sextant_ui::app_icon::MacDock` to
+  those APIs, delete this directory's crate and patch, and remove the `[patch.crates-io]` entry and
+  the `gpui-pre-macos` dependency. If only one of them ships, drop its part of the patch.
 - **Updating to a new release:** gpui-kit upgrades (ADR 0005) move to a new gpui release, and
   this crate must move with them, to the same version. Copy the new release's package into
   `gpui-pre-macos/` (without `Cargo.toml.orig` and `Cargo.lock`), apply the patch with

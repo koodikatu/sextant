@@ -22,7 +22,8 @@ sextant-mcp = { path = "crates/mcp" }
 # is also the gpui pin. Upgrades happen in their own PR (ADR 0005).
 gpui-kit = "=0.13.0"
 # gpui's macOS platform, at the release gpui-kit pins, for the hook that asks before the system
-# quits the app (patched in `third_party/`). Already in the tree through gpui-kit.
+# quits the app and for the Dock icon of an unbundled run (patched in `third_party/`). Already in
+# the tree through gpui-kit.
 gpui-pre-macos = { version = "=0.3.16", default-features = false }
 
 # Translatable UI text (ADR 0004).
