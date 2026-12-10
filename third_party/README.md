@@ -80,3 +80,35 @@ proposed upstream.
   `git apply --directory=third_party/gpui-pre-macos third_party/gpui-pre-macos.patch`, resolve what
   doesn't apply, regenerate the patch by diffing `src/` with the unchanged release's, and update
   the version of `gpui-pre-macos` in the root `Cargo.toml`.
+
+## gpui-pre-linux
+
+- **Release:** 0.3.16, the gpui Linux platform of the gpui release that gpui-kit 0.13.0 pins
+  (`src/`, license and manifest from the crates.io package).
+- **Patch:** [`gpui-pre-linux.patch`](gpui-pre-linux.patch) makes the Wayland backend honor
+  `WindowOptions::icon`, which the released crate uses only on X11:
+  - It binds the `xdg-toplevel-icon-v1` protocol's manager when the compositor offers it.
+  - When a toplevel window has an icon, the new module `src/linux/wayland/toplevel_icon.rs`
+    copies the image into a `wl_shm` buffer (premultiplied `argb8888`, centered on a square if it
+    isn't one) and sets it as the toplevel's icon before the window's first commit. The icon and
+    its buffer are destroyed with the window.
+  - The manifest gains `rustix` (with `fs`, already in the tree through `wayland-cursor`) for the
+    `memfd_create` call that creates the shared memory.
+
+  Without the protocol, or without an icon, nothing is sent and the compositor finds the icon
+  through the window's `app_id` and the installed desktop entry, as before.
+- **Why:** builds that are not installed (`cargo run`, `cargo xtask run`, an unpacked binary)
+  have no desktop entry for the compositor to find, so on Wayland they showed a generic icon in
+  the title bar, task bar and window switcher (#175).
+- **Tests:** the pixel conversion has unit tests in the patched module. They run on Linux with
+  `cargo xtask test` and `cargo xtask ci` (`cargo nextest run -p gpui-pre-linux -E
+  'test(toplevel_icon)'`). Setting the icon itself needs a compositor and is checked by hand.
+- **Remove when:** gpui (through a gpui-kit release) sets `WindowOptions::icon` on Wayland. Then
+  delete this directory's crate and patch, the `[patch.crates-io]` entry, and the
+  `third_party_tests` step in `xtask`.
+- **Updating to a new release:** gpui-kit upgrades (ADR 0005) move to a new gpui release, and
+  this crate must move with them, to the same version. Copy the new release's package into
+  `gpui-pre-linux/` (without `Cargo.toml.orig` and `Cargo.lock`), apply the patch with
+  `git apply --directory=third_party/gpui-pre-linux third_party/gpui-pre-linux.patch`, resolve
+  what doesn't apply, and regenerate the patch by diffing `src/` and `Cargo.toml` with the
+  unchanged release's.

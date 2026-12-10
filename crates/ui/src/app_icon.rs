@@ -2,12 +2,13 @@
 //!
 //! The binary carries the app icon (`assets/icons/sextant-256.png`, the rounded-square artwork the
 //! desktop entry and the `.dmg` use), so a window shows it even when Sextant is not installed,
-//! as with `cargo run`. gpui takes it as [`WindowOptions::icon`](gpui_kit::WindowOptions::icon)
-//! and uses it only on X11, where it becomes the window's `_NET_WM_ICON`:
+//! as with `cargo run`. gpui takes it as [`WindowOptions::icon`](gpui_kit::WindowOptions::icon):
 //!
-//! - Wayland compositors find the icon through the window's `app_id` and the installed desktop
-//!   entry, and gpui ignores the image there.
-//! - macOS takes the icon from the `.app` bundle, and gpui ignores the image there too. A binary
+//! - On X11 it becomes the window's `_NET_WM_ICON`.
+//! - On Wayland it is set through the `xdg-toplevel-icon-v1` protocol, on compositors that offer
+//!   it (gpui's Wayland backend is patched for this, see `third_party/README.md`). Other
+//!   compositors find the icon through the window's `app_id` and the installed desktop entry.
+//! - macOS takes the icon from the `.app` bundle, and gpui ignores the image there. A binary
 //!   that runs without a bundle would show the generic executable icon in the Dock and the app
 //!   switcher, so [`show_in_dock`] sets Sextant's icon there instead.
 //!
