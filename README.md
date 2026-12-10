@@ -46,6 +46,16 @@ The query history and saved queries are in `queries.sqlite`: in the same directo
 in `~/.local/share/sextant/` on Linux. They never leave your computer. Each connection can stop
 recording its history, and the history can be cleared from the command palette.
 
+### AI assistants
+
+An AI assistant you already use (Claude Code, Claude Desktop or another MCP client) can put SQL
+scripts into Sextant for you to review and run. It is off by default. Run "Set up AI assistant
+access" from the command palette: it turns access on and shows the configuration to add to your
+MCP client, which starts `sextant mcp`. Assistants can create, change and delete only their own
+scripts, and list your connections by name. They can't run SQL and never see your own scripts,
+your data or your passwords. The app talks to `sextant mcp` over a socket only your user can
+open, and opens no network port. See [ADR 0024](docs/adr/0024-assistant-access-over-mcp.md).
+
 ### Packages
 
 `cargo xtask package` builds the release packages for the platform it runs on into

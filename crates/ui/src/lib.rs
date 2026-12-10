@@ -2,6 +2,7 @@
 //!
 //! Keep behavior in models that can be tested headlessly; `render` only maps state to elements.
 
+pub mod assistants;
 pub mod commands;
 pub mod connections;
 pub mod fonts;
@@ -71,6 +72,7 @@ pub fn init(cx: &mut App) {
     schema_browser::init(cx);
     sql_editor::init(cx);
     queries::init(cx);
+    assistants::init(cx);
     keymap::init(cx);
 }
 

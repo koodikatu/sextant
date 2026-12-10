@@ -1,0 +1,176 @@
+---
+source: crates/mcp/src/tools.rs
+expression: listed
+---
+[
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": true,
+      "title": "List connections"
+    },
+    "description": "List the database connections saved in Sextant, the user's PostgreSQL client: each one's id, name, environment (development, staging, production or none) and whether it is read-only. Hosts, user names and passwords are never included. Use a name or id as create_script's connection.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {},
+      "type": "object"
+    },
+    "name": "list_connections",
+    "title": "List connections"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": true,
+      "title": "List scripts"
+    },
+    "description": "List the SQL scripts that AI assistants saved in Sextant, without their text: id, name, description, connection, revision and which assistant created or last changed each. Scripts the user wrote are not listed.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {},
+      "type": "object"
+    },
+    "name": "list_scripts",
+    "title": "List scripts"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": true,
+      "title": "Read a script"
+    },
+    "description": "Read a script an AI assistant saved in Sextant, with its current SQL and revision. The user may have edited it since you wrote it: read it before changing it.",
+    "inputSchema": {
+      "properties": {
+        "id": {
+          "description": "The script's id, from create_script or list_scripts.",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "id"
+      ],
+      "type": "object"
+    },
+    "name": "read_script",
+    "title": "Read a script"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": false,
+      "title": "Create a script"
+    },
+    "description": "Save a SQL script in Sextant, the user's PostgreSQL client. It opens in a background tab, labelled with your name, for the user to review and run: Sextant never runs SQL for you and returns no results. Write plain PostgreSQL that runs as it is: replace ORM or driver bind parameters ($1, ?, :name, %(name)s) with example literal values, and say in the description which values to change. Returns the script's id and revision.",
+    "inputSchema": {
+      "properties": {
+        "connection": {
+          "description": "The id or name of a connection from list_connections, for the script to run on. Leave it out to let the user choose.",
+          "type": "string"
+        },
+        "description": {
+          "description": "What the script does, and which example values to change before running it.",
+          "maxLength": 2000,
+          "type": "string"
+        },
+        "name": {
+          "description": "A short name the user recognizes, such as \"Overdue orders\".",
+          "maxLength": 200,
+          "type": "string"
+        },
+        "sql": {
+          "description": "Plain PostgreSQL that runs as it is. Replace ORM or driver bind parameters ($1, ?, :name, %(name)s) with example literal values.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "sql"
+      ],
+      "type": "object"
+    },
+    "name": "create_script",
+    "title": "Create a script"
+  },
+  {
+    "annotations": {
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": false,
+      "title": "Change a script"
+    },
+    "description": "Change the SQL, name or description of a script an AI assistant saved in Sextant. Give the revision you last read or wrote: if the script changed since (the user may have edited it), nothing is changed and you get the current revision; read it again and apply your change to the current text. The change shows in the user's open tab and can be undone there in one step. Returns the new revision.",
+    "inputSchema": {
+      "properties": {
+        "description": {
+          "description": "What the script does, and which example values to change before running it.",
+          "maxLength": 2000,
+          "type": "string"
+        },
+        "id": {
+          "description": "The script's id, from create_script or list_scripts.",
+          "type": "integer"
+        },
+        "name": {
+          "description": "A short name the user recognizes, such as \"Overdue orders\".",
+          "maxLength": 200,
+          "type": "string"
+        },
+        "revision": {
+          "description": "The script's revision when you last read or wrote it.",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "sql": {
+          "description": "Plain PostgreSQL that runs as it is. Replace ORM or driver bind parameters ($1, ?, :name, %(name)s) with example literal values.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "revision"
+      ],
+      "type": "object"
+    },
+    "name": "update_script",
+    "title": "Change a script"
+  },
+  {
+    "annotations": {
+      "destructiveHint": true,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": false,
+      "title": "Delete a script"
+    },
+    "description": "Delete a script an AI assistant saved in Sextant. The user can restore it from Sextant. Give the revision you last read to have the deletion refused if the script changed since.",
+    "inputSchema": {
+      "properties": {
+        "id": {
+          "description": "The script's id, from create_script or list_scripts.",
+          "type": "integer"
+        },
+        "revision": {
+          "description": "The script's revision when you last read or wrote it.",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "id"
+      ],
+      "type": "object"
+    },
+    "name": "delete_script",
+    "title": "Delete a script"
+  }
+]

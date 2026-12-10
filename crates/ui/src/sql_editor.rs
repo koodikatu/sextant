@@ -23,6 +23,7 @@ mod highlight;
 pub mod picker;
 pub mod run;
 pub mod running;
+mod script_link;
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
@@ -47,12 +48,14 @@ use gpui_kit::{
     actions, div, prelude::*, px,
 };
 use sextant_core::connection::ProfileId;
+use sextant_store::queries::{SavedQuery, SavedQueryId};
 use sextant_store::script::{self, Encoding, ReadError, Script};
 
 pub use highlight::{Highlight, LANGUAGE, SqlHighlighter};
 pub use picker::ConnectionPicker;
 pub use run::{RunModel, ScriptEvents};
 pub use running::{ManagerExecutor, Readiness, RunNotice, ScriptExecutor, ShownError, Started};
+pub use script_link::ScriptLink;
 
 use crate::commands::{self, CommandSpec};
 use crate::connections::{self, connection_tags, marker_color};
@@ -261,6 +264,9 @@ pub struct SqlEditor {
     editor: Entity<EditorState>,
     /// The file the script is saved in, or `None` until it is first saved.
     file: Option<PathBuf>,
+    /// The script an AI assistant created that the editor shows, saved in the query library
+    /// instead of a file.
+    script: Option<ScriptLink>,
     /// The number in an untitled editor's name.
     untitled: usize,
     encoding: Encoding,
@@ -374,6 +380,7 @@ impl SqlEditor {
         Self {
             editor,
             file,
+            script: None,
             untitled,
             encoding,
             saved,
@@ -494,8 +501,12 @@ impl SqlEditor {
         }
     }
 
-    /// The name the script goes by: its file's name, or "Untitled-N".
+    /// The name the script goes by: an assistant's script's name and creator, its file's name,
+    /// or "Untitled-N".
     pub fn title(&self, cx: &App) -> SharedString {
+        if let Some(link) = &self.script {
+            return Self::script_title(link, cx);
+        }
         match self.file.as_deref().and_then(Path::file_name) {
             Some(name) => name.to_string_lossy().into_owned().into(),
             None => crate::t!(cx, "sql-editor-untitled", number = self.untitled),
@@ -505,6 +516,9 @@ impl SqlEditor {
     /// Saves the script to its file, or asks where first if it has none. The task resolves to
     /// whether the script was saved.
     pub fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Task<bool> {
+        if self.script.is_some() {
+            return self.save_script(cx);
+        }
         match self.file.clone() {
             Some(file) => self.write_to(file, window, cx),
             None => self.save_as(window, cx),
@@ -520,9 +534,10 @@ impl SqlEditor {
             .and_then(Path::parent)
             .map(Path::to_path_buf)
             .unwrap_or_else(|| start_directory(cx));
-        let name = match &self.file {
-            Some(_) => self.title(cx).to_string(),
-            None => format!("{}.{EXTENSION}", self.title(cx)),
+        let name = match (&self.file, &self.script) {
+            (Some(_), _) => self.title(cx).to_string(),
+            (None, Some(link)) => format!("{}.{EXTENSION}", link.name()),
+            (None, None) => format!("{}.{EXTENSION}", self.title(cx)),
         };
         let chosen = cx.prompt_for_new_path(&directory, Some(&name));
         cx.spawn_in(window, async move |this, cx| {
@@ -569,6 +584,8 @@ impl SqlEditor {
                     if written {
                         remember_directory(&file, cx);
                         this.file = Some(file);
+                        // Saved as a file, an assistant's script becomes that file.
+                        this.script = None;
                         this.saved = snapshot;
                         this.refresh_dirty(cx);
                         cx.notify();
@@ -928,6 +945,7 @@ impl SqlEditor {
                     cx,
                 ))
             }))
+            .children(self.render_script_origin(cx))
             .child(
                 div()
                     .id("sql-editor-run-status")
@@ -1016,6 +1034,53 @@ pub(crate) fn new_editor(
         editor
     });
     workspace.open_tab(editor.clone(), window, cx);
+    editor
+}
+
+/// The editor open in `workspace` that shows the assistant's script `id`, if there is one.
+pub fn script_editor(
+    workspace: &Workspace,
+    id: SavedQueryId,
+    cx: &App,
+) -> Option<Entity<SqlEditor>> {
+    workspace
+        .tabs_of::<SqlEditor>()
+        .find(|editor| editor.read(cx).script().is_some_and(|link| link.id() == id))
+}
+
+/// Opens `script`, which an assistant created, in an editor of `workspace`, or finds the editor
+/// it is open in. In the `background`, the tab opens at the end of the tab bar without becoming
+/// active or taking focus; otherwise it is activated and focused. The editor runs on the
+/// script's connection, if that connection still exists.
+pub fn open_script(
+    workspace: &mut Workspace,
+    script: &SavedQuery,
+    background: bool,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) -> Entity<SqlEditor> {
+    if let Some(editor) = script_editor(workspace, script.id, cx) {
+        if !background {
+            workspace.open_tab(editor.clone(), window, cx);
+        }
+        return editor;
+    }
+    let connection = script
+        .connection
+        .clone()
+        .filter(|id| connections::manager(cx).read(cx).profile(id).is_some());
+    let opener = cx.weak_entity();
+    let editor = cx.new(|cx| {
+        let mut editor = SqlEditor::for_script(script, window, cx);
+        editor.assign_connection(connection, cx);
+        editor.workspace = Some(opener);
+        editor
+    });
+    if background {
+        workspace.open_tab_in_background(editor.clone(), cx);
+    } else {
+        workspace.open_tab(editor.clone(), window, cx);
+    }
     editor
 }
 

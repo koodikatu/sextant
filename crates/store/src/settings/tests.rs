@@ -21,6 +21,7 @@ fn custom() -> Settings {
         history_max_age_days: 30,
         sidebar_width: 300,
         results_height: 200,
+        assistant_access: true,
     }
 }
 
@@ -165,6 +166,9 @@ theme = \"dark\"
 [layout]
 sidebar_width = 312
 # results_height = 280
+
+[assistants]
+# access = false
 "
     );
 }
@@ -676,6 +680,7 @@ prop_compose! {
         history_max_age_days in HISTORY_MAX_AGE_DAYS_RANGE,
         sidebar_width in PANEL_SIZE_RANGE,
         results_height in PANEL_SIZE_RANGE,
+        assistant_access in any::<bool>(),
     ) -> Settings {
         Settings {
             theme,
@@ -687,6 +692,7 @@ prop_compose! {
             history_max_age_days,
             sidebar_width,
             results_height,
+            assistant_access,
         }
     }
 }

@@ -443,6 +443,7 @@ pub fn label(key: SettingKey, cx: &App) -> SharedString {
         SettingKey::HistoryMaxAgeDays => t!(cx, "setting-history-max-age"),
         SettingKey::SidebarWidth => t!(cx, "setting-sidebar-width"),
         SettingKey::ResultsHeight => t!(cx, "setting-results-height"),
+        SettingKey::AssistantAccess => t!(cx, "setting-assistant-access"),
     }
 }
 
@@ -460,6 +461,7 @@ pub fn description(key: SettingKey, cx: &App) -> SharedString {
         SettingKey::HistoryMaxAgeDays => t!(cx, "setting-history-max-age-description"),
         SettingKey::SidebarWidth => t!(cx, "setting-sidebar-width-description"),
         SettingKey::ResultsHeight => t!(cx, "setting-results-height-description"),
+        SettingKey::AssistantAccess => t!(cx, "setting-assistant-access-description"),
     }
 }
 
@@ -477,6 +479,7 @@ pub fn keywords(key: SettingKey, cx: &App) -> SharedString {
         SettingKey::HistoryMaxAgeDays => t!(cx, "setting-history-max-age-keywords"),
         SettingKey::SidebarWidth => t!(cx, "setting-sidebar-width-keywords"),
         SettingKey::ResultsHeight => t!(cx, "setting-results-height-keywords"),
+        SettingKey::AssistantAccess => t!(cx, "setting-assistant-access-keywords"),
     }
 }
 

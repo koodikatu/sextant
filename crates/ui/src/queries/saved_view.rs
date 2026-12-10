@@ -120,6 +120,18 @@ impl SavedQueriesView {
         cx: &mut Context<Self>,
     ) {
         if let Some(query) = self.selected_query().cloned() {
+            if query.is_assistant_script() && destination == Destination::NewEditor {
+                // An assistant's script opens in its own editor, which saves back to it.
+                let workspace = self.workspace.clone();
+                window.defer(cx, move |window, cx| {
+                    workspace
+                        .update(cx, |workspace, cx| {
+                            crate::sql_editor::open_script(workspace, &query, false, window, cx);
+                        })
+                        .ok();
+                });
+                return;
+            }
             place_query(
                 &self.workspace,
                 &query.sql,
@@ -162,12 +174,16 @@ impl SavedQueriesView {
                         .map(|tag| format!("#{tag}"))
                         .collect::<Vec<_>>()
                         .join(" ");
-                    let note = t!(
-                        cx,
-                        "search-saved-note",
-                        tags = tags,
-                        text = preview(&query.sql, PREVIEW_CHARS)
-                    );
+                    let text = preview(&query.sql, PREVIEW_CHARS);
+                    let note = match &query.created_by {
+                        Some(client) => t!(
+                            cx,
+                            "assistant-script-note",
+                            client = client.clone(),
+                            text = text
+                        ),
+                        None => t!(cx, "search-saved-note", tags = tags, text = text),
+                    };
                     list_row(None, label.clone(), &highlights, note, cx)
                 })
             })

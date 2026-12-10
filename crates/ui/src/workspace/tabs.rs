@@ -73,6 +73,20 @@ impl<T> TabSet<T> {
         index
     }
 
+    /// Opens `tab` at the end without changing which tab is active, and returns its index. In an
+    /// empty set it becomes the active tab, as the active tab is `None` only when the set is
+    /// empty.
+    ///
+    /// For tabs that arrive while the user works elsewhere, such as a script from an AI
+    /// assistant: they must not take the user's place.
+    pub fn open_background(&mut self, tab: T) -> usize {
+        self.tabs.push(tab);
+        if self.active.is_none() {
+            self.active = Some(0);
+        }
+        self.tabs.len() - 1
+    }
+
     /// Makes the tab at `index` active. Returns `false`, and changes nothing, when there is no
     /// such tab.
     pub fn activate(&mut self, index: usize) -> bool {
@@ -140,6 +154,18 @@ mod tests {
 
     fn names(set: &TabSet<&'static str>) -> Vec<&'static str> {
         set.iter().copied().collect()
+    }
+
+    #[test]
+    fn a_background_tab_opens_at_the_end_and_leaves_the_active_tab() {
+        let mut set = set(&["a", "b", "c"], 0);
+        assert_eq!(set.open_background("d"), 3);
+        assert_eq!(names(&set), ["a", "b", "c", "d"]);
+        assert_eq!(set.active(), Some(&"a"));
+
+        let mut empty = TabSet::new();
+        assert_eq!(empty.open_background("x"), 0);
+        assert_eq!(empty.active(), Some(&"x"));
     }
 
     #[test]

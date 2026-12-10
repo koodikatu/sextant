@@ -7524,8 +7524,11 @@ name = "sextant"
 version = "0.1.0"
 dependencies = [
  "gpui-kit",
+ "serde_json",
  "sextant-core",
+ "sextant-mcp",
  "sextant-pg",
+ "sextant-store",
  "sextant-ui",
  "tempfile",
  "tracing",
@@ -7545,6 +7548,20 @@ dependencies = [
  "ryu",
  "serde_json",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "sextant-mcp"
+version = "0.1.0"
+dependencies = [
+ "insta",
+ "proptest",
+ "serde",
+ "serde_json",
+ "sextant-core",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tracing",
 ]
 
 [[package]]
@@ -7612,6 +7629,7 @@ dependencies = [
  "proptest",
  "serde_json",
  "sextant-core",
+ "sextant-mcp",
  "sextant-pg",
  "sextant-store",
  "skrifa 0.44.0",

@@ -36,9 +36,10 @@ use gpui_kit::{
     App, AppContext as _, Context, Entity, Global, SharedString, Task, WeakEntity, Window, actions,
 };
 use sextant_core::connection::ProfileId;
+use sextant_mcp::tools::{ToolCall, ToolError};
 use sextant_store::queries::{
-    DATABASE_FILE, EntryId, HistoryFilter, HistoryPage, NewEntry, NewSavedQuery, QueryStore,
-    QueryStoreError, Retention, SavedQuery, SavedQueryId, Status,
+    DATABASE_FILE, DELETED_SCRIPTS_KEPT, EntryId, HistoryFilter, HistoryPage, NewEntry,
+    NewSavedQuery, QueryStore, QueryStoreError, Retention, SavedQuery, SavedQueryId, Status,
 };
 
 pub use history_view::QueryHistoryView;
@@ -229,7 +230,11 @@ impl QueryLibrary {
             let opened = cx
                 .background_spawn(async move {
                     let mut store = open()?;
-                    let removed = store.apply_retention(retention, SystemTime::now())?;
+                    let now = SystemTime::now();
+                    let removed = store.apply_retention(retention, now)?;
+                    store.purge_deleted_scripts(
+                        now.checked_sub(DELETED_SCRIPTS_KEPT).unwrap_or(now),
+                    )?;
                     let saved = store.saved_queries()?;
                     Ok::<_, QueryStoreError>((store, saved, removed))
                 })
@@ -455,6 +460,137 @@ impl QueryLibrary {
                 cx.notify();
             })
             .ok();
+        })
+    }
+}
+
+/// What an assistant's tool call did ([`QueryLibrary::run_assistant`]).
+#[derive(Debug)]
+pub struct AssistantRun {
+    /// The scripts whose text the user had changed in an editor, saved before the call ran, with
+    /// the text saved.
+    pub synced: Vec<(SavedQuery, String)>,
+    /// The call's result.
+    pub outcome: Result<crate::assistants::tools::Executed, ToolError>,
+}
+
+impl QueryLibrary {
+    /// Runs an assistant's tool call against the scripts, off the UI thread. First the text the
+    /// user typed in the editors of assistants' scripts, `edits`, is saved, so that the call sees
+    /// the user's latest text and a change based on an older revision is refused.
+    pub fn run_assistant(
+        &mut self,
+        client: String,
+        call: ToolCall,
+        edits: Vec<(SavedQueryId, String)>,
+        connections: Vec<crate::assistants::tools::KnownConnection>,
+        cx: &mut Context<Self>,
+    ) -> Task<AssistantRun> {
+        let Some(store) = self.store.clone() else {
+            let reason = match &self.state {
+                LibraryState::Unavailable(reason) => reason.to_string(),
+                LibraryState::Closed | LibraryState::Opening | LibraryState::Open => {
+                    String::from("its script storage is still opening. Try again.")
+                }
+            };
+            return Task::ready(AssistantRun {
+                synced: Vec::new(),
+                outcome: Err(ToolError::unavailable(&reason)),
+            });
+        };
+        cx.spawn(async move |this, cx| {
+            let (run, saved) = cx
+                .background_spawn(async move {
+                    let mut store = lock(&store);
+                    let mut synced = Vec::new();
+                    for (id, text) in edits {
+                        match store.save_script_text(id, &text) {
+                            Ok(Some(script)) => synced.push((script, text)),
+                            Ok(None) => {}
+                            Err(err) => tracing::warn!(%err, "a script could not be saved"),
+                        }
+                    }
+                    let outcome = crate::assistants::tools::execute(
+                        &mut store,
+                        &client,
+                        call,
+                        &connections,
+                        SystemTime::now(),
+                    );
+                    let saved = store.saved_queries();
+                    (AssistantRun { synced, outcome }, saved)
+                })
+                .await;
+            match saved {
+                Ok(saved) => {
+                    this.update(cx, |this, cx| {
+                        this.saved = saved;
+                        cx.notify();
+                    })
+                    .ok();
+                }
+                Err(err) => tracing::warn!(%err, "the saved queries could not be read"),
+            }
+            run
+        })
+    }
+
+    /// Saves the text the user typed into the script `id`. The task resolves to the script as
+    /// saved, or `None` when it no longer exists.
+    pub fn save_script_text(
+        &mut self,
+        id: SavedQueryId,
+        text: String,
+        cx: &mut Context<Self>,
+    ) -> Task<Option<SavedQuery>> {
+        self.change_scripts(move |store| store.save_script_text(id, &text), cx)
+    }
+
+    /// Brings back the script an assistant deleted last. The task resolves to it, or `None`
+    /// when there is none to restore.
+    pub fn restore_last_deleted(&mut self, cx: &mut Context<Self>) -> Task<Option<SavedQuery>> {
+        self.change_scripts(
+            |store| match store.deleted_scripts()?.first() {
+                Some(script) => store.restore_script(script.id),
+                None => Ok(None),
+            },
+            cx,
+        )
+    }
+
+    /// Runs `change` off the UI thread, then reads the saved queries again.
+    fn change_scripts(
+        &mut self,
+        change: impl FnOnce(&mut QueryStore) -> Result<Option<SavedQuery>, QueryStoreError>
+        + Send
+        + 'static,
+        cx: &mut Context<Self>,
+    ) -> Task<Option<SavedQuery>> {
+        let Some(store) = self.store.clone() else {
+            return Task::ready(None);
+        };
+        cx.spawn(async move |this, cx| {
+            let changed = cx
+                .background_spawn(async move {
+                    let mut store = lock(&store);
+                    let changed = change(&mut store)?;
+                    Ok::<_, QueryStoreError>((changed, store.saved_queries()?))
+                })
+                .await;
+            match changed {
+                Ok((changed, saved)) => {
+                    this.update(cx, |this, cx| {
+                        this.saved = saved;
+                        cx.notify();
+                    })
+                    .ok();
+                    changed
+                }
+                Err(err) => {
+                    tracing::warn!(%err, "a script could not be changed");
+                    None
+                }
+            }
         })
     }
 }
