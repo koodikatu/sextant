@@ -126,7 +126,9 @@ if [ "${1:-}" = "--in-container" ]; then
     exit 1
   fi
   echo "ok: the bundled fonts were used"
+  # Reap Xvfb before writing more output, so its exit cannot interrupt a write (#151).
   kill "$xvfb" 2>/dev/null || true
+  wait "$xvfb" 2>/dev/null || true
 
   echo "--- uninstall"
   case "$pkg" in

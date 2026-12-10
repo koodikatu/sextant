@@ -5,6 +5,8 @@
 #
 # Usage: scripts/install-test-macos.sh <dmg> [install-dir]
 #   install-dir defaults to /Applications. Used by the release workflow.
+#   INSTALL_TEST_LAUNCH_SECONDS sets how long the app must keep running (default 15); the
+#   script's own tests (xtask/tests/ci_scripts.rs) shorten it.
 set -eu
 
 if [ $# -lt 1 ] || [ $# -gt 2 ]; then
@@ -15,6 +17,7 @@ dmg=$1
 dest=${2:-/Applications}
 app_id=io.github.koodikatu.Sextant
 app="$dest/Sextant.app"
+launch_seconds=${INSTALL_TEST_LAUNCH_SECONDS:-15}
 
 echo "--- install from $dmg into $dest"
 mount=$(mktemp -d)
@@ -66,8 +69,8 @@ echo "--- launch"
 log=$(mktemp)
 "$app/Contents/MacOS/sextant" >"$log" 2>&1 &
 pid=$!
-# Still running after 15 s means the app started and opened its window without crashing.
-sleep 15
+# Still running after the timeout means the app started and opened its window without crashing.
+sleep "$launch_seconds"
 if ! kill -0 "$pid" 2>/dev/null; then
   status=0
   wait "$pid" || status=$?
@@ -76,5 +79,11 @@ if ! kill -0 "$pid" 2>/dev/null; then
   exit 1
 fi
 kill "$pid"
-echo "ok: still running after 15 s"
+# Wait for the app to exit before writing anything more. Its exit raises SIGCHLD in this shell,
+# and on macOS that signal can interrupt a write to stdout that is in progress: `echo` then fails
+# with "Interrupted system call" and, under `set -e`, fails the test after every check passed
+# (#151). Once the app is reaped, no other child is left to signal. The app exits on SIGTERM, so
+# its status here is that of the kill and says nothing about the test.
+wait "$pid" 2>/dev/null || true
+echo "ok: still running after $launch_seconds s"
 echo "--- all checks passed"
