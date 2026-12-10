@@ -1809,3 +1809,25 @@ async fn every_browser_command_has_a_default_shortcut(cx: &mut TestAppContext) {
         }
     });
 }
+
+#[gpui_kit::test]
+async fn go_to_keeps_each_objects_kind_clear_of_the_scrollbar(cx: &mut TestAppContext) {
+    let mut catalog = served();
+    let tables: Vec<SchemaObject> = (0..40u32)
+        .map(|i| table(PUBLIC, Oid(100_000 + i), &format!("table_{i:02}")))
+        .collect();
+    catalog
+        .objects
+        .insert((PUBLIC, SchemaObjectKind::Table), tables);
+    let h = Harness::open_with(cx, Fake::new(catalog), 100, false).await;
+    let (dialog, _) = h.open_go_to(cx);
+    let count = dialog.read_with(cx, |d, _| d.target_count());
+    assert!(count >= 40, "{count} objects");
+
+    let checked = cx
+        .update_window(h.window, |_, window, _| {
+            crate::list_gutter::assert_rows_clear_the_scrollbar(window, "go-to-object", "command")
+        })
+        .unwrap();
+    assert!(checked > 5, "{checked} rows checked");
+}

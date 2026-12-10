@@ -1169,3 +1169,22 @@ fn reconnect_is_a_workspace_command_with_a_shortcut(cx: &mut TestAppContext) {
         );
     });
 }
+
+#[gpui_kit::test]
+async fn the_scrollbar_leaves_the_end_of_each_connection_free(cx: &mut TestAppContext) {
+    let app = Harness::open(cx).await;
+    for i in 0..40 {
+        let mut profile = profile(&format!("Shop {i:02}"), "db.example.test");
+        profile.environment = Some(Environment::Production);
+        app.create(cx, profile, None).await;
+    }
+    assert_eq!(app.shown_names(cx).len(), 40);
+
+    let checked = app.window(cx, |window, _| {
+        crate::list_gutter::assert_rows_clear_the_scrollbar(window, list::ROWS, list::ROWS)
+    });
+    assert!(
+        (5..40).contains(&checked),
+        "{checked} rows checked: the list scrolls"
+    );
+}

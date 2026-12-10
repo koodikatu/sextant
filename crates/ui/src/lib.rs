@@ -10,6 +10,7 @@ pub mod connections;
 pub mod fonts;
 pub mod i18n;
 pub mod keymap;
+pub mod list_gutter;
 pub mod palette;
 pub mod prompts;
 pub mod queries;

@@ -968,6 +968,35 @@ async fn a_closed_connection_is_opened_before_the_statement_runs(cx: &mut TestAp
 }
 
 #[gpui_kit::test]
+async fn the_picker_keeps_the_current_mark_clear_of_the_scrollbar(cx: &mut TestAppContext) {
+    let app = Harness::open(cx).await;
+    for i in 0..30 {
+        let profile = ConnectionProfile::new(format!("Warehouse {i:02}"), "db.example.test");
+        cx.update(|cx| manager(cx).update(cx, |m, cx| m.create(profile, None, cx)))
+            .await
+            .unwrap();
+    }
+    app.editor(cx, "SELECT 1");
+    app.press(cx, "secondary-9");
+
+    cx.update_window(app.window, |_, window, _| {
+        let checked = crate::list_gutter::assert_rows_clear_the_scrollbar(
+            window,
+            "connection-picker",
+            "command",
+        );
+        assert!(checked > 5, "{checked} rows checked");
+        // The editor's connection, Local dev, is marked, before the scrollbar starts.
+        let list = window.within("connection-picker").find("command").bounds();
+        let marks = window.find_all(crate::sql_editor::picker::CURRENT_MARK);
+        assert_eq!(marks.len(), 1, "one connection is marked");
+        assert!(marks[0].visible());
+        assert!(marks[0].bounds().right() <= list.right() - scale::SIZE_SCROLLBAR);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 async fn the_picker_chooses_the_connection_and_new_editors_inherit_it(cx: &mut TestAppContext) {
     let app = Harness::open(cx).await;
     let editor = app.editor(cx, "SELECT 1");
