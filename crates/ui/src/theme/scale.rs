@@ -88,7 +88,8 @@ pub const SIZE_VIEWER_WIDTH: Pixels = px(640.);
 pub const SIZE_VIEWER_HEIGHT: Pixels = px(360.);
 /// Width of the connection form.
 pub const SIZE_DIALOG_FORM: Pixels = px(600.);
-/// Width of a dialog that asks for one value, such as a password.
+/// Width of a dialog that asks for one value, such as a password, and of a prompt that asks a
+/// question, such as whether to save changes.
 pub const SIZE_DIALOG_PROMPT: Pixels = px(400.);
 /// Width of the number fields in the settings view.
 pub const SIZE_SETTING_NUMBER: Pixels = px(140.);

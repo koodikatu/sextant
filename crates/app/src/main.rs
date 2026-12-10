@@ -34,6 +34,10 @@ fn main() {
         .with_assets(gpui_kit::assets::Assets)
         .run(|cx| {
             sextant_ui::init(cx);
+            // Questions such as "Save the changes?" show in Sextant's themed prompt. macOS keeps
+            // its native alert, which follows the system's look and keyboard conventions.
+            #[cfg(not(target_os = "macos"))]
+            sextant_ui::prompts::use_themed_prompts(cx);
             // A quit from the Dock, a logout or a shutdown asks first, like the Quit command.
             #[cfg(target_os = "macos")]
             sextant_ui::system_quit::answer_macos_quits(cx);

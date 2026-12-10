@@ -9,6 +9,7 @@ pub mod fonts;
 pub mod i18n;
 pub mod keymap;
 pub mod palette;
+pub mod prompts;
 pub mod queries;
 pub mod results;
 pub mod safety;
@@ -74,6 +75,7 @@ pub fn init(cx: &mut App) {
     sql_editor::init(cx);
     queries::init(cx);
     assistants::init(cx);
+    prompts::init(cx);
     keymap::init(cx);
 }
 
