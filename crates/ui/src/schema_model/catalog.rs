@@ -5,8 +5,14 @@
 //! [`Catalog`] does no I/O. Methods that start a load mark the list as loading and return the
 //! [`LoadRequest`] to run; the result goes back through [`Catalog::finish`]. A list keeps what
 //! it shows while it loads again, until the new first page replaces it.
+//!
+//! What reads every loaded object, like "go to object", doesn't have to read them all again
+//! after each change: [`Catalog::revision`] tells whether any schema or object changed since
+//! the last read, and [`Catalog::generation`] whether a list's items were replaced or only
+//! added to.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use sextant_core::schema::{
     Database, Oid, Page, PageCursor, PageRequest, Schema, SchemaObject, SchemaObjectKind,
@@ -21,6 +27,12 @@ pub const KINDS: [SchemaObjectKind; 6] = [
     SchemaObjectKind::Function,
     SchemaObjectKind::Type,
 ];
+
+/// A number never handed out before, in this process: a revision or a generation.
+fn fresh() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
 
 /// A list the model loads: the server's databases, all at once, or, a page at a time, the
 /// schemas of the database or the objects of one kind in a schema (a folder in the schema
@@ -78,6 +90,8 @@ struct Paged<T> {
     state: LoadState,
     /// Whether the load in flight replaces the items (a first page) rather than adding to them.
     replacing: bool,
+    /// Changes each time the items are replaced; a page added to them keeps it.
+    generation: u64,
 }
 
 impl<T> Default for Paged<T> {
@@ -87,6 +101,7 @@ impl<T> Default for Paged<T> {
             next: None,
             state: LoadState::NotLoaded,
             replacing: false,
+            generation: 0,
         }
     }
 }
@@ -115,6 +130,7 @@ impl<T> Paged<T> {
             Ok(page) => {
                 if self.replacing {
                     self.items = page.items;
+                    self.generation = fresh();
                 } else {
                     self.items.extend(page.items);
                 }
@@ -152,6 +168,8 @@ pub struct Catalog {
     databases: Paged<Database>,
     schemas: Paged<Schema>,
     folders: HashMap<(Oid, SchemaObjectKind), Paged<SchemaObject>>,
+    /// Changes each time a schema or an object is added, replaced or removed.
+    revision: u64,
 }
 
 impl Catalog {
@@ -211,6 +229,29 @@ impl Catalog {
                 .iter()
                 .flat_map(move |kind| self.objects(schema.id.oid, *kind).iter())
         })
+    }
+
+    /// A number that changes each time a loaded schema or object is added, replaced or
+    /// removed, and only then: while it stays the same, so do [`Catalog::schemas`] and every
+    /// folder's [`Catalog::objects`]. A load that starts, fails or is cancelled, or the
+    /// databases loading, keep it. No two changes, in any catalog, give the same number.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// A number that changes each time a list's items are replaced, by the first page of a
+    /// load, and only then. A page added after them keeps it, so while it stays the same, the
+    /// items read before are still the first items of the list. No two lists, in any catalog,
+    /// are given the same number by a replacement; a list never loaded has 0.
+    pub fn generation(&self, container: Container) -> u64 {
+        match container {
+            Container::Databases => self.databases.generation,
+            Container::Root => self.schemas.generation,
+            Container::Folder(schema, kind) => self
+                .folders
+                .get(&(schema, kind))
+                .map_or(0, |paged| paged.generation),
+        }
     }
 
     /// The folders that have been asked for, loaded or not, in no particular order.
@@ -315,6 +356,9 @@ impl Catalog {
                     Ok(_) => return false,
                     Err(message) => Err(message),
                 };
+                if page.is_ok() {
+                    self.revision = fresh();
+                }
                 self.schemas.finish(page);
                 // Folders of schemas that are gone go with them.
                 if self.schemas.is_complete() {
@@ -336,6 +380,9 @@ impl Catalog {
                     Ok(_) => return false,
                     Err(message) => Err(message),
                 };
+                if page.is_ok() {
+                    self.revision = fresh();
+                }
                 paged.finish(page);
             }
         }

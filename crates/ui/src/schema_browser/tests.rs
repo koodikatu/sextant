@@ -1434,6 +1434,110 @@ async fn objects_arriving_while_a_ranking_runs_are_ranked_too(cx: &mut TestAppCo
     assert!(!labels.contains(&"public.notes".to_owned()));
 }
 
+/// What "go to object" listed before it took in objects a page at a time: every object the
+/// browser has loaded, read again.
+fn every_object(h: &Harness, cx: &mut TestAppContext) -> Vec<Target> {
+    h.browser.read_with(cx, |browser, cx| {
+        let catalog = browser.catalog(cx);
+        catalog
+            .all_objects()
+            .map(|object| {
+                let schema = catalog
+                    .schema(object.schema())
+                    .map_or("", |schema| schema.id.name.as_str());
+                Target {
+                    profile: browser.profile(cx).clone(),
+                    kind: object.kind(),
+                    oid: object.id().oid,
+                    label: format!("{schema}.{}", super::view::object_label(object)),
+                    kind_label: super::view::object_kind_label(object, cx),
+                    connection: "Local".into(),
+                }
+            })
+            .collect()
+    })
+}
+
+fn listed(dialog: &Entity<GoToDialog>, cx: &mut TestAppContext) -> Vec<Target> {
+    dialog.read_with(cx, |dialog, _| {
+        dialog
+            .targets()
+            .iter()
+            .map(|target| Target::clone(target))
+            .collect()
+    })
+}
+
+#[gpui_kit::test]
+async fn go_to_lists_the_objects_in_the_order_they_load_page_by_page(cx: &mut TestAppContext) {
+    let h = Harness::open(cx, 2, false).await;
+    h.press(cx, "end enter");
+    h.fake.hold(true);
+    let (dialog, _) = h.open_go_to(cx);
+    assert!(listed(&dialog, cx).is_empty());
+
+    // Each page is taken in where its folder lists it, not at the end.
+    for _ in 0..10 {
+        h.release(cx);
+        assert_eq!(listed(&dialog, cx), every_object(&h, cx));
+    }
+    assert_eq!(dialog.read_with(cx, |d, _| d.target_count()), 9);
+
+    // Loaded again, each list is replaced by its first page: the objects are listed as they
+    // are now loaded, not as they were. (That the search doesn't go on to load the next pages
+    // again is #147.)
+    let before = dialog.read_with(cx, |d, _| d.targets().clone());
+    let browser = h.browser.clone();
+    cx.update(|cx| {
+        let model = browser.read(cx).model().clone();
+        model.update(cx, |model, cx| model.refresh_all(cx));
+    });
+    for _ in 0..20 {
+        if h.fake.pending().is_empty() {
+            break;
+        }
+        h.release(cx);
+        assert_eq!(listed(&dialog, cx), every_object(&h, cx));
+    }
+    assert!(h.fake.pending().is_empty());
+    let after = dialog.read_with(cx, |d, _| d.targets().clone());
+    assert!(!after.is_empty());
+    assert!(after.len() < before.len(), "only first pages are loaded");
+    assert!(
+        after
+            .iter()
+            .all(|target| before.iter().all(|old| !Arc::ptr_eq(target, old))),
+        "every list loaded again is read again"
+    );
+}
+
+#[gpui_kit::test]
+async fn a_browser_change_that_changes_no_object_keeps_the_list(cx: &mut TestAppContext) {
+    let h = Harness::open(cx, 100, false).await;
+    let (dialog, _) = h.open_go_to(cx);
+    let list = dialog.read_with(cx, |d, _| d.targets().clone());
+    assert_eq!(list.len(), 9);
+    let notified: Arc<Mutex<usize>> = Arc::default();
+    let count = notified.clone();
+    cx.update(|cx| {
+        cx.observe(&h.browser, move |_, _| *count.lock().unwrap() += 1)
+            .detach();
+    });
+
+    // The selection moves: the browser changes, but no object does. The list isn't built
+    // again, and nothing is ranked again.
+    let selected = h.selected(cx);
+    h.browser.update(cx, |b, cx| b.select_row(1, cx));
+    assert!(!dialog.read_with(cx, |d, _| d.is_ranking()));
+    h.rest(cx);
+    assert_ne!(h.selected(cx), selected);
+    assert!(*notified.lock().unwrap() > 0);
+    assert!(Arc::ptr_eq(
+        &list,
+        &dialog.read_with(cx, |d, _| d.targets().clone())
+    ));
+}
+
 #[gpui_kit::test]
 async fn every_browser_command_has_a_default_shortcut(cx: &mut TestAppContext) {
     cx.update(crate::init);
