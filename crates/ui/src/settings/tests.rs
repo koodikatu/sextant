@@ -456,8 +456,12 @@ async fn searching_finds_a_setting_by_any_word_of_its_name_or_description(cx: &m
         view.read_with(cx, |view, _| view.query().to_string()),
         "fetch"
     );
-    assert_eq!(app.visible(cx, &view), [SettingKey::FetchSize]);
+    assert_eq!(
+        app.visible(cx, &view),
+        [SettingKey::FetchSize, SettingKey::FetchLimit]
+    );
     assert!(app.exists(cx, "setting-row-results.fetch_size"));
+    assert!(app.exists(cx, "setting-row-results.fetch_limit"));
     assert!(!app.exists(cx, "setting-row-appearance.theme"));
 
     // A word of the description.
@@ -629,6 +633,87 @@ async fn an_editor_font_size_set_in_the_view_resizes_open_editors_at_once(cx: &m
     assert_eq!(font_size(cx), px(21.));
     app.click(cx, "setting-reset-editor.font_size");
     assert_eq!(font_size(cx), px(default as f32));
+}
+
+#[gpui_kit::test]
+async fn a_fetch_limit_set_in_the_view_applies_to_the_next_query(cx: &mut TestAppContext) {
+    let app = Harness::open(cx, None).await;
+    let panel = app
+        .workspace
+        .read_with(cx, |workspace, _| workspace.results().clone());
+    let limit = |cx: &mut TestAppContext| panel.read_with(cx, |panel, cx| panel.fetch_limit(cx));
+    assert_eq!(limit(cx), 100_000, "the default");
+
+    let view = app.open_settings(cx);
+    // Its own words find it, and not the fetch size.
+    for query in ["fetch limit", "results.fetch_limit", "pauses"] {
+        app.search(cx, &view, query);
+        assert_eq!(app.visible(cx, &view), [SettingKey::FetchLimit], "{query}");
+    }
+    assert_eq!(
+        app.label(cx, "setting-row-results.fetch_limit").as_deref(),
+        Some("Result fetch limit")
+    );
+    let input = view.read_with(cx, |view, _| {
+        view.number_input(SettingKey::FetchLimit).unwrap().clone()
+    });
+    app.focus(cx, &input);
+    app.press(cx, "secondary-a backspace");
+    app.type_text(cx, "2500");
+    assert_eq!(cx.update(|cx| get(cx).fetch_limit), 2500);
+    assert_eq!(limit(cx), 2500, "the next query pauses at the new limit");
+    let text = app.file().unwrap();
+    assert!(text.contains("\nfetch_limit = 2500\n"), "{text}");
+
+    // Below the range: marked, not applied. (No beginning of "999" is valid either.)
+    app.press(cx, "secondary-a backspace");
+    app.type_text(cx, "999");
+    assert_eq!(limit(cx), 2500);
+    let error = app.label(cx, "setting-error-results.fetch_limit").unwrap();
+    assert_eq!(error, "Enter a whole number from 1000 to 10000000.");
+
+    app.click(cx, "setting-reset-results.fetch_limit");
+    assert_eq!(limit(cx), 100_000);
+    let text = app.file().unwrap();
+    assert!(text.contains("# fetch_limit = 100000"), "{text}");
+}
+
+#[gpui_kit::test]
+async fn an_out_of_range_fetch_limit_in_the_file_is_reported_and_the_default_applies(
+    cx: &mut TestAppContext,
+) {
+    let file = "version = 1\n[results]\nfetch_limit = 50\n";
+    let app = Harness::open(cx, Some(file)).await;
+    cx.update(|cx| {
+        assert_eq!(
+            get(cx).fetch_limit,
+            sextant_store::settings::DEFAULT_FETCH_LIMIT
+        );
+        assert_eq!(
+            problems(cx),
+            [SettingsProblem::InvalidValue {
+                key: SettingKey::FetchLimit
+            }]
+        );
+    });
+    let warning = app
+        .label(cx, "settings-problems")
+        .expect("a warning is shown");
+    assert!(
+        warning.contains("results.fetch_limit must be a whole number from 1000 to 10000000"),
+        "{warning}"
+    );
+    assert!(
+        warning.contains("The default, 100000, is used"),
+        "{warning}"
+    );
+    let panel = app
+        .workspace
+        .read_with(cx, |workspace, _| workspace.results().clone());
+    assert_eq!(
+        panel.read_with(cx, |panel, cx| panel.fetch_limit(cx)),
+        100_000
+    );
 }
 
 #[gpui_kit::test]

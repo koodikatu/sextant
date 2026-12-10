@@ -55,10 +55,6 @@ use super::{
 use crate::settings;
 use crate::theme::{ActiveTokens as _, scale};
 
-/// How many rows a result holds before fetching pauses, and how many more each "fetch more"
-/// adds, unless set otherwise with [`ResultsPanel::set_fetch_limit`].
-pub const DEFAULT_FETCH_LIMIT: usize = 100_000;
-
 /// One result's tab.
 struct ResultTab {
     table: Entity<TableState<ResultGrid>>,
@@ -106,6 +102,9 @@ struct Run {
     notices: usize,
     /// Where the results' changes go: the connection the script ran on.
     edits: Option<Rc<dyn EditBackend>>,
+    /// How many rows each result holds before fetching pauses, and how many more each "fetch
+    /// more" adds: the limit in effect when the script started.
+    fetch_limit: usize,
 }
 
 /// An export that runs.
@@ -125,7 +124,8 @@ pub struct ResultsPanel {
     tabs: Vec<ResultTab>,
     active: usize,
     run: Option<Run>,
-    fetch_limit: usize,
+    /// The fetch limit set with [`ResultsPanel::set_fetch_limit`], in place of the setting.
+    fetch_limit: Option<usize>,
     char_width: Pixels,
     filter: Entity<InputState>,
     reader: Option<Task<()>>,
@@ -161,7 +161,7 @@ impl ResultsPanel {
             tabs: Vec::new(),
             active: 0,
             run: None,
-            fetch_limit: DEFAULT_FETCH_LIMIT,
+            fetch_limit: None,
             char_width,
             filter,
             reader: None,
@@ -176,18 +176,29 @@ impl ResultsPanel {
         }
     }
 
-    /// How many rows a result holds before fetching pauses.
-    pub fn fetch_limit(&self) -> usize {
-        self.fetch_limit
+    /// How many rows each result of the next script holds before fetching pauses: the result
+    /// fetch limit setting (`results.fetch_limit`), unless set otherwise with
+    /// [`ResultsPanel::set_fetch_limit`].
+    pub fn fetch_limit(&self, cx: &App) -> usize {
+        self.fetch_limit.unwrap_or_else(|| setting_fetch_limit(cx))
     }
 
-    /// Sets how many rows a result holds before fetching pauses, for the next script.
+    /// How many rows each result of the script shown holds before fetching pauses: the limit in
+    /// effect when it started. `None` when no script is shown.
+    pub fn running_fetch_limit(&self) -> Option<usize> {
+        self.run.as_ref().map(|run| run.fetch_limit)
+    }
+
+    /// Sets how many rows a result holds before fetching pauses, for the next scripts, in place
+    /// of the result fetch limit setting. Benchmarks and tests use it for limits the setting
+    /// doesn't allow.
     pub fn set_fetch_limit(&mut self, limit: usize) {
-        self.fetch_limit = limit.max(1);
+        self.fetch_limit = Some(limit.max(1));
     }
 
     /// Runs `script` on `session` and shows its results as they arrive, in place of what was
-    /// shown. Rows come in batches of the result fetch size setting in effect now.
+    /// shown. Rows come in batches of the result fetch size setting in effect now, and fetching
+    /// pauses at the fetch limit in effect now.
     pub fn run(
         &mut self,
         session: &Session,
@@ -195,8 +206,22 @@ impl ResultsPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.run_editable(session, script, None, window, cx);
+    }
+
+    /// Runs `script` on `session` like [`ResultsPanel::run`], and lets the user edit results
+    /// that come from one table with a key, through `edits`: the connection `session` belongs
+    /// to ([`ResultsPanel::show_editable`]).
+    pub fn run_editable(
+        &mut self,
+        session: &Session,
+        script: Script,
+        edits: Option<Rc<dyn EditBackend>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let execution = session.execute(with_fetch_size(script.clone(), cx));
-        self.show(execution, session.time_zone(), window, cx);
+        self.show_editable(execution, session.time_zone(), edits, window, cx);
         let session = session.clone();
         let rerun: Rerun = Rc::new(move |script, cx| {
             let events: Box<dyn ScriptEvents> =
@@ -214,7 +239,9 @@ impl ResultsPanel {
     }
 
     /// Shows the results of a script as they arrive, in place of what was shown. A script
-    /// still running is canceled. Timestamps with time zone are shown in `time_zone`, the
+    /// still running is canceled. Each result pauses at the fetch limit in effect now
+    /// ([`ResultsPanel::fetch_limit`]); a later change of the setting applies to the next
+    /// script. Timestamps with time zone are shown in `time_zone`, the
     /// session's.
     pub fn show(
         &mut self,
@@ -242,6 +269,7 @@ impl ResultsPanel {
         self.tabs.clear();
         self.active = 0;
         self.rerun = None;
+        let fetch_limit = self.fetch_limit(cx);
         self.run = Some(Run {
             time_zone,
             cancel: events.canceler(),
@@ -252,6 +280,7 @@ impl ResultsPanel {
             outcome: None,
             notices: 0,
             edits,
+            fetch_limit,
         });
         self.filter
             .update(cx, |filter, cx| filter.set_value("", window, cx));
@@ -381,7 +410,7 @@ impl ResultsPanel {
         let Some(run) = &self.run else {
             return;
         };
-        let set = ResultSet::new(statement, columns.clone(), self.fetch_limit);
+        let set = ResultSet::new(statement, columns.clone(), run.fetch_limit);
         let grid = ResultGrid::new(
             set,
             self.char_width,
@@ -605,7 +634,7 @@ impl ResultsPanel {
         let Some(parked) = run.parked.take() else {
             return false;
         };
-        let more = self.fetch_limit;
+        let more = run.fetch_limit;
         let index = run
             .current
             .and_then(|statement| self.tab_index(statement, cx));
@@ -1677,6 +1706,11 @@ fn review_sql(set: &ResultSet, plan: &EditPlan, cx: &App) -> String {
 pub fn with_fetch_size(script: Script, cx: &App) -> Script {
     let rows = usize::try_from(settings::get(cx).fetch_size).unwrap_or(usize::MAX);
     script.with_batch_rows(rows)
+}
+
+/// The result fetch limit setting (`results.fetch_limit`), in rows.
+fn setting_fetch_limit(cx: &App) -> usize {
+    usize::try_from(settings::get(cx).fetch_limit).unwrap_or(usize::MAX)
 }
 
 /// Scrolls the table so the cursor, which moved from `before` to `after`, is in view.
