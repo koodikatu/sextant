@@ -519,6 +519,30 @@ async fn quitting_with_unsaved_editors_asks_first(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+async fn quitting_goes_ahead_only_once_unsaved_changes_are_let_go(cx: &mut TestAppContext) {
+    let ws = Harness::open(cx).await;
+    ws.new_editor(cx);
+    ws.type_text(cx, "SELECT 1;");
+    let quit = std::rc::Rc::new(std::cell::Cell::new(0));
+    let ask = |cx: &mut TestAppContext| {
+        let counted = quit.clone();
+        cx.update(|cx| crate::confirm_quit(cx, move |_| counted.set(counted.get() + 1)));
+        ws.render(cx);
+    };
+
+    ask(cx);
+    assert!(cx.has_pending_prompt());
+    cx.simulate_prompt_answer("Cancel");
+    ws.render(cx);
+    assert_eq!(quit.get(), 0, "cancelled: the app stays");
+
+    ask(cx);
+    cx.simulate_prompt_answer("Quit without saving");
+    ws.render(cx);
+    assert_eq!(quit.get(), 1, "no transaction is open, so it quits at once");
+}
+
+#[gpui_kit::test]
 async fn quitting_without_unsaved_changes_asks_nothing(cx: &mut TestAppContext) {
     let ws = Harness::open(cx).await;
     ws.new_editor(cx);

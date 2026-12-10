@@ -1,7 +1,7 @@
 //! Transactions and safety checks in the UI against a real PostgreSQL server: the status bar
 //! follows the state the server reports, commit, rollback and auto-commit work from the
-//! keyboard, closing an open transaction warns first, and the safety checks guard statements
-//! that run on the query engine. The UI runs headless; the connections are real.
+//! keyboard, closing an open transaction or quitting warns first, and the safety checks guard
+//! statements that run on the query engine. The UI runs headless; the connections are real.
 
 // The harness below is shared by the tests, which clippy doesn't count as test code; a failed
 // setup step should fail the test loudly.
@@ -505,6 +505,90 @@ async fn closing_an_open_transaction_warns_and_rolls_it_back(cx: &mut TestAppCon
     app.render(cx);
     assert!(cx.update(|cx| manager(cx).read(cx).state(&id).is_none()));
     assert_eq!(db.committed_rows("notes"), 0);
+}
+
+#[gpui_kit::test]
+async fn quitting_warns_about_each_open_transaction_and_rolls_it_back(cx: &mut TestAppContext) {
+    let db = Database::create();
+    let app = Harness::open(cx).await;
+    let (shop, shop_session) = app.connect(cx, &db, db.profile("Shop")).await;
+    let (stock, stock_session) = app.connect(cx, &db, db.profile("Stock")).await;
+    // Stock's tab closes while nothing is open: its connection stays open, shown in no tab.
+    app.press(cx, "secondary-w");
+    assert!(!app.shows(cx, "ok"), "nothing to warn about");
+    assert!(cx.update(|cx| {
+        app.workspace.read(cx).connection_tab(&stock).is_none()
+            && app.workspace.read(cx).connection_tab(&shop).is_some()
+    }));
+
+    // Quitting with nothing open goes ahead at once.
+    let quit = Rc::new(std::cell::Cell::new(0));
+    let ask = |cx: &mut TestAppContext| {
+        let counted = quit.clone();
+        cx.update(|cx| sextant_ui::confirm_quit(cx, move |_| counted.set(counted.get() + 1)));
+        app.render(cx);
+    };
+    ask(cx);
+    assert_eq!(quit.get(), 1);
+    assert!(!app.shows(cx, "ok"));
+
+    app.run(cx, &shop, &shop_session, "CREATE TABLE orders (id int)")
+        .await;
+    app.run(
+        cx,
+        &shop,
+        &shop_session,
+        "BEGIN; INSERT INTO orders VALUES (1)",
+    )
+    .await;
+    wait_for_changes(cx, &shop).await;
+    app.run(cx, &stock, &stock_session, "BEGIN; SELECT 1").await;
+    wait_for_state(cx, &stock, InTransaction).await;
+
+    // The Quit shortcut warns; cancelling keeps the app and both transactions.
+    app.press(cx, "secondary-q");
+    assert!(app.shows(cx, "ok"), "the warning is open");
+    assert_eq!(app.label(cx, "ok").as_deref(), Some("Roll back and quit"));
+    app.press(cx, "escape");
+    assert!(!app.shows(cx, "ok"));
+    assert_eq!(cx.update(|cx| cx.windows().len()), 1, "the app stays");
+    assert_eq!(shop_session.user().transaction(), InTransaction);
+    assert_eq!(stock_session.user().transaction(), InTransaction);
+
+    // Cancelling the second warning keeps the second transaction; the first is let go.
+    ask(cx);
+    app.click(cx, "ok");
+    wait_for_state(cx, &shop, Idle).await;
+    app.render(cx);
+    assert!(app.shows(cx, "ok"), "the warning about Stock");
+    assert_eq!(stock_session.user().transaction(), InTransaction);
+    app.press(cx, "escape");
+    assert_eq!(quit.get(), 1, "cancelled: not quit");
+    assert_eq!(stock_session.user().transaction(), InTransaction);
+    assert_eq!(db.committed_rows("orders"), 0);
+
+    // Confirming each warning rolls each transaction back, then quits.
+    app.run(
+        cx,
+        &shop,
+        &shop_session,
+        "BEGIN; INSERT INTO orders VALUES (2)",
+    )
+    .await;
+    wait_for_changes(cx, &shop).await;
+    ask(cx);
+    app.click(cx, "ok");
+    wait_for_state(cx, &shop, Idle).await;
+    app.render(cx);
+    assert_eq!(quit.get(), 1, "Stock is still open");
+    app.click(cx, "ok");
+    wait_for_state(cx, &stock, Idle).await;
+    app.render(cx);
+    assert_eq!(quit.get(), 2);
+    assert!(!app.shows(cx, "ok"));
+    assert_eq!(shop_session.user().transaction(), Idle);
+    assert_eq!(stock_session.user().transaction(), Idle);
+    assert_eq!(db.committed_rows("orders"), 0, "nothing was committed");
 }
 
 #[gpui_kit::test]
