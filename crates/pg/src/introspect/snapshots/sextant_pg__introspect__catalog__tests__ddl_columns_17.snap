@@ -22,8 +22,19 @@ SELECT a.attname::text, format_type(a.atttypid, a.atttypmod), a.attnotnull,
        array_to_string(ARRAY(
            SELECT quote_ident(option_name) || ' ' || quote_literal(option_value)
            FROM pg_options_to_table(a.attfdwoptions)
-           ORDER BY option_name), E',\n    ')
+           ORDER BY option_name), E',\n    '),
+       false, NULL::text,
+       CASE WHEN a.attstattarget >= 0 THEN a.attstattarget::int4 END,
+       CASE WHEN a.attstorage <> t.typstorage THEN
+           CASE a.attstorage WHEN 'p' THEN 'PLAIN' WHEN 'e' THEN 'EXTERNAL'
+                             WHEN 'm' THEN 'MAIN' WHEN 'x' THEN 'EXTENDED' END
+       END,
+       CASE a.attcompression WHEN 'p' THEN 'pglz' WHEN 'l' THEN 'lz4' END,
+       array_to_string(ARRAY(
+           SELECT option FROM unnest(a.attoptions) option
+           WHERE substr(option, 1, 10) <> 'pg_attver='), ', ')
 FROM pg_attribute a
+JOIN pg_class rel ON rel.oid = a.attrelid
 JOIN pg_type t ON t.oid = a.atttypid
 LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
 LEFT JOIN pg_collation coll ON coll.oid = a.attcollation AND a.attcollation <> t.typcollation

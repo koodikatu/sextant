@@ -1,0 +1,16 @@
+---
+source: crates/pg/src/ddl/tests.rs
+expression: "render(&view, &keywords())"
+---
+CREATE MATERIALIZED VIEW shop.order_counts AS
+ SELECT 1 AS orders
+  WITH NO DATA;
+ALTER TABLE ONLY shop.order_counts ALTER COLUMN orders SET STATISTICS 50;
+
+ALTER TABLE ONLY shop.order_counts REPLICA IDENTITY FULL;
+
+CREATE INDEX order_counts_idx ON shop.order_counts USING btree (orders);
+
+ALTER TABLE shop.order_counts CLUSTER ON order_counts_idx;
+
+CREATE STATISTICS shop.order_counts_stats ON orders, orders FROM shop.order_counts;

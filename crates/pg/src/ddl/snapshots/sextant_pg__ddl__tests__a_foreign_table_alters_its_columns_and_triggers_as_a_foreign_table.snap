@@ -1,0 +1,35 @@
+---
+source: crates/pg/src/ddl/tests.rs
+expression: "render(&relation, &keywords())"
+---
+CREATE FOREIGN TABLE shop.supplier_stock (
+    sku text DEFAULT 'none'::text NOT NULL,
+    quantity integer,
+    note text COLLATE pg_catalog."C",
+    CONSTRAINT supplier_stock_quantity_check CHECK ((quantity >= 0))
+)
+SERVER "Shop Server"
+OPTIONS (
+    schema_name 'remote',
+    table_name 'stock'
+);
+ALTER FOREIGN TABLE ONLY shop.supplier_stock ALTER COLUMN sku OPTIONS (
+    "Odd" 'it''s',
+    column_name 'SKU'
+);
+ALTER FOREIGN TABLE ONLY shop.supplier_stock ALTER COLUMN quantity SET STATISTICS 10;
+ALTER FOREIGN TABLE ONLY shop.supplier_stock ALTER COLUMN quantity SET STORAGE EXTERNAL;
+ALTER FOREIGN TABLE ONLY shop.supplier_stock ALTER COLUMN note OPTIONS (
+    column_name 'remarks'
+);
+
+COMMENT ON FOREIGN TABLE shop.supplier_stock IS 'At the supplier';
+
+COMMENT ON COLUMN shop.supplier_stock.sku IS 'Their code';
+
+ALTER FOREIGN TABLE shop.supplier_stock
+    ADD CONSTRAINT supplier_stock_sku_check CHECK ((sku <> ''::text)) NOT VALID;
+
+CREATE TRIGGER stock_touch AFTER INSERT ON shop.supplier_stock FOR EACH ROW EXECUTE FUNCTION shop.touch();
+
+ALTER FOREIGN TABLE shop.supplier_stock DISABLE TRIGGER stock_touch;

@@ -16,6 +16,8 @@ fn column(name: &str, data_type: &str) -> ColumnDef {
         not_null: false,
         not_null_name: None,
         not_null_local: false,
+        not_null_no_inherit: false,
+        not_null_comment: None,
         parent_not_null: false,
         parent_default: false,
         parent_generated_same: false,
@@ -26,6 +28,10 @@ fn column(name: &str, data_type: &str) -> ColumnDef {
         generated: String::new(),
         collation: None,
         comment: None,
+        statistics: None,
+        storage: None,
+        compression: None,
+        options: String::new(),
     }
 }
 
@@ -38,6 +44,8 @@ fn constraint(name: &str, kind: char, definition: &str) -> ConstraintDef {
         local: true,
         has_parent: false,
         comment: None,
+        clustered: false,
+        replica_identity: false,
     }
 }
 
@@ -75,6 +83,13 @@ fn relation(name: &str, kind: RelationKind) -> Relation {
         constraints: Vec::new(),
         indexes: Vec::new(),
         sequences: Vec::new(),
+        replica_identity: None,
+        row_security: false,
+        force_row_security: false,
+        statistics: Vec::new(),
+        rules: Vec::new(),
+        triggers: Vec::new(),
+        policies: Vec::new(),
     }
 }
 
@@ -160,6 +175,9 @@ fn orders() -> Relation {
                 of_constraint: false,
                 parent: None,
                 comment: Some("For reports".into()),
+                clustered: false,
+                replica_identity: false,
+                statistics: Vec::new(),
             },
             IndexDef {
                 name: "orders_half_idx".into(),
@@ -167,6 +185,9 @@ fn orders() -> Relation {
                 of_constraint: false,
                 parent: None,
                 comment: None,
+                clustered: false,
+                replica_identity: false,
+                statistics: Vec::new(),
             },
             IndexDef {
                 name: "orders_pkey".into(),
@@ -175,6 +196,9 @@ fn orders() -> Relation {
                 of_constraint: true,
                 parent: None,
                 comment: None,
+                clustered: false,
+                replica_identity: false,
+                statistics: Vec::new(),
             },
         ],
         sequences: vec![sequence_id, sequence_number],
@@ -234,6 +258,9 @@ fn a_materialized_view_is_created_without_data_before_its_indexes() {
         of_constraint: false,
         parent: None,
         comment: None,
+        clustered: false,
+        replica_identity: false,
+        statistics: Vec::new(),
     }];
     insta::assert_snapshot!(render(&view, &keywords()));
 }
@@ -265,6 +292,9 @@ fn index(name: &str, definition: &str) -> IndexDef {
         of_constraint: false,
         parent: None,
         comment: None,
+        clustered: false,
+        replica_identity: false,
+        statistics: Vec::new(),
     }
 }
 
@@ -668,6 +698,306 @@ fn an_inherited_not_null_is_left_to_the_parent() {
     id.not_null_local = false;
     id.parent_not_null = false;
     assert!(ColumnPlan::new(&id, &def, 15).not_null);
+}
+
+fn trigger(name: &str, firing: &str) -> TriggerDef {
+    TriggerDef {
+        name: name.into(),
+        definition: format!(
+            "CREATE TRIGGER {name} AFTER DELETE ON shop.tuned FOR EACH ROW EXECUTE FUNCTION \
+             shop.touch()"
+        ),
+        firing: firing.into(),
+        inherited: false,
+        comment: None,
+    }
+}
+
+fn policy(name: &str) -> PolicyDef {
+    PolicyDef {
+        name: name.into(),
+        command: None,
+        permissive: true,
+        roles: None,
+        using: None,
+        check: None,
+        comment: None,
+    }
+}
+
+/// A table with every setting, and every object on it, that `pg_dump` writes after
+/// `CREATE TABLE`.
+fn tuned() -> Relation {
+    let mut id = column("id", "integer");
+    id.not_null = true;
+    let mut body = column("body", "text");
+    body.statistics = Some(500);
+    body.storage = Some("EXTERNAL".into());
+    body.comment = Some("Body".into());
+    let mut payload = column("payload", "jsonb");
+    payload.compression = Some("pglz".into());
+    let mut n = column("n", "integer");
+    n.statistics = Some(0);
+    n.options = "n_distinct=100, n_distinct_inherited=-0.5".into();
+    let mut user = column("user", "text");
+    user.storage = Some("MAIN".into());
+    let mut pkey = constraint("tuned_pkey", 'p', "PRIMARY KEY (id)");
+    pkey.clustered = true;
+    pkey.replica_identity = true;
+    pkey.comment = Some("The key".into());
+    let mut clustered = index(
+        "tuned_n_idx",
+        "CREATE INDEX tuned_n_idx ON shop.tuned USING btree (n, lower(\"user\"), ((n + 1)))",
+    );
+    clustered.clustered = true;
+    clustered.statistics = vec![(2, 30), (3, 300)];
+    clustered.comment = Some("By n".into());
+    let mut identity = index(
+        "tuned_user_idx",
+        "CREATE UNIQUE INDEX tuned_user_idx ON shop.tuned USING btree (\"user\")",
+    );
+    identity.replica_identity = true;
+    let mut targets = index(
+        "tuned_expr_idx",
+        "CREATE INDEX tuned_expr_idx ON shop.tuned USING btree (lower(body))",
+    );
+    targets.statistics = vec![(1, 10)];
+    let mut pkey_index = index(
+        "tuned_pkey",
+        "CREATE UNIQUE INDEX tuned_pkey ON shop.tuned USING btree (id)",
+    );
+    pkey_index.of_constraint = true;
+    let mut touch = trigger("tuned_touch", "ENABLE");
+    touch.definition = "CREATE TRIGGER tuned_touch BEFORE INSERT ON shop.tuned FOR EACH ROW \
+                        WHEN ((new.n > 0)) EXECUTE FUNCTION shop.touch()"
+        .into();
+    touch.comment = Some("Touches".into());
+    let mut read = policy("tuned_read");
+    read.command = Some("SELECT".into());
+    read.roles = Some("clerk, \"Auditor\"".into());
+    read.using = Some("(n > 0)".into());
+    read.comment = Some("Clerks read".into());
+    let mut all = policy("All rows");
+    all.permissive = false;
+    all.using = Some("true".into());
+    all.check = Some("(n < 100)".into());
+    let mut insert = policy("zz_insert");
+    insert.command = Some("INSERT".into());
+    insert.check = Some("(\"user\" <> ''::text)".into());
+    Relation {
+        columns: vec![id, body, payload, n, user],
+        constraints: vec![
+            constraint(
+                "tuned_n_fkey",
+                'f',
+                "FOREIGN KEY (n) REFERENCES shop.numbers(n)",
+            ),
+            pkey,
+        ],
+        indexes: vec![identity, clustered, targets, pkey_index],
+        replica_identity: Some("FULL".into()),
+        row_security: true,
+        force_row_security: true,
+        statistics: vec![
+            StatisticsDef {
+                schema: "stats".into(),
+                name: "a_expr".into(),
+                definition: "CREATE STATISTICS stats.a_expr ON (n * 2), lower(\"user\") FROM \
+                             shop.tuned"
+                    .into(),
+                target: None,
+                comment: None,
+            },
+            StatisticsDef {
+                schema: "shop".into(),
+                name: "tuned_stats".into(),
+                definition: "CREATE STATISTICS shop.tuned_stats (ndistinct, dependencies) ON n, \
+                             \"user\" FROM shop.tuned"
+                    .into(),
+                target: Some(200),
+                comment: Some("Pairs".into()),
+            },
+        ],
+        rules: vec![
+            RuleDef {
+                name: "tuned_log".into(),
+                definition: "CREATE RULE tuned_log AS\n    ON DELETE TO shop.tuned DO\n NOTIFY \
+                             tuned;"
+                    .into(),
+                firing: "ENABLE".into(),
+                comment: Some("Logs".into()),
+            },
+            RuleDef {
+                name: "a_quiet".into(),
+                definition: "CREATE RULE a_quiet AS\n    ON UPDATE TO shop.tuned\n   WHERE \
+                             (new.n = 0) DO INSTEAD NOTHING;"
+                    .into(),
+                firing: "DISABLE".into(),
+                comment: None,
+            },
+        ],
+        triggers: vec![
+            touch,
+            trigger("c_replica", "ENABLE REPLICA"),
+            trigger("a_off", "DISABLE"),
+            trigger("b_always", "ENABLE ALWAYS"),
+        ],
+        policies: vec![read, insert, all],
+        ..relation("tuned", table_kind(TableDef::default()))
+    }
+}
+
+#[test]
+fn what_alter_table_sets_and_the_objects_on_a_table_follow_it_in_pg_dump_order() {
+    insta::assert_snapshot!(render(&tuned(), &keywords()));
+}
+
+#[test]
+fn a_replica_identity_of_nothing_and_row_security_alone() {
+    let mut table = relation("tuned", table_kind(TableDef::default()));
+    table.columns = vec![column("x", "integer")];
+    table.replica_identity = Some("NOTHING".into());
+    table.row_security = true;
+    // A policy named like its table comes after the statement that enables row-level security.
+    table.policies = vec![policy("tuned"), policy("a_first")];
+    assert_eq!(
+        render(&table, &keywords()),
+        "CREATE TABLE shop.tuned (\n    x integer\n);\n\n\
+         ALTER TABLE ONLY shop.tuned REPLICA IDENTITY NOTHING;\n\n\
+         CREATE POLICY a_first ON shop.tuned;\n\n\
+         ALTER TABLE shop.tuned ENABLE ROW LEVEL SECURITY;\n\n\
+         CREATE POLICY tuned ON shop.tuned;\n"
+    );
+}
+
+#[test]
+fn a_foreign_table_alters_its_columns_and_triggers_as_a_foreign_table() {
+    let mut relation = supplier_stock();
+    relation.columns[1].statistics = Some(10);
+    relation.columns[1].storage = Some("EXTERNAL".into());
+    let mut touch = trigger("stock_touch", "DISABLE");
+    touch.definition = "CREATE TRIGGER stock_touch AFTER INSERT ON shop.supplier_stock FOR EACH \
+                        ROW EXECUTE FUNCTION shop.touch()"
+        .into();
+    relation.triggers = vec![touch];
+    insta::assert_snapshot!(render(&relation, &keywords()));
+}
+
+#[test]
+fn a_partition_only_sets_how_its_parents_trigger_fires() {
+    let mut relation = events_2025();
+    let mut audit = trigger("events_audit", "DISABLE");
+    audit.inherited = true;
+    let mut enabled = trigger("events_enabled", "ENABLE");
+    enabled.inherited = true;
+    relation.triggers = vec![enabled, audit];
+    let sql = render(&relation, &keywords());
+    assert!(
+        sql.ends_with(
+            "ALTER TABLE shop.events_2025 DISABLE TRIGGER events_audit;\n\n\
+             ALTER TABLE shop.events_2025 ENABLE TRIGGER events_enabled;\n"
+        ),
+        "{sql}"
+    );
+    assert!(!sql.contains("CREATE TRIGGER"), "{sql}");
+}
+
+#[test]
+fn not_null_constraints_of_postgresql_18_keep_their_names_for_comments() {
+    let mut a = column("a", "integer");
+    a.not_null = true;
+    a.not_null_local = true;
+    a.not_null_name = Some("a_required".into());
+    a.not_null_comment = Some("Named".into());
+    let mut b = column("b", "integer");
+    b.not_null = true;
+    b.not_null_local = true;
+    b.not_null_name = Some("checked_b_not_null".into());
+    b.not_null_comment = Some("Required".into());
+    let mut c = column("c", "integer");
+    c.not_null = true;
+    c.not_null_local = true;
+    c.not_null_no_inherit = true;
+    let mut e = column("e", "integer");
+    e.not_null = true;
+    e.not_null_local = true;
+    e.not_null_no_inherit = true;
+    e.not_null_name = Some("E required".into());
+    let mut x = column("x", "integer");
+    x.comment = Some("Positive".into());
+    let mut check = constraint("checked_x_check", 'c', "CHECK ((x > 0))");
+    check.comment = Some("Checked".into());
+    let mut later = constraint("d_later", 'n', "NOT NULL d NOT VALID");
+    later.validated = false;
+    later.comment = Some("Later".into());
+    let table = Relation {
+        comment: Some("Not null".into()),
+        columns: vec![a, b, c, column("d", "integer"), e, x],
+        constraints: vec![check, later],
+        ..relation("checked", table_kind(TableDef::default()))
+    };
+    insta::assert_snapshot!(render(&table, &keywords()));
+}
+
+#[test]
+fn a_view_sets_its_defaults_after_it_then_has_its_rules_and_triggers() {
+    let mut view = relation(
+        "big_orders",
+        RelationKind::View {
+            definition: " SELECT id,\n    quantity\n   FROM shop.orders;".into(),
+            check_option: None,
+        },
+    );
+    let mut quantity = column("quantity", "integer");
+    quantity.default = Some("1".into());
+    quantity.comment = Some("How many".into());
+    let mut user = column("user", "text");
+    user.default = Some("'x'::text".into());
+    view.columns = vec![column("id", "bigint"), quantity, user];
+    view.rules = vec![RuleDef {
+        name: "big_orders_delete".into(),
+        definition: "CREATE RULE big_orders_delete AS\n    ON DELETE TO shop.big_orders DO \
+                     INSTEAD NOTHING;"
+            .into(),
+        firing: "ENABLE".into(),
+        comment: None,
+    }];
+    let mut update = trigger("big_orders_update", "ENABLE");
+    update.definition = "CREATE TRIGGER big_orders_update INSTEAD OF UPDATE ON shop.big_orders \
+                         FOR EACH ROW EXECUTE FUNCTION shop.touch()"
+        .into();
+    view.triggers = vec![update];
+    insta::assert_snapshot!(render(&view, &keywords()));
+}
+
+#[test]
+fn a_materialized_view_sets_its_columns_identity_clustering_and_statistics() {
+    let mut view = relation(
+        "order_counts",
+        RelationKind::MaterializedView {
+            definition: " SELECT 1 AS orders;".into(),
+        },
+    );
+    let mut orders = column("orders", "integer");
+    orders.statistics = Some(50);
+    view.columns = vec![orders];
+    view.replica_identity = Some("FULL".into());
+    let mut by_orders = index(
+        "order_counts_idx",
+        "CREATE INDEX order_counts_idx ON shop.order_counts USING btree (orders)",
+    );
+    by_orders.clustered = true;
+    view.indexes = vec![by_orders];
+    view.statistics = vec![StatisticsDef {
+        schema: "shop".into(),
+        name: "order_counts_stats".into(),
+        definition: "CREATE STATISTICS shop.order_counts_stats ON orders, orders FROM \
+                     shop.order_counts"
+            .into(),
+        target: None,
+        comment: None,
+    }];
+    insta::assert_snapshot!(render(&view, &keywords()));
 }
 
 #[test]
