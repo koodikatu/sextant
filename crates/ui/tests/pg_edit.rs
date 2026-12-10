@@ -1,8 +1,8 @@
 //! Editing rows in the results grid against a real PostgreSQL server: the result of a query is
 //! found to be editable through the connection's metadata session, the changes are made from
 //! the keyboard, reviewed and applied in one transaction, and a failing change rolls back
-//! without breaking the user's own transaction. The UI runs headless; the connections are
-//! real.
+//! without breaking the user's own transaction. A table's data opened from the schema browser
+//! is edited the same way. The UI runs headless; the connections are real.
 
 // The harness below is shared by the tests, which clippy doesn't count as test code; a failed
 // setup step should fail the test loudly.
@@ -100,6 +100,15 @@ impl Database {
                 .map(|row| (0..row.len()).map(|i| row.get(i)).collect())
                 .collect()
         })
+    }
+
+    /// Runs `sql` on another session, before the app connects.
+    fn execute(&self, sql: &str) {
+        let db = self.db.as_ref().unwrap();
+        self.runtime.block_on(async {
+            let client = db.connect().await.unwrap();
+            client.batch_execute(sql).await.unwrap();
+        });
     }
 }
 
@@ -225,6 +234,11 @@ impl Harness {
         })
         .unwrap();
         self.press(cx, "secondary-3");
+        self.wait_until_shown(cx).await;
+    }
+
+    /// Waits until the result shown is complete and known to be editable or not.
+    async fn wait_until_shown(&self, cx: &mut TestAppContext) {
         self.wait_for(cx, |panel, cx| {
             !panel.is_running()
                 && panel
@@ -234,6 +248,39 @@ impl Harness {
                     .unwrap_or(false)
         })
         .await;
+    }
+
+    /// Opens the data of the table or view `name` (qualified) from the schema browser of the
+    /// connection `id`, as a user does: finds it with "go to object", then opens its data.
+    /// Waits until its rows are shown and known to be editable or not.
+    async fn open_data(&self, cx: &mut TestAppContext, id: &ProfileId, name: &str) {
+        let browser = cx.update(|cx| {
+            let tab = self.workspace.read(cx).connection_tab(id).unwrap();
+            tab.read(cx).browser().unwrap().clone()
+        });
+        // The schemas are listed before "go to object" searches them.
+        wait_until(cx, &browser, |browser, _| {
+            !browser.tree().schemas().is_empty() && browser.loading().is_empty()
+        })
+        .await;
+        self.press(cx, "secondary-p");
+        let dialog = cx
+            .update(|cx| self.workspace.read(cx).go_to_dialog())
+            .unwrap();
+        self.type_text(cx, name);
+        // It searches the objects as they load in the background.
+        wait_until(cx, &dialog, |dialog, _| {
+            dialog.labels().first().map(String::as_str) == Some(name)
+        })
+        .await;
+        self.press(cx, "enter");
+        assert_eq!(
+            browser.read_with(cx, |browser, _| browser.selected_name(true)),
+            Some(name.to_owned()),
+            "go to object selected it"
+        );
+        self.press(cx, "secondary-enter");
+        self.wait_until_shown(cx).await;
     }
 
     /// Waits until `done` holds for the panel, re-checking each time it changes.
@@ -298,6 +345,27 @@ impl Harness {
                 .transaction(id)
                 .map(|status| status.state)
         })
+    }
+}
+
+/// Waits until `done` holds for `entity`, re-checking each time it changes.
+async fn wait_until<T: 'static>(
+    cx: &mut TestAppContext,
+    entity: &Entity<T>,
+    mut done: impl FnMut(&T, &App) -> bool,
+) {
+    let (changed, mut changes) = tokio::sync::mpsc::unbounded_channel();
+    let _observing = cx.update(|cx| {
+        cx.observe(entity, move |_, _| {
+            changed.send(()).ok();
+        })
+    });
+    loop {
+        cx.run_until_parked();
+        if cx.update(|cx| done(entity.read(cx), cx)) {
+            return;
+        }
+        changes.recv().await;
     }
 }
 
@@ -592,5 +660,48 @@ async fn closing_the_window_asks_about_changes_not_applied_then_the_open_transac
         db.rows(ITEMS)[0],
         text(&["1", "one", "{a}", r#"{"n": 1}"#]),
         "the change was never applied"
+    );
+}
+
+#[gpui_kit::test]
+async fn data_opened_from_the_schema_browser_can_be_edited(cx: &mut TestAppContext) {
+    let db = Database::create();
+    db.execute(&format!(
+        "{SETUP}; CREATE VIEW item_names AS SELECT id, name FROM items"
+    ));
+    let app = Harness::open(cx).await;
+    let (id, _) = app.connect(cx, &db, db.profile("Shop")).await;
+
+    // A table with a primary key: its data is edited, reviewed and applied like an editor's
+    // results.
+    app.open_data(cx, &id, "public.items").await;
+    assert_eq!(app.label(cx, "results-read-only"), None, "it can be edited");
+    app.press(cx, "right");
+    app.edit(cx, "uno");
+    app.press(cx, "down down delete");
+    assert_eq!(app.pending(cx), 2);
+    app.apply(cx).await;
+    assert_eq!(app.pending(cx), 0);
+    assert_eq!(app.label(cx, "results-error"), None);
+    assert_eq!(
+        db.rows("SELECT id::text, name FROM items ORDER BY id"),
+        [text(&["1", "uno"]), text(&["2", "two"])],
+        "another session sees the changes: they were committed"
+    );
+    assert_eq!(app.transaction(cx, &id), Some(TransactionState::Idle));
+
+    // A view: its data says why it can't be edited, and changes nothing.
+    app.open_data(cx, &id, "public.item_names").await;
+    assert_eq!(
+        app.label(cx, "results-read-only").as_deref(),
+        Some("public.item_names is a view; only tables can be edited.")
+    );
+    app.press(cx, "right");
+    app.edit(cx, "eins");
+    app.press(cx, "delete");
+    assert_eq!(app.pending(cx), 0);
+    assert_eq!(
+        db.rows("SELECT id::text, name FROM item_names ORDER BY id"),
+        [text(&["1", "uno"]), text(&["2", "two"])]
     );
 }

@@ -60,7 +60,7 @@ use crate::queries::{
     ClearQueryHistory, QueryHistoryView, QuerySearch, SavedQueriesView, SearchQueries,
     ShowQueryHistory, ShowSavedQueries,
 };
-use crate::results::editing::EditBackend;
+use crate::results::editing::{EditBackend, ManagerBackend};
 use crate::results::{CancelExport, ExportResults, ResultsPanel, ScriptEvents};
 use crate::schema_browser::go_to::{self, GoToObject as GoToObjectDialog, Target};
 use crate::schema_browser::{GoToObject, SchemaBrowser};
@@ -1222,7 +1222,8 @@ impl Workspace {
     }
 
     /// Runs `sql` on the SQL session of `profile` in the results panel, in place of what it
-    /// shows, and moves the focus there.
+    /// shows, and moves the focus there. The rows can be edited through the connection, like
+    /// the results of an editor's run, when they come from a table with a usable key.
     fn show_data(
         &mut self,
         profile: &ProfileId,
@@ -1234,8 +1235,9 @@ impl Workspace {
             return;
         };
         let session = connection.user().clone();
+        let edits = Some(ManagerBackend::shared(profile.clone()));
         self.results.update(cx, |results, cx| {
-            results.run(&session, Script::new(sql), window, cx)
+            results.run_editable(&session, Script::new(sql), edits, window, cx)
         });
         self.focus_area(Area::Results, window, cx);
     }
