@@ -5,8 +5,8 @@
 //! Running statements calls [`guard`] with the script and what runs it, which runs only once the
 //! checks pass, or [`guard_or_else`] to also learn when they stopped it. [`check`] is the decision on its own, without a dialog.
 //!
-//! - A connection is protected when it is tagged production
-//!   ([`ConnectionProfile::is_protected`]). The confirmation follows the
+//! - A connection is protected when the user marked it so, or, without a mark, when it is
+//!   tagged production ([`ConnectionProfile::is_protected`]). The confirmation follows the
 //!   `safety.confirm_destructive_statements` setting, read at each check, so changing it applies
 //!   to the next statement.
 //! - Read-only connections are enforced by the server (`default_transaction_read_only`), whatever

@@ -252,6 +252,10 @@ pub struct ConnectionProfile {
     pub environment: Option<Environment>,
     /// Whether the connection refuses to change data.
     pub read_only: bool,
+    /// Whether destructive statements need the user's confirmation, set by the user. `None`
+    /// follows the environment: production is protected, the others are not. See
+    /// [`ConnectionProfile::is_protected`].
+    pub protected: Option<bool>,
     /// Whether the statements run on the connection are recorded in the query history. Turned
     /// off, nothing run on it is kept, for example on production.
     pub keep_history: bool,
@@ -277,16 +281,25 @@ impl ConnectionProfile {
             tls: TlsSettings::default(),
             environment: None,
             read_only: false,
+            protected: None,
             keep_history: true,
             color: None,
             options: BTreeMap::new(),
         }
     }
 
-    /// Whether destructive statements on this connection need the user's confirmation: it is
+    /// Whether destructive statements on this connection need the user's confirmation: what
+    /// the user set in [`ConnectionProfile::protected`], or else whether the connection is
     /// tagged [`Environment::Production`].
     pub fn is_protected(&self) -> bool {
-        self.environment == Some(Environment::Production)
+        self.protected
+            .unwrap_or(self.environment == Some(Environment::Production))
+    }
+
+    /// Whether the connection is protected without being tagged production. Production shows
+    /// its own color, so only these connections need a separate "protected" tag.
+    pub fn is_protected_outside_production(&self) -> bool {
+        self.is_protected() && self.environment != Some(Environment::Production)
     }
 
     /// Checks that the profile can be saved and used. Returns the first problem found.
@@ -356,6 +369,7 @@ mod tests {
         assert_eq!(profile.tls.mode, SslMode::Prefer);
         assert!(profile.save_password);
         assert!(!profile.read_only);
+        assert_eq!(profile.protected, None);
         assert!(profile.keep_history);
         assert!(!profile.is_protected());
         assert_eq!((profile.environment, profile.color), (None, None));
@@ -452,6 +466,31 @@ mod tests {
             assert_eq!(profile.is_protected(), env == Environment::Production);
         }
         assert_eq!(ProfileColor::from_key("pink"), None);
+    }
+
+    #[test]
+    fn the_protected_mark_overrides_the_environment() {
+        let mut profile = ConnectionProfile::new("shop", "db.test");
+        for env in [None].into_iter().chain(Environment::ALL.map(Some)) {
+            profile.environment = env;
+            let production = env == Some(Environment::Production);
+
+            profile.protected = None;
+            assert_eq!(
+                profile.is_protected(),
+                production,
+                "{env:?} follows the environment"
+            );
+            assert!(!profile.is_protected_outside_production());
+
+            profile.protected = Some(true);
+            assert!(profile.is_protected(), "{env:?} marked protected");
+            assert_eq!(profile.is_protected_outside_production(), !production);
+
+            profile.protected = Some(false);
+            assert!(!profile.is_protected(), "{env:?} with the mark turned off");
+            assert!(!profile.is_protected_outside_production());
+        }
     }
 
     #[test]

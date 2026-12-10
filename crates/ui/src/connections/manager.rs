@@ -760,6 +760,20 @@ impl ConnectionManager {
         self.transactions.get(id)
     }
 
+    /// The connections whose transaction is open, in the order their profiles were created.
+    pub fn open_transactions(&self) -> Vec<ProfileId> {
+        self.profiles
+            .iter()
+            .map(|saved| &saved.id)
+            .filter(|id| {
+                self.transactions
+                    .get(*id)
+                    .is_some_and(TransactionStatus::is_open)
+            })
+            .cloned()
+            .collect()
+    }
+
     /// How statements on `id`'s connection run: with or without auto-commit.
     pub fn execute_options(&self, id: &ProfileId) -> ExecuteOptions {
         ExecuteOptions {

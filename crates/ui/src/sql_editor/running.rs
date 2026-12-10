@@ -27,6 +27,7 @@ use gpui_kit::{
 use jiff::tz::TimeZone;
 use sextant_core::connection::ProfileId;
 use sextant_pg::sql::Script;
+use sextant_pg::sql::changes::{SchemaChange, schema_change};
 use sextant_pg::{Event, QueryError};
 
 use super::SqlEditor;
@@ -37,6 +38,7 @@ use crate::results::ResultsPanel;
 use crate::results::editing::{EditBackend, ManagerBackend};
 use crate::results::export::Rerun;
 use crate::safety::Stopped;
+use crate::schema_model::existing_schema_model;
 use crate::t;
 use crate::theme::{ActiveTokens as _, scale};
 use crate::workspace::ReplaceResults;
@@ -180,6 +182,13 @@ pub(super) struct ActiveRun {
     shown_in: Option<(WeakEntity<ResultsPanel>, Rc<Cell<bool>>)>,
     /// The editor's text when the run started.
     text: Rope,
+    /// The connection it runs on.
+    connection: ProfileId,
+    /// What each statement changes in the schema, if it is DDL; taken once it succeeds.
+    schema_changes: Vec<Option<SchemaChange>>,
+    /// What the statements that succeeded changed in the schema, told to the schema model
+    /// when the script ends.
+    changed: Vec<SchemaChange>,
     /// What the query history learns about the run.
     history: RunHistory,
     /// Redraws the elapsed time while the script runs.
@@ -684,12 +693,20 @@ impl SqlEditor {
                 }
             }
         });
+        let schema_changes = script
+            .statements()
+            .iter()
+            .map(|statement| schema_change(script.sql(statement)))
+            .collect();
         self.runs.active = Some(ActiveRun {
             id,
             model: RunModel::new(&script, now),
             cancel,
             shown_in,
             text: self.editor.read(cx).text().clone(),
+            connection,
+            schema_changes,
+            changed: Vec::new(),
             history,
             _ticker: Some(ticker),
             _reader: reader,
@@ -704,9 +721,28 @@ impl SqlEditor {
             return;
         };
         run.model.apply(event, now, clock);
+        if let Event::Finished {
+            statement,
+            result: Ok(_),
+        } = event
+            && let Some(change) = run
+                .schema_changes
+                .get_mut(*statement)
+                .and_then(Option::take)
+        {
+            run.changed.push(change);
+        }
         run.history.follow(event, now, cx);
         if matches!(event, Event::Ended(_)) {
             run._ticker = None;
+            // The schema model loads what the DDL changed: once committed, so the metadata
+            // session sees it.
+            let changed = std::mem::take(&mut run.changed);
+            if !changed.is_empty()
+                && let Some(model) = existing_schema_model(&run.connection, cx)
+            {
+                model.update(cx, |model, cx| model.schema_changed(changed, cx));
+            }
         }
         let failed = matches!(event, Event::Finished { result: Err(_), .. })
             .then(|| run.model.error().cloned())

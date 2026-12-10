@@ -124,6 +124,7 @@ fn full_profile() -> ConnectionProfile {
     };
     p.environment = Some(Environment::Production);
     p.read_only = true;
+    p.protected = Some(false);
     p.keep_history = false;
     p.color = Some(ProfileColor::Violet);
     p.options
@@ -452,6 +453,7 @@ user = "app"
 save_password = true
 environment = "production"
 read_only = true
+protected = false
 history = false
 color = "violet"
 
@@ -505,6 +507,75 @@ save_password = false
         saved[0].profile.keep_history,
         "history is kept unless turned off"
     );
+    assert_eq!(saved[0].profile.protected, None);
+}
+
+/// Files written before the protected mark existed have no `protected` key: they load with the
+/// mark unset, so production stays protected and other environments don't, and saving them
+/// again writes no `protected` key either.
+#[test]
+fn files_without_the_protected_mark_keep_todays_behavior() {
+    let text = r#"version = 1
+
+[[connection]]
+id = "a"
+name = "Shop"
+host = "db.test"
+port = 5432
+save_password = true
+environment = "production"
+read_only = false
+
+[connection.tls]
+sslmode = "prefer"
+
+[[connection]]
+id = "b"
+name = "Shop copy"
+host = "db.test"
+port = 5432
+save_password = true
+environment = "staging"
+read_only = false
+
+[connection.tls]
+sslmode = "prefer"
+"#;
+    let saved = parse(Path::new("x"), text).unwrap();
+    assert_eq!(saved[0].profile.protected, None);
+    assert!(
+        saved[0].profile.is_protected(),
+        "production stays protected"
+    );
+    assert_eq!(saved[1].profile.protected, None);
+    assert!(
+        !saved[1].profile.is_protected(),
+        "staging stays unprotected"
+    );
+    let rewritten = serialize(&saved).unwrap();
+    assert_eq!(rewritten, format!("{FILE_HEADER}\n{text}"));
+}
+
+#[test]
+fn the_protected_mark_round_trips_through_the_file() {
+    let mut f = Fixture::new(FakeKeychain::default());
+    let mut staging = profile("Shop copy");
+    staging.environment = Some(Environment::Staging);
+    staging.protected = Some(true);
+    let mut production = profile("Shop");
+    production.environment = Some(Environment::Production);
+    production.protected = Some(false);
+    let (staging_id, _) = f.store.create(staging.clone(), None).unwrap();
+    let (production_id, _) = f.store.create(production.clone(), None).unwrap();
+
+    let file = f.file();
+    assert!(file.contains("protected = true"), "{file}");
+    assert!(file.contains("protected = false"), "{file}");
+    let reopened = f.reopen();
+    assert_eq!(reopened.get(&staging_id), Some(&staging));
+    assert!(staging.is_protected());
+    assert_eq!(reopened.get(&production_id), Some(&production));
+    assert!(!production.is_protected());
 }
 
 /// Opens a store on a file with `text`, which must fail; returns the error message. The file

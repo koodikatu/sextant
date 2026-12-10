@@ -290,12 +290,12 @@ async fn wait_until<T: 'static>(
 
 /// Waits until nothing loads in `browser`.
 async fn wait_for_loads(cx: &mut TestAppContext, browser: &Entity<SchemaBrowser>) {
-    wait_until(cx, browser, |b, _| b.loading().is_empty()).await;
+    wait_until(cx, browser, |b, cx| b.loading(cx).is_empty()).await;
 }
 
 fn schema_oid(cx: &mut TestAppContext, browser: &Entity<SchemaBrowser>, name: &str) -> Oid {
-    browser.read_with(cx, |b, _| {
-        b.tree()
+    browser.read_with(cx, |b, cx| {
+        b.catalog(cx)
             .schemas()
             .iter()
             .find(|s| s.id.name == name)
@@ -314,8 +314,8 @@ async fn browsing_ten_thousand_tables_from_the_keyboard(cx: &mut TestAppContext)
     app.render(cx);
 
     // The tab's focus is the tree. The schemas are listed, system schemas included.
-    let names: Vec<String> = browser.read_with(cx, |b, _| {
-        b.tree()
+    let names: Vec<String> = browser.read_with(cx, |b, cx| {
+        b.catalog(cx)
             .schemas()
             .iter()
             .map(|s| s.id.name.clone())
@@ -344,15 +344,15 @@ async fn browsing_ten_thousand_tables_from_the_keyboard(cx: &mut TestAppContext)
     app.render(cx);
     let big = schema_oid(cx, &browser, "big");
     let folder = Container::Folder(big, SchemaObjectKind::Table);
-    let loaded = browser.read_with(cx, |b, _| {
-        b.tree().objects(big, SchemaObjectKind::Table).len()
+    let loaded = browser.read_with(cx, |b, cx| {
+        b.catalog(cx).objects(big, SchemaObjectKind::Table).len()
     });
     assert_eq!(loaded, DEFAULT_PAGE_SIZE as usize);
-    assert!(browser.read_with(cx, |b, _| b.tree().has_more(folder)));
+    assert!(browser.read_with(cx, |b, cx| b.catalog(cx).has_more(folder)));
     assert_eq!(app.selected(cx, &browser).as_deref(), Some("Tables, 1000+"));
 
     // Each Enter on "Load more" loads the next page.
-    while browser.read_with(cx, |b, _| b.tree().has_more(folder)) {
+    while browser.read_with(cx, |b, cx| b.catalog(cx).has_more(folder)) {
         browser.update(cx, |b, cx| {
             let index = b
                 .tree()
@@ -367,8 +367,8 @@ async fn browsing_ten_thousand_tables_from_the_keyboard(cx: &mut TestAppContext)
         wait_for_loads(cx, &browser).await;
     }
     app.render(cx);
-    let names: Vec<String> = browser.read_with(cx, |b, _| {
-        b.tree()
+    let names: Vec<String> = browser.read_with(cx, |b, cx| {
+        b.catalog(cx)
             .objects(big, SchemaObjectKind::Table)
             .iter()
             .map(|t| t.id().name.clone())
@@ -382,7 +382,7 @@ async fn browsing_ten_thousand_tables_from_the_keyboard(cx: &mut TestAppContext)
         "in name order"
     );
     assert_eq!(
-        browser.read_with(cx, |b, _| b.tree().state(folder).clone()),
+        browser.read_with(cx, |b, cx| b.catalog(cx).state(folder).clone()),
         LoadState::Loaded
     );
 
@@ -424,9 +424,11 @@ async fn go_to_finds_an_object_and_shows_its_details_and_data(cx: &mut TestAppCo
         "{count} objects, the 10,000 tables of big among them"
     );
     let shop = schema_oid(cx, &browser, "shop");
-    let catalog_loaded = browser.read_with(cx, |b, _| {
-        let catalog = schema_oid_in(b, "pg_catalog");
-        b.tree().objects(catalog, SchemaObjectKind::Table).len()
+    let catalog_loaded = browser.read_with(cx, |b, cx| {
+        let catalog = schema_oid_in(b, cx, "pg_catalog");
+        b.catalog(cx)
+            .objects(catalog, SchemaObjectKind::Table)
+            .len()
     });
     assert_eq!(catalog_loaded, 0, "system schemas aren't searched");
 
@@ -437,7 +439,7 @@ async fn go_to_finds_an_object_and_shows_its_details_and_data(cx: &mut TestAppCo
     app.render(cx);
     drop(dialog);
     assert!(!app.window(cx, |window, cx| window.has_active_dialog(cx)));
-    assert!(browser.read_with(cx, |b, _| b.loading().is_empty()));
+    assert!(browser.read_with(cx, |b, cx| b.loading(cx).is_empty()));
 
     // The object is selected in its tab, with the focus on the tree.
     assert_eq!(app.selected(cx, &browser).as_deref(), Some("orders"));
@@ -552,9 +554,9 @@ fn value(cx: &mut TestAppContext, results: &Entity<ResultsPanel>, cell: Cell) ->
     })
 }
 
-fn schema_oid_in(browser: &SchemaBrowser, name: &str) -> Oid {
+fn schema_oid_in(browser: &SchemaBrowser, cx: &App, name: &str) -> Oid {
     browser
-        .tree()
+        .catalog(cx)
         .schemas()
         .iter()
         .find(|s| s.id.name == name)
@@ -564,8 +566,8 @@ fn schema_oid_in(browser: &SchemaBrowser, name: &str) -> Oid {
 
 /// The schemas loaded in `browser`, by name.
 fn schema_names(cx: &mut TestAppContext, browser: &Entity<SchemaBrowser>) -> Vec<String> {
-    browser.read_with(cx, |b, _| {
-        b.tree()
+    browser.read_with(cx, |b, cx| {
+        b.catalog(cx)
             .schemas()
             .iter()
             .map(|s| s.id.name.clone())
@@ -587,8 +589,8 @@ async fn another_database_of_the_server_opens_in_its_own_tab(cx: &mut TestAppCon
     app.press(cx, "secondary-shift-d");
     wait_for_loads(cx, &browser).await;
     app.render(cx);
-    let (names, current) = browser.read_with(cx, |b, _| {
-        let databases = b.tree().databases();
+    let (names, current) = browser.read_with(cx, |b, cx| {
+        let databases = b.catalog(cx).databases();
         (
             databases
                 .iter()
@@ -710,8 +712,8 @@ async fn another_database_of_the_server_opens_in_its_own_tab(cx: &mut TestAppCon
     let reopened = app.browser(cx, &id);
     wait_for_loads(cx, &reopened).await;
     app.render(cx);
-    let names: Vec<String> = reopened.read_with(cx, |b, _| {
-        b.tree()
+    let names: Vec<String> = reopened.read_with(cx, |b, cx| {
+        b.catalog(cx)
             .databases()
             .iter()
             .map(|d| d.id.name.clone())

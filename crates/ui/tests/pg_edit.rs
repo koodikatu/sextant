@@ -259,8 +259,8 @@ impl Harness {
             tab.read(cx).browser().unwrap().clone()
         });
         // The schemas are listed before "go to object" searches them.
-        wait_until(cx, &browser, |browser, _| {
-            !browser.tree().schemas().is_empty() && browser.loading().is_empty()
+        wait_until(cx, &browser, |browser, cx| {
+            !browser.catalog(cx).schemas().is_empty() && browser.loading(cx).is_empty()
         })
         .await;
         self.press(cx, "secondary-p");
@@ -275,7 +275,7 @@ impl Harness {
         .await;
         self.press(cx, "enter");
         assert_eq!(
-            browser.read_with(cx, |browser, _| browser.selected_name(true)),
+            browser.read_with(cx, |browser, cx| browser.selected_name(true, cx)),
             Some(name.to_owned()),
             "go to object selected it"
         );

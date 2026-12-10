@@ -1,4 +1,4 @@
-//! Where the schema browser loads from: the connection's [`Introspector`], or a stand-in in
+//! Where the schema model loads from: the connection's [`Introspector`], or a stand-in in
 //! tests. Every load can be cancelled.
 
 use std::future::Future;
@@ -33,6 +33,15 @@ impl<T: Send + 'static> Load<T> {
         }
     }
 
+    /// This load, with its result turned into `U` by `map`.
+    pub fn map<U: Send + 'static>(self, map: impl FnOnce(T) -> U + Send + 'static) -> Load<U> {
+        let result = self.result;
+        Load {
+            result: Box::pin(async move { result.await.map(map) }),
+            cancel: self.cancel,
+        }
+    }
+
     /// A load that is already done.
     pub fn ready(result: Result<T, QueryError>) -> Self {
         Self {
@@ -42,10 +51,12 @@ impl<T: Send + 'static> Load<T> {
     }
 }
 
-/// What the schema browser loads. Each method starts one load.
+/// What the schema model and the schema browser load. Each method starts one load.
 pub trait SchemaSource: 'static {
     /// The keywords names must be quoted for.
     fn keywords(&self) -> Load<Keywords>;
+    /// The schemas of the session's default search path, in order.
+    fn search_path(&self) -> Load<Vec<String>>;
     /// The databases of the server.
     fn databases(&self) -> Load<Vec<Database>>;
     /// A page of the schemas.
@@ -80,6 +91,10 @@ fn objects<T: Send + 'static>(
 impl SchemaSource for Introspector {
     fn keywords(&self) -> Load<Keywords> {
         Load::from_operation(Introspector::keywords(self), |keywords| keywords)
+    }
+
+    fn search_path(&self) -> Load<Vec<String>> {
+        Load::from_operation(Introspector::search_path(self), |path| path)
     }
 
     fn databases(&self) -> Load<Vec<Database>> {

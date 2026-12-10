@@ -438,6 +438,115 @@ async fn the_environment_and_read_only_mark_a_connection_everywhere(cx: &mut Tes
 }
 
 #[gpui_kit::test]
+async fn any_connection_can_be_marked_protected_and_is_tagged(cx: &mut TestAppContext) {
+    let app = Harness::open(cx).await;
+    app.press(cx, "secondary-shift-n");
+    app.click(cx, "connection-field-name");
+    app.type_text(cx, "Billing copy");
+    let note = |cx: &mut TestAppContext| app.label(cx, "connection-protection");
+    assert_eq!(
+        note(cx).as_deref(),
+        Some(
+            "Turn Protected on to be asked before DROP, TRUNCATE, and UPDATE or DELETE \
+             without WHERE run. Production connections are protected unless you turn it off."
+        )
+    );
+
+    // Production is protected until the switch is turned off, and the form says so.
+    app.click(cx, "connection-environment-production");
+    assert_eq!(
+        note(cx).as_deref(),
+        Some(
+            "Production connections are protected: you are asked before DROP, TRUNCATE, \
+             and UPDATE or DELETE without WHERE run. Turn Protected off to run them without \
+             asking."
+        )
+    );
+    app.click(cx, "connection-protected");
+    assert_eq!(
+        note(cx).as_deref(),
+        Some(
+            "Not protected: DROP, TRUNCATE, and UPDATE or DELETE without WHERE run on this \
+             production connection without asking."
+        )
+    );
+
+    // A staging connection marked protected.
+    app.click(cx, "connection-environment-staging");
+    assert_eq!(
+        note(cx).as_deref(),
+        Some(
+            "Turn Protected on to be asked before DROP, TRUNCATE, and UPDATE or DELETE \
+             without WHERE run. Production connections are protected unless you turn it off."
+        )
+    );
+    app.click(cx, "connection-protected");
+    assert_eq!(
+        note(cx).as_deref(),
+        Some(
+            "Protected: you are asked before DROP, TRUNCATE, and UPDATE or DELETE without \
+             WHERE run on this connection."
+        )
+    );
+    app.click(cx, "connection-save");
+
+    let profiles = app.profiles(cx);
+    let [(id, saved)] = profiles.as_slice() else {
+        panic!("one profile saved: {profiles:?}")
+    };
+    assert_eq!(saved.environment, Some(Environment::Staging));
+    assert_eq!(saved.protected, Some(true));
+    assert!(saved.is_protected());
+
+    // The list row, the tab band and the status bar carry the tag.
+    let row = format!("connection-{id}");
+    assert_eq!(
+        app.label(cx, &format!("{row}-protected")).as_deref(),
+        Some("PROTECTED")
+    );
+    let id = id.clone();
+    app.workspace(cx, |workspace, window, cx| {
+        workspace.open_connection_tab(id.clone(), window, cx)
+    });
+    assert_eq!(
+        app.label(cx, "workspace-status-bar").as_deref(),
+        Some("Billing copy, Staging, PROTECTED, Not connected.")
+    );
+    assert_eq!(
+        app.label(cx, "workspace-status-protected").as_deref(),
+        Some("PROTECTED")
+    );
+    let tab = app
+        .workspace(cx, |workspace, _, _| workspace.connection_tab(&id))
+        .unwrap();
+    let tab_tag = format!("workspace-tab-{}-protected", tab.entity_id().as_u64());
+    assert_eq!(app.label(cx, &tab_tag).as_deref(), Some("PROTECTED"));
+
+    // Editing shows the mark; tagged production, the connection shows its own color and no
+    // separate tag.
+    app.window(cx, |window, cx| open_editor(Some(id.clone()), window, cx));
+    app.render(cx);
+    assert_eq!(
+        note(cx).as_deref(),
+        Some(
+            "Protected: you are asked before DROP, TRUNCATE, and UPDATE or DELETE without \
+             WHERE run on this connection."
+        )
+    );
+    app.click(cx, "connection-environment-production");
+    app.press(cx, "secondary-s");
+    let saved = app.profiles(cx)[0].1.clone();
+    assert!(saved.is_protected());
+    assert!(!app.shows(cx, &format!("{row}-protected")));
+    assert!(!app.shows(cx, &tab_tag));
+    assert!(!app.shows(cx, "workspace-status-protected"));
+    assert_eq!(
+        app.label(cx, &format!("{row}-environment")).as_deref(),
+        Some("PROD")
+    );
+}
+
+#[gpui_kit::test]
 async fn the_list_searches_edits_duplicates_and_deletes_from_the_keyboard(cx: &mut TestAppContext) {
     let app = Harness::open(cx).await;
     let mut staging = profile("Billing", "billing.example.test");

@@ -159,8 +159,9 @@ pub fn tag(id: impl Into<SharedString>, text: SharedString, color: Color) -> Div
         .flex_none()
 }
 
-/// The tags of a connection: its environment, and read-only if it is. `scope` keeps their
-/// element ids apart from other connections' tags.
+/// The tags of a connection: its environment, read-only if it is, and protected if it is
+/// without being tagged production. `scope` keeps their element ids apart from other
+/// connections' tags.
 pub fn connection_tags(
     scope: &str,
     profile: &ConnectionProfile,
@@ -180,6 +181,13 @@ pub fn connection_tags(
             format!("{scope}-read-only"),
             t!(cx, "connection-tag-read-only"),
             tokens.text_muted,
+        ));
+    }
+    if profile.is_protected_outside_production() {
+        tags.push(tag(
+            format!("{scope}-protected"),
+            t!(cx, "connection-tag-protected"),
+            tokens.status_warning,
         ));
     }
     tags

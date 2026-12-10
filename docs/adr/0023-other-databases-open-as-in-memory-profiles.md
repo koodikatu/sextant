@@ -1,4 +1,4 @@
-# ADR 0022: Another database of the server opens as an in-memory profile
+# ADR 0023: Another database of the server opens as an in-memory profile
 
 - Status: accepted
 - Date: 2026-12-10
