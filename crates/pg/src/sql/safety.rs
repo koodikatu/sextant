@@ -7,7 +7,7 @@
 //! statement. The confirmation names what is affected, so [`Danger`] carries the names as they
 //! are written.
 //!
-//! The checks read tokens with the splitter's lexical rules ([`super`]), so strings, quoted
+//! The checks read tokens with PostgreSQL's lexical rules ([`crate::lexer`]), so strings, quoted
 //! identifiers, dollar quotes and comments never trigger them, and nesting is known: a `WHERE`
 //! in a subquery doesn't count for the `UPDATE` around it. They don't know the whole grammar.
 //! Where a statement can't be read, they don't guess danger: a check that cries wolf gets
