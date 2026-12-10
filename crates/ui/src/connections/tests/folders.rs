@@ -480,7 +480,7 @@ mod drag {
     use sextant_store::profiles::{PROFILES_FILE, ProfileStore};
 
     use super::*;
-    use crate::connections::list::DROP_TOP_LEVEL;
+    use crate::connections::list::{DROP_TOP_LEVEL, PREVIEW_GAP};
     use crate::connections::tree::DropTarget;
 
     fn row_id(id: &ProfileId) -> String {
@@ -509,9 +509,15 @@ mod drag {
             self.render(cx);
         }
 
-        /// Presses the mouse on `from` and moves it in steps to `to`, without letting go.
+        /// Presses the mouse on the middle of `from` and moves it in steps to `to`, without
+        /// letting go.
         fn drag_start(&self, cx: &mut TestAppContext, from: &str, to: Point<Pixels>) {
             let from = self.bounds(cx, from).center();
+            self.drag_start_at(cx, from, to);
+        }
+
+        /// Presses the mouse at `from` and moves it in steps to `to`, without letting go.
+        fn drag_start_at(&self, cx: &mut TestAppContext, from: Point<Pixels>, to: Point<Pixels>) {
             self.mouse(
                 cx,
                 MouseMoveEvent {
@@ -719,6 +725,56 @@ mod drag {
             std::fs::read_to_string(app.dir.path().join(PROFILES_FILE)).unwrap(),
             saved
         );
+    }
+
+    #[gpui_kit::test]
+    async fn the_drag_preview_follows_the_pointer_wherever_the_row_was_grabbed(
+        cx: &mut TestAppContext,
+    ) {
+        let app = Harness::open(cx).await;
+        let orders = app
+            .create(cx, profile("Orders", "orders.example.test"), None)
+            .await;
+        let billing = app
+            .create(cx, profile("Billing", "billing.example.test"), None)
+            .await;
+        app.create_folder(cx, "Archive").await;
+        let row = app.bounds(cx, &row_id(&orders));
+        // A folder and a connection that would receive the drop, the preview following the
+        // pointer from one to the other.
+        let targets = [
+            app.bounds(cx, "connection-folder-Archive"),
+            app.bounds(cx, &row_id(&billing)),
+        ];
+        let left_end = point(row.left() + px(4.), row.center().y);
+        let right_end = point(row.right() - px(4.), row.center().y);
+        assert!(
+            right_end.x - left_end.x > px(100.),
+            "the row is wide: {row:?}"
+        );
+
+        for grab in [left_end, right_end] {
+            app.drag_start_at(cx, grab, targets[0].center());
+            for target in targets {
+                let pointer = point(target.left() + px(24.), target.center().y);
+                app.drag_move(cx, pointer);
+                let preview = app.bounds(cx, "connection-drag-preview");
+                let off = preview.origin - (pointer + PREVIEW_GAP);
+                assert!(
+                    off.x.abs() < px(1.) && off.y.abs() < px(1.),
+                    "grabbed at {grab:?}: the preview {preview:?} sits {PREVIEW_GAP:?} from the \
+                     pointer {pointer:?}"
+                );
+                assert!(
+                    !preview.intersects(&target) && !preview.contains(&pointer),
+                    "grabbed at {grab:?}: the preview {preview:?} leaves the drop target \
+                     {target:?} in view"
+                );
+            }
+            app.press(cx, "escape");
+            app.release(cx, grab);
+        }
+        assert_eq!(app.folder_of(cx, &orders), None);
     }
 
     #[gpui_kit::test]
