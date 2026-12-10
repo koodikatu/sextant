@@ -317,6 +317,39 @@ impl ConnectionProfile {
         self.is_protected() && self.environment != Some(Environment::Production)
     }
 
+    /// Whether connecting with `other` opens the same session as connecting with this profile:
+    /// the server, database, role, TLS settings, read-only mode and extra options are equal.
+    ///
+    /// The other settings (name, environment, color, protection, query history and whether
+    /// the password is saved) don't change the session: an open connection follows them at
+    /// once. A connection opened with this profile needs to be opened again to use `other`
+    /// only when this returns `false`.
+    pub fn connects_like(&self, other: &Self) -> bool {
+        // Listing every field, so a new one has to be sorted into one group or the other.
+        let Self {
+            name: _,
+            host,
+            port,
+            database,
+            user,
+            save_password: _,
+            tls,
+            environment: _,
+            read_only,
+            protected: _,
+            keep_history: _,
+            color: _,
+            options,
+        } = self;
+        *host == other.host
+            && *port == other.port
+            && *database == other.database
+            && *user == other.user
+            && *tls == other.tls
+            && *read_only == other.read_only
+            && *options == other.options
+    }
+
     /// Checks that the profile can be saved and used. Returns the first problem found.
     pub fn validate(&self) -> Result<(), ProfileError> {
         if self.name.trim().is_empty() {
@@ -390,6 +423,48 @@ mod tests {
         assert_eq!((profile.environment, profile.color), (None, None));
         assert!(profile.database.is_empty() && profile.user.is_empty());
         assert_eq!(profile.validate(), Ok(()));
+    }
+
+    #[test]
+    fn only_settings_used_when_connecting_need_a_new_connection() {
+        let opened = profile();
+        assert!(opened.connects_like(&opened.clone()));
+
+        // These change the session: the open connection keeps the old ones.
+        let session_changes: [fn(&mut ConnectionProfile); 8] = [
+            |p| p.host = "replica.test".into(),
+            |p| p.port = 6432,
+            |p| p.database = "orders".into(),
+            |p| p.user = "reporting".into(),
+            |p| p.tls.mode = SslMode::VerifyFull,
+            |p| p.tls.root_cert = Some(PathBuf::from("ca.pem")),
+            |p| p.read_only = true,
+            |p| {
+                p.options
+                    .insert("application_name".into(), "reports".into());
+            },
+        ];
+        for change in session_changes {
+            let mut edited = opened.clone();
+            change(&mut edited);
+            assert!(!opened.connects_like(&edited), "{edited:?}");
+            assert!(!edited.connects_like(&opened), "{edited:?}");
+        }
+
+        // These apply to the open connection at once.
+        let live_changes: [fn(&mut ConnectionProfile); 6] = [
+            |p| p.name = "Shop (old)".into(),
+            |p| p.environment = Some(Environment::Production),
+            |p| p.color = Some(ProfileColor::Teal),
+            |p| p.protected = Some(true),
+            |p| p.keep_history = false,
+            |p| p.save_password = false,
+        ];
+        for change in live_changes {
+            let mut edited = opened.clone();
+            change(&mut edited);
+            assert!(opened.connects_like(&edited), "{edited:?}");
+        }
     }
 
     #[test]

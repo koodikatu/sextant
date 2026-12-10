@@ -11,7 +11,7 @@
 //! closes and keeps its transaction state like any other, and follows the saved profile when
 //! that is edited or deleted. The saved profile itself never changes.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -194,10 +194,15 @@ pub struct ConnectionManager {
     /// Watches each open connection's transaction state, and ends with it.
     transaction_watchers: HashMap<ProfileId, Task<()>>,
     /// The connections whose auto-commit the user turned off, for as long as the app runs.
-    manual_commit: std::collections::HashSet<ProfileId>,
+    manual_commit: HashSet<ProfileId>,
     /// Saved connections opened on other databases of their server, in the order they were
     /// opened.
     on_databases: Vec<OnDatabase>,
+    /// The settings each open connection was opened with.
+    opened_with: HashMap<ProfileId, ConnectionProfile>,
+    /// The connections, open or opening, whose password was changed since they started
+    /// opening: they logged in with the previous one.
+    password_changed: HashSet<ProfileId>,
 }
 
 impl EventEmitter<ManagerEvent> for ConnectionManager {}
@@ -218,8 +223,10 @@ pub(crate) fn init(cx: &mut App) {
         watchers: HashMap::new(),
         transactions: HashMap::new(),
         transaction_watchers: HashMap::new(),
-        manual_commit: Default::default(),
+        manual_commit: HashSet::new(),
         on_databases: Vec::new(),
+        opened_with: HashMap::new(),
+        password_changed: HashSet::new(),
     });
     cx.set_global(GlobalManager(manager));
 }
@@ -455,7 +462,8 @@ impl ConnectionManager {
     }
 
     /// Replaces the profile `id`'s settings, and changes its password as asked. An open
-    /// connection keeps its settings until it is opened again.
+    /// connection keeps the settings it was opened with until it is opened again: see
+    /// [`ConnectionManager::is_outdated`].
     pub fn update(
         &mut self,
         id: ProfileId,
@@ -463,9 +471,56 @@ impl ConnectionManager {
         password: PasswordChange,
         cx: &mut Context<Self>,
     ) -> Task<Result<(), StoreFailure>> {
-        self.with_store(cx, move |store| {
-            store.update(&id, profile, password).map(|_| ())
+        let changes_password = !matches!(password, PasswordChange::Keep);
+        let updating = self.with_store(cx, {
+            let id = id.clone();
+            move |store| store.update(&id, profile, password).map(|_| ())
+        });
+        cx.spawn(async move |this, cx| {
+            let result = updating.await;
+            if result.is_ok() && changes_password {
+                this.update(cx, |this, cx| this.password_saved(id, cx)).ok();
+            }
+            result
         })
+    }
+
+    /// Records that the saved profile `id`'s password changed: its connections that are open,
+    /// or opening, logged in with the previous one. That includes the ones opened on other
+    /// databases of its server.
+    fn password_saved(&mut self, id: ProfileId, cx: &mut Context<Self>) {
+        let affected: Vec<ProfileId> = self
+            .sessions
+            .iter()
+            .filter(|(session, state)| {
+                matches!(state, SessionState::Open(_) | SessionState::Connecting)
+                    && self.saved_id(session) == &id
+            })
+            .map(|(session, _)| session.clone())
+            .collect();
+        let mut changed = false;
+        for session in affected {
+            changed |= self.password_changed.insert(session);
+        }
+        if changed {
+            cx.notify();
+        }
+    }
+
+    /// Whether `id`'s connection is open with settings that are no longer the saved ones: its
+    /// server, database, role, TLS settings, read-only mode, extra options or password were
+    /// changed since it was opened. Opening it again applies them.
+    pub fn is_outdated(&self, id: &ProfileId) -> bool {
+        if !matches!(self.sessions.get(id), Some(SessionState::Open(_))) {
+            return false;
+        }
+        if self.password_changed.contains(id) {
+            return true;
+        }
+        match (self.opened_with.get(id), self.profile(id)) {
+            (Some(opened), Some(saved)) => !opened.connects_like(saved),
+            _ => false,
+        }
     }
 
     /// Saves a copy of the profile `id`, with its password, named `name`.
@@ -561,6 +616,7 @@ impl ConnectionManager {
             }
         };
         self.sessions.insert(id.clone(), SessionState::Connecting);
+        self.password_changed.remove(&id);
         cx.notify();
         let given = password.clone();
         let saved = match password {
@@ -586,7 +642,7 @@ impl ConnectionManager {
             };
             let result = runtime.connect(params).await;
             this.update(cx, |this, cx| match result {
-                Ok(connection) => this.opened(id, connection, given, origin, cx),
+                Ok(connection) => this.opened(id, profile, connection, given, origin, cx),
                 Err(ConnectError::PasswordRequired) if !had_password => {
                     this.sessions.remove(&id);
                     cx.emit(ManagerEvent::PasswordNeeded { id, origin });
@@ -616,6 +672,7 @@ impl ConnectionManager {
     fn opened(
         &mut self,
         id: ProfileId,
+        profile: ConnectionProfile,
         connection: Connection,
         password: Option<Secret>,
         origin: Option<AnyWindowHandle>,
@@ -625,6 +682,7 @@ impl ConnectionManager {
         let lost = connection.lost();
         self.sessions
             .insert(id.clone(), SessionState::Open(connection.clone()));
+        self.opened_with.insert(id.clone(), profile);
         let watched = Arc::downgrade(&connection);
         self.watchers.insert(
             id.clone(),
@@ -644,6 +702,8 @@ impl ConnectionManager {
                             this.watchers.remove(&id);
                             this.transaction_watchers.remove(&id);
                             this.transactions.remove(&id);
+                            this.opened_with.remove(&id);
+                            this.password_changed.remove(&id);
                             cx.notify();
                         }
                     })
@@ -846,6 +906,8 @@ impl ConnectionManager {
         self.watchers.remove(id);
         self.transaction_watchers.remove(id);
         self.transactions.remove(id);
+        self.opened_with.remove(id);
+        self.password_changed.remove(id);
         if self.sessions.remove(id).is_some() {
             cx.notify();
         }

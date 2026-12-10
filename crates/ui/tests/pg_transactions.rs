@@ -467,7 +467,7 @@ async fn closing_an_open_transaction_warns_and_rolls_it_back(cx: &mut TestAppCon
     app.click(cx, "connection-tab-reconnect");
     assert_eq!(
         app.label(cx, "ok").as_deref(),
-        Some("Roll back and disconnect")
+        Some("Roll back and reconnect")
     );
     app.click(cx, "ok");
     let manager_entity = cx.update(|cx| manager(cx));
