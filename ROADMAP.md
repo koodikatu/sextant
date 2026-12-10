@@ -39,6 +39,9 @@ Planned for the release after v0.1:
 - **Product tour** (#165): a short, skippable tour for first-time users that points at the real
   workspace areas and their shortcuts. Offered once from the empty state, never blocks the
   window, and can be replayed from the command palette.
+- **Connection folders** (#178): group saved connections in folders in the sidebar, one level
+  deep, with folders that collapse, keep their state between runs and stay visible while
+  searching. Everything works from the keyboard and the command palette.
 
 ## Later
 

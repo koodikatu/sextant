@@ -127,10 +127,15 @@ fn full_profile() -> ConnectionProfile {
     p.protected = Some(false);
     p.keep_history = false;
     p.color = Some(ProfileColor::Violet);
+    p.folder = Some(folder("Clients \"EU\""));
     p.options
         .insert("application_name".into(), "Sextant test".into());
     p.options.insert("connect_timeout".into(), "10".into());
     p
+}
+
+fn folder(name: &str) -> FolderPath {
+    FolderPath::new(name).unwrap()
 }
 
 fn secret() -> Secret {
@@ -437,11 +442,18 @@ fn the_file_format_is_stable() {
             profile: ConnectionProfile::new("Local", "localhost"),
         },
     ];
-    let text = serialize(&saved).unwrap();
+    let folders = [folder("Clients \"EU\""), folder("Empty, for now")];
+    let text = serialize(&saved, &folders).unwrap();
     let expected = r#"# Sextant connection profiles.
 # Passwords are not stored in this file: they are kept in the system keychain.
 
-version = 1
+version = 2
+
+[[folder]]
+path = ['Clients "EU"']
+
+[[folder]]
+path = ["Empty, for now"]
 
 [[connection]]
 id = "0c5a7f4e-0000-4000-8000-000000000001"
@@ -456,6 +468,7 @@ read_only = true
 protected = false
 history = false
 color = "violet"
+folder = ['Clients "EU"']
 
 [connection.tls]
 sslmode = "verify-full"
@@ -480,10 +493,13 @@ read_only = false
 sslmode = "prefer"
 "#;
     assert_eq!(text, expected);
-    assert_eq!(parse(Path::new("x"), &text).unwrap(), saved);
     assert_eq!(
-        serialize(&[]).unwrap(),
-        format!("{FILE_HEADER}\nversion = 1\n")
+        parse(Path::new("x"), &text).unwrap(),
+        (saved.to_vec(), folders.to_vec())
+    );
+    assert_eq!(
+        serialize(&[], &[]).unwrap(),
+        format!("{FILE_HEADER}\nversion = 2\n")
     );
 }
 
@@ -499,7 +515,8 @@ host = "localhost"
 port = 5432
 save_password = false
 "#;
-    let saved = parse(Path::new("x"), text).unwrap();
+    let (saved, folders) = parse(Path::new("x"), text).unwrap();
+    assert!(folders.is_empty());
     let mut expected = ConnectionProfile::new("Local", "localhost");
     expected.save_password = false;
     assert_eq!(saved[0].profile, expected);
@@ -541,7 +558,7 @@ read_only = false
 [connection.tls]
 sslmode = "prefer"
 "#;
-    let saved = parse(Path::new("x"), text).unwrap();
+    let (saved, folders) = parse(Path::new("x"), text).unwrap();
     assert_eq!(saved[0].profile.protected, None);
     assert!(
         saved[0].profile.is_protected(),
@@ -552,8 +569,15 @@ sslmode = "prefer"
         !saved[1].profile.is_protected(),
         "staging stays unprotected"
     );
-    let rewritten = serialize(&saved).unwrap();
-    assert_eq!(rewritten, format!("{FILE_HEADER}\n{text}"));
+    // Saved again, only the version changes.
+    let rewritten = serialize(&saved, &folders).unwrap();
+    assert_eq!(
+        rewritten,
+        format!(
+            "{FILE_HEADER}\n{}",
+            text.replace("version = 1", "version = 2")
+        )
+    );
 }
 
 #[test]
@@ -642,11 +666,11 @@ fn invalid_files_are_refused_and_left_alone() {
 
 #[test]
 fn newer_files_are_refused_and_left_alone() {
-    let err = open_error("version = 2\n[[connection]]\nfuture = true\n");
-    assert!(matches!(err, StoreError::NewerVersion { found: 2, .. }));
+    let err = open_error("version = 3\n[[connection]]\nfuture = true\n");
+    assert!(matches!(err, StoreError::NewerVersion { found: 3, .. }));
     assert!(
         err.to_string()
-            .ends_with("has format version 2, but this version of the app reads up to 1"),
+            .ends_with("has format version 3, but this version of the app reads up to 2"),
         "{err}"
     );
 }
@@ -661,5 +685,299 @@ fn unreadable_files_are_reported() {
     assert!(
         err.to_string()
             .starts_with("cannot access the connection file")
+    );
+}
+
+/// A profile file as version 1 wrote it, with two connections.
+const VERSION_1_FILE: &str = r#"# Sextant connection profiles.
+# Passwords are not stored in this file: they are kept in the system keychain.
+
+version = 1
+
+[[connection]]
+id = "a"
+name = "Shop"
+host = "db.test"
+port = 5432
+save_password = true
+environment = "production"
+read_only = false
+
+[connection.tls]
+sslmode = "prefer"
+
+[[connection]]
+id = "b"
+name = "Blog"
+host = "blog.test"
+port = 5432
+save_password = false
+read_only = false
+
+[connection.tls]
+sslmode = "require"
+"#;
+
+#[test]
+fn a_version_1_file_loads_with_every_connection_at_the_top_level() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(PROFILES_FILE);
+    fs::write(&path, VERSION_1_FILE).unwrap();
+    let mut store = ProfileStore::open(&path, FakeKeychain::default()).unwrap();
+    let names: Vec<_> = store
+        .list()
+        .iter()
+        .map(|s| s.profile.name.as_str())
+        .collect();
+    assert_eq!(names, ["Shop", "Blog"]);
+    assert!(store.list().iter().all(|s| s.profile.folder.is_none()));
+    assert!(store.folders().is_empty());
+    // Reading doesn't write.
+    assert_eq!(fs::read_to_string(&path).unwrap(), VERSION_1_FILE);
+
+    // The next write saves version 2, with the connections exactly as they were.
+    store.create_folder(folder("Later")).unwrap();
+    let written = fs::read_to_string(&path).unwrap();
+    assert!(written.contains("version = 2\n"), "{written}");
+    let expected = VERSION_1_FILE.replace(
+        "version = 1\n",
+        "version = 2\n\n[[folder]]\npath = [\"Later\"]\n",
+    );
+    assert_eq!(written, expected);
+}
+
+#[test]
+fn a_version_1_file_with_folders_is_refused() {
+    let with_folder = format!("version = 1\n{RECORD}folder = [\"Shop\"]\n");
+    assert!(invalid_reason(&with_folder).contains("`folder`"));
+    let with_folders = "version = 1\n[[folder]]\npath = [\"Shop\"]\n";
+    assert!(invalid_reason(with_folders).contains("`folder`"));
+}
+
+#[test]
+fn invalid_folders_are_refused() {
+    assert_eq!(
+        invalid_reason("version = 2\n[[folder]]\npath = []\n"),
+        "folder 1: folders can't be nested"
+    );
+    assert_eq!(
+        invalid_reason("version = 2\n[[folder]]\npath = [\"Clients\", \"EU\"]\n"),
+        "folder 1: folders can't be nested"
+    );
+    assert_eq!(
+        invalid_reason("version = 2\n[[folder]]\npath = [\" \"]\n"),
+        "folder 1: a folder needs a name"
+    );
+    assert_eq!(
+        invalid_reason("version = 2\n[[folder]]\npath = [\"a\\nb\"]\n"),
+        "folder 1: a folder name can't hold control characters"
+    );
+    assert_eq!(
+        invalid_reason(
+            "version = 2\n[[folder]]\npath = [\"Shop\"]\n[[folder]]\npath = [\"Shop\"]\n"
+        ),
+        "folder 2: the folder Shop is listed twice"
+    );
+    assert!(invalid_reason("version = 2\n[[folder]]\nname = \"Shop\"\n").contains("name"));
+    assert_eq!(
+        invalid_reason(&format!("version = 2\n{RECORD}folder = []\n")),
+        "connection 1: folders can't be nested"
+    );
+}
+
+#[test]
+fn a_connection_in_an_unlisted_folder_adds_the_folder() {
+    let text =
+        format!("version = 2\n[[folder]]\npath = [\"Zeta\"]\n{RECORD}folder = [\" Alpha \"]\n");
+    let (profiles, folders) = parse(Path::new("x"), &text).unwrap();
+    assert_eq!(profiles[0].profile.folder, Some(folder("Alpha")));
+    assert_eq!(folders, [folder("Alpha"), folder("Zeta")]);
+}
+
+#[test]
+fn folders_and_their_connections_survive_a_restart() {
+    let mut f = Fixture::new(FakeKeychain::default());
+    let mut shop = profile("Shop");
+    shop.folder = Some(folder("Clients"));
+    let (shop_id, _) = f.store.create(shop, None).unwrap();
+    let (blog_id, _) = f.store.create(profile("Blog"), None).unwrap();
+    // A folder that only comes with a connection is created with it.
+    assert_eq!(f.store.folders(), [folder("Clients")]);
+
+    // Empty folders and names that need escaping in TOML are kept.
+    for name in [
+        "Empty",
+        "Quotes \"and\" 'more'",
+        "back\\slash",
+        "数据库 🐘",
+        "#hash = [x]",
+    ] {
+        f.store.create_folder(folder(name)).unwrap();
+    }
+    f.store
+        .move_to_folder(&blog_id, Some(folder("back\\slash")))
+        .unwrap();
+
+    let reopened = f.reopen();
+    assert_eq!(reopened.list(), f.store.list());
+    assert_eq!(reopened.folders(), f.store.folders());
+    let names: Vec<&str> = reopened.folders().iter().map(FolderPath::name).collect();
+    assert_eq!(
+        names,
+        [
+            "#hash = [x]",
+            "back\\slash",
+            "Clients",
+            "Empty",
+            "Quotes \"and\" 'more'",
+            "数据库 🐘"
+        ]
+    );
+    assert_eq!(
+        reopened.get(&shop_id).unwrap().folder,
+        Some(folder("Clients"))
+    );
+    assert_eq!(
+        reopened.get(&blog_id).unwrap().folder,
+        Some(folder("back\\slash"))
+    );
+}
+
+#[test]
+fn connections_move_in_and_out_of_folders() {
+    let mut f = Fixture::new(FakeKeychain::default());
+    let (id, _) = f.store.create(profile("Shop"), Some(secret())).unwrap();
+    f.store.move_to_folder(&id, Some(folder("New"))).unwrap();
+    assert_eq!(f.store.get(&id).unwrap().folder, Some(folder("New")));
+    assert_eq!(f.store.folders(), [folder("New")], "the folder is created");
+
+    f.store.move_to_folder(&id, None).unwrap();
+    assert_eq!(f.store.get(&id).unwrap().folder, None);
+    assert_eq!(
+        f.store.folders(),
+        [folder("New")],
+        "an emptied folder stays until it is deleted"
+    );
+    // Moving keeps the password.
+    assert_eq!(f.store.password(&id).unwrap(), Some(secret()));
+    assert!(matches!(
+        f.store.move_to_folder(&ProfileId::new("missing"), None),
+        Err(StoreError::NotFound(_))
+    ));
+    assert_eq!(f.reopen().list(), f.store.list());
+}
+
+#[test]
+fn renaming_a_folder_moves_its_connections_along() {
+    let mut f = Fixture::new(FakeKeychain::default());
+    let mut shop = profile("Shop");
+    shop.folder = Some(folder("Clients"));
+    let (shop_id, _) = f.store.create(shop, None).unwrap();
+    let (blog_id, _) = f.store.create(profile("Blog"), None).unwrap();
+    f.store.create_folder(folder("Internal")).unwrap();
+
+    f.store
+        .rename_folder(&folder("Clients"), folder("Customers"))
+        .unwrap();
+    assert_eq!(f.store.folders(), [folder("Customers"), folder("Internal")]);
+    assert_eq!(
+        f.store.get(&shop_id).unwrap().folder,
+        Some(folder("Customers"))
+    );
+    assert_eq!(f.store.get(&blog_id).unwrap().folder, None);
+
+    // Changing only the case is a rename; another folder's name is refused, ignoring case.
+    f.store
+        .rename_folder(&folder("Customers"), folder("customers"))
+        .unwrap();
+    assert_eq!(f.store.folders(), [folder("customers"), folder("Internal")]);
+    let err = f
+        .store
+        .rename_folder(&folder("customers"), folder("INTERNAL"))
+        .unwrap_err();
+    assert!(matches!(&err, StoreError::FolderExists(existing) if existing == &folder("Internal")));
+    assert_eq!(err.to_string(), "a folder named Internal already exists");
+    // The same name is no change.
+    f.store
+        .rename_folder(&folder("Internal"), folder("Internal"))
+        .unwrap();
+    let err = f
+        .store
+        .rename_folder(&folder("Missing"), folder("Other"))
+        .unwrap_err();
+    assert_eq!(err.to_string(), "there is no folder named Missing");
+
+    let reopened = f.reopen();
+    assert_eq!(reopened.folders(), f.store.folders());
+    assert_eq!(reopened.list(), f.store.list());
+}
+
+#[test]
+fn deleting_a_folder_keeps_its_connections_at_the_top_level() {
+    let mut f = Fixture::new(FakeKeychain::default());
+    let mut ids = Vec::new();
+    for name in ["Shop", "Shop copy"] {
+        let mut p = profile(name);
+        p.folder = Some(folder("Clients"));
+        ids.push(f.store.create(p, Some(secret())).unwrap().0);
+    }
+    let (other, _) = f.store.create(profile("Blog"), None).unwrap();
+    f.store
+        .move_to_folder(&other, Some(folder("Internal")))
+        .unwrap();
+
+    assert_eq!(f.store.delete_folder(&folder("Clients")).unwrap(), 2);
+    assert_eq!(f.store.folders(), [folder("Internal")]);
+    assert_eq!(f.store.list().len(), 3, "no connection is deleted");
+    for id in &ids {
+        assert_eq!(f.store.get(id).unwrap().folder, None);
+        assert_eq!(f.store.password(id).unwrap(), Some(secret()));
+    }
+    assert_eq!(
+        f.store.get(&other).unwrap().folder,
+        Some(folder("Internal"))
+    );
+    assert_eq!(f.store.delete_folder(&folder("Internal")).unwrap(), 1);
+    assert!(matches!(
+        f.store.delete_folder(&folder("Internal")),
+        Err(StoreError::FolderNotFound(_))
+    ));
+    let reopened = f.reopen();
+    assert!(reopened.folders().is_empty());
+    assert_eq!(reopened.list(), f.store.list());
+}
+
+#[test]
+fn a_folder_name_is_taken_ignoring_case() {
+    let mut f = Fixture::new(FakeKeychain::default());
+    f.store.create_folder(folder("Clients")).unwrap();
+    let err = f.store.create_folder(folder("CLIENTS")).unwrap_err();
+    assert!(matches!(&err, StoreError::FolderExists(existing) if existing == &folder("Clients")));
+    assert_eq!(f.store.folders(), [folder("Clients")]);
+}
+
+#[test]
+fn a_failed_folder_change_changes_nothing() {
+    let mut f = Fixture::new(FakeKeychain::default());
+    let mut shop = profile("Shop");
+    shop.folder = Some(folder("Clients"));
+    let (id, _) = f.store.create(shop, None).unwrap();
+    let before = (f.store.list().to_vec(), f.store.folders().to_vec());
+    // Replace the profile file with a directory: every write now fails.
+    fs::remove_file(f.store.path()).unwrap();
+    fs::create_dir(f.store.path()).unwrap();
+    fs::write(f.store.path().join("blocker"), "").unwrap();
+
+    assert!(f.store.create_folder(folder("New")).is_err());
+    assert!(
+        f.store
+            .rename_folder(&folder("Clients"), folder("Customers"))
+            .is_err()
+    );
+    assert!(f.store.delete_folder(&folder("Clients")).is_err());
+    assert!(f.store.move_to_folder(&id, None).is_err());
+    assert_eq!(
+        (f.store.list().to_vec(), f.store.folders().to_vec()),
+        before
     );
 }

@@ -68,3 +68,13 @@ writes the whole state when any feature changes its part. What changes before th
 wins over the file. The tour isn't offered until the file has been read, so a tour dismissed in an
 earlier run never flashes back on start.
 
+## Update: version 3, collapsed connection folders (#178)
+
+The sidebar remembers which connection folders are collapsed, in `connections.collapsed`: a list
+of folder paths, each an array of names as in the profile file (ADR 0008). Folders are expanded
+unless listed. This is the first state that holds names the user chose; it holds no connection
+data, only the names of folders. Renaming or deleting a folder updates the list.
+
+The format moves to version 3. A version 2 file is upgraded as it is read, with every folder
+expanded, and the next write saves version 3. A `connections.collapsed` that isn't a list of
+folder paths is dropped with a warning in the log, and the rest of the file is kept.

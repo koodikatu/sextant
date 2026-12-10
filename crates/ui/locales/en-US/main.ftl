@@ -453,6 +453,17 @@ command-edit-connection = Edit connection
 # Saves a copy of the selected connection, with its password.
 command-duplicate-connection = Duplicate connection
 command-delete-connection = Delete connection
+# Creates a folder in the connection list, after asking for its name.
+command-new-folder = New folder
+# Renames the selected folder in the connection list, or the folder of the selected connection.
+command-rename-folder = Rename folder
+# Deletes the selected folder, or the folder of the selected connection. Its connections are kept.
+command-delete-folder = Delete folder
+# Opens a picker that moves the selected connection into a folder or out of it.
+command-move-to-folder = Move connection to folder…
+# The arrow keys in the connection list: open or close the selected folder.
+command-expand-folder = Expand folder
+command-collapse-folder = Collapse folder
 # In the connection form: saves the connection and closes the form.
 command-save-connection = Save connection
 # In the connection form: saves the connection, closes the form and opens the connection.
@@ -864,6 +875,57 @@ connection-copy-name = { $name } (copy)
 # name, $database the database's.
 connection-on-database = { $name } · { $database }
 
+# Folders in the connection list. A folder shows its name and how many connections it holds.
+# Variables:
+#   $count (Number) - how many connections the folder shows.
+connection-folder-count = { $count ->
+    [one] 1 connection
+   *[other] { $count } connections
+}
+# The state of a folder, read out by assistive technology.
+connection-folder-expanded = expanded
+connection-folder-collapsed = collapsed
+# What assistive technology reads for a folder in the list.
+# Variables:
+#   $name (String) - the folder's name.
+#   $connections (String) - connection-folder-count.
+#   $state (String) - connection-folder-expanded or connection-folder-collapsed.
+connection-folder-label = { $name }, folder, { $connections }, { $state }
+# Connections that are in no folder are at the top level of the list.
+connection-folder-top-level = Top level
+# The dialog that names a new folder, or renames one.
+connection-folder-new-title = New folder
+# Variables:
+#   $name (String) - the folder's current name.
+connection-folder-rename-title = Rename "{ $name }"
+connection-folder-name = Name
+connection-folder-name-placeholder = Folder name
+connection-folder-save = Save
+connection-folder-name-missing = Enter a name for the folder.
+connection-folder-name-invalid = A folder name can't contain line breaks or tabs.
+# Variables:
+#   $name (String) - the name of the folder that exists.
+connection-folder-exists = A folder named "{ $name }" already exists.
+# The picker that moves a connection into a folder.
+connection-folder-picker-placeholder = Move to folder…
+connection-folder-picker-label = Folders
+connection-folder-picker-empty = No matching folders
+# The last choice of the picker: asks for the new folder's name.
+connection-folder-new-choice = New folder…
+# The last choice of the picker when what was typed names no folder: creates it at once.
+# Variables:
+#   $name (String) - what was typed.
+connection-folder-new-named = New folder "{ $name }"
+# Shown once a folder is deleted. Deleting a folder never deletes connections.
+# Variables:
+#   $name (String) - the deleted folder's name.
+#   $count (Number) - how many connections moved to the top level.
+connection-folder-deleted = { $count ->
+    [0] Deleted the folder "{ $name }".
+    [one] Deleted the folder "{ $name }". Its connection moved to the top level.
+   *[other] Deleted the folder "{ $name }". Its { $count } connections moved to the top level.
+}
+
 # The confirmation before deleting a connection.
 connection-delete-title = Delete "{ $name }"?
 connection-delete-description = Its settings and its saved password are removed. This can't be undone.
@@ -891,6 +953,7 @@ connection-uri-invalid-sslmode = The sslmode is not one of disable, allow, prefe
 
 # The labels of the form's fields.
 connection-field-name = Name
+connection-field-folder = Folder
 connection-field-host = Host
 connection-field-port = Port
 connection-field-database = Database
@@ -917,6 +980,7 @@ connection-field-keep-history = Keep query history
 connection-field-keep-history-tooltip = Record the statements you run on this connection in the query history, on this computer only. Turn it off for connections whose queries shouldn't be kept, such as production.
 # Placeholders of the form's fields.
 connection-field-name-placeholder = Named after the server if left empty
+connection-field-folder-placeholder = Top level
 connection-field-host-placeholder = Host name, IP address or socket directory
 connection-field-database-placeholder = Same as the user if left empty
 connection-field-user-placeholder = Your system user name if left empty

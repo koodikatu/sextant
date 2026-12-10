@@ -1,12 +1,15 @@
-//! The saved connections in the sidebar: a search field over a list, with each connection's
-//! environment color, tags and whether it is open.
+//! The saved connections in the sidebar: a search field over a list of folders and connections,
+//! with each connection's environment color, tags and whether it is open.
 //!
-//! Focus sits in the search field. Typing filters, the arrows move the selection, Enter opens
-//! the selected connection, and the list's commands (edit, duplicate, delete) act on it.
+//! Focus sits in the search field. Typing filters, the arrows move the selection, Left and Right
+//! collapse and expand folders, Enter opens the selected connection or folder, and the list's
+//! commands (edit, duplicate, delete, move to a folder, and the folder commands) act on the
+//! selection. What is shown and selected lives in [`ConnectionTree`]; this view draws it.
 
 use gpui_kit::component::button::ButtonVariant;
 use gpui_kit::component::list::{List, ListDelegate, ListEvent, ListItem, ListState};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu};
+use gpui_kit::component::notification::{Notification, NotificationType};
 use gpui_kit::component::{
     Icon, IconName, IndexPath, Sizable as _, WindowExt as _, h_flex, v_flex,
 };
@@ -14,175 +17,100 @@ use gpui_kit::{
     App, AppContext as _, Context, ElementId, Entity, FocusHandle, Focusable, Role, SharedString,
     Subscription, Task, TestSupportExt as _, Window, div, prelude::*,
 };
-use sextant_core::connection::{ConnectionProfile, ProfileId};
+use sextant_core::connection::ProfileId;
+use sextant_core::folder::FolderPath;
 
+use super::folder_dialog::{self, FolderPurpose};
+use super::folders::{self, CollapsedFolders};
 use super::manager::{ConnectionManager, SessionState, manager};
+use super::tree::{Arrow, ConnectionTree, Entry, Row, RowState, Selection};
 use super::{
-    DeleteConnection, DuplicateConnection, EditConnection, LIST_CONTEXT, OpenConnection,
+    CollapseFolder, DeleteConnection, DeleteFolder, DuplicateConnection, EditConnection,
+    ExpandFolder, LIST_CONTEXT, MoveToFolder, NewFolder, OpenConnection, RenameFolder,
     connection_tags, environment_name, marker, marker_color,
 };
 use crate::t;
 use crate::theme::{ActiveTokens as _, scale};
 
-/// Whether a connection in the list is open.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RowState {
-    /// Not open.
-    Closed,
-    /// Being opened.
-    Connecting,
-    /// Open.
-    Open,
-    /// The last attempt failed, or the connection was lost.
-    Failed,
-}
-
-/// One connection in the list.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct Row {
-    id: ProfileId,
-    profile: ConnectionProfile,
-    state: RowState,
-}
-
-impl Row {
-    /// Where the connection goes: `user@host:port/database`, leaving out what is unset.
-    fn target(&self) -> String {
-        sextant_store::import::default_name(&self.profile)
-    }
-}
-
-/// Whether a connection matches what was typed in the search field: every word appears in its
-/// name, host, database, user or environment, ignoring case.
-pub fn matches(profile: &ConnectionProfile, environment: &str, query: &str) -> bool {
-    let haystack = [
-        profile.name.as_str(),
-        profile.host.as_str(),
-        profile.database.as_str(),
-        profile.user.as_str(),
-        environment,
-        profile.environment.map_or("", |env| env.key()),
-    ]
-    .join("\n")
-    .to_lowercase();
-    query
-        .split_whitespace()
-        .all(|word| haystack.contains(&word.to_lowercase()))
-}
-
-/// The rows of the list, and which of them the search shows.
+/// The list's rows: the tree model, and whether the profile file is still loading.
 pub struct ConnectionRows {
-    rows: Vec<Row>,
-    /// Indices into `rows` of the rows the search shows, in order.
-    shown: Vec<usize>,
-    query: String,
-    /// Index into `shown`.
-    selected: Option<usize>,
+    tree: ConnectionTree,
     loading: bool,
-    /// The environment names, in the user's language, for searching.
-    environment_names: Vec<String>,
 }
 
 impl ConnectionRows {
     fn new() -> Self {
         Self {
-            rows: Vec::new(),
-            shown: Vec::new(),
-            query: String::new(),
-            selected: None,
+            tree: ConnectionTree::new(),
             loading: false,
-            environment_names: Vec::new(),
         }
     }
 
-    /// Takes over new rows. The selection stays on the same connection, or moves to a
-    /// connection that was just added, so a new connection is selected once it is saved.
-    fn set_rows(&mut self, rows: Vec<Row>, environment_names: Vec<String>) {
-        let had_rows = !self.loading;
-        let mut selected = self.selected_id();
-        if had_rows {
-            let added: Vec<&ProfileId> = rows
-                .iter()
-                .map(|row| &row.id)
-                .filter(|id| !self.rows.iter().any(|old| &old.id == *id))
-                .collect();
-            if let [added] = added.as_slice() {
-                selected = Some((*added).clone());
-            }
-        }
-        self.rows = rows;
-        self.environment_names = environment_names;
-        self.select_after_filter(selected);
+    fn render_folder(
+        folder: &FolderPath,
+        count: usize,
+        expanded: bool,
+        selected: bool,
+        cx: &App,
+    ) -> ListItem {
+        let tokens = *cx.tokens();
+        let scope = folder_scope(folder);
+        let state = if expanded {
+            t!(cx, "connection-folder-expanded")
+        } else {
+            t!(cx, "connection-folder-collapsed")
+        };
+        let connections = t!(cx, "connection-folder-count", count = count);
+        let label = t!(
+            cx,
+            "connection-folder-label",
+            name = folder.name(),
+            connections = connections.as_ref(),
+            state = state.as_ref()
+        );
+        let (chevron, icon) = if expanded {
+            (IconName::ChevronDown, IconName::FolderOpen)
+        } else {
+            (IconName::ChevronRight, IconName::Folder)
+        };
+        ListItem::new(ElementId::Name(scope.clone().into()))
+            .accessibility_label(label)
+            .selected(selected)
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap(scale::SPACE_SM)
+                    .child(
+                        Icon::new(chevron)
+                            .small()
+                            .flex_none()
+                            .text_color(tokens.text_muted),
+                    )
+                    .child(
+                        Icon::new(icon)
+                            .small()
+                            .flex_none()
+                            .text_color(tokens.text_muted),
+                    )
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .child(div().truncate().child(folder.name().to_owned()))
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("{scope}-count")))
+                                    .test_support()
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(tokens.text_muted)
+                                    .child(connections),
+                            ),
+                    ),
+            )
     }
 
-    fn filter(&mut self) {
-        let selected = self.selected_id();
-        self.select_after_filter(selected);
-    }
-
-    /// Recomputes which rows the search shows, then selects `selected` if shown, else the
-    /// first row.
-    fn select_after_filter(&mut self, selected: Option<ProfileId>) {
-        self.shown = self
-            .rows
-            .iter()
-            .enumerate()
-            .filter(|(index, row)| {
-                let environment = self
-                    .environment_names
-                    .get(*index)
-                    .map_or("", String::as_str);
-                matches(&row.profile, environment, &self.query)
-            })
-            .map(|(index, _)| index)
-            .collect();
-        self.selected = selected
-            .and_then(|id| self.position(&id))
-            .or_else(|| (!self.shown.is_empty()).then_some(0));
-    }
-
-    fn position(&self, id: &ProfileId) -> Option<usize> {
-        self.shown
-            .iter()
-            .position(|index| &self.rows[*index].id == id)
-    }
-
-    fn selected_id(&self) -> Option<ProfileId> {
-        let index = *self.shown.get(self.selected?)?;
-        Some(self.rows[index].id.clone())
-    }
-
-    fn shown_row(&self, position: usize) -> Option<&Row> {
-        self.shown.get(position).map(|index| &self.rows[*index])
-    }
-}
-
-impl ListDelegate for ConnectionRows {
-    type Item = ListItem;
-
-    fn perform_search(
-        &mut self,
-        query: &str,
-        _: &mut Window,
-        cx: &mut Context<ListState<Self>>,
-    ) -> Task<()> {
-        self.query = query.to_owned();
-        self.filter();
-        cx.notify();
-        Task::ready(())
-    }
-
-    fn items_count(&self, _: usize, _: &App) -> usize {
-        self.shown.len()
-    }
-
-    fn render_item(
-        &mut self,
-        ix: IndexPath,
-        _: &mut Window,
-        cx: &mut Context<ListState<Self>>,
-    ) -> Option<Self::Item> {
-        let row = self.shown_row(ix.row)?.clone();
+    fn render_connection(row: &Row, nested: bool, selected: bool, cx: &App) -> ListItem {
         let tokens = *cx.tokens();
         let scope = format!("connection-{}", row.id);
         let state_label = match row.state {
@@ -210,14 +138,15 @@ impl ListDelegate for ConnectionRows {
         if let Some((_, _, state)) = &state_label {
             label = format!("{label}, {state}");
         }
-        let selected = self.selected == Some(ix.row);
-        let item = ListItem::new(ElementId::Name(scope.clone().into()))
+        ListItem::new(ElementId::Name(scope.clone().into()))
             .accessibility_label(label)
             .selected(selected)
             .child(
                 h_flex()
                     .w_full()
                     .gap(scale::SPACE_SM)
+                    // Inside a folder, the connection lines up under the folder's name.
+                    .when(nested, |row| row.pl(scale::SPACE_XL))
                     .child(marker(
                         format!("{scope}-color"),
                         div()
@@ -255,8 +184,51 @@ impl ListDelegate for ConnectionRows {
                             })
                             .child(Icon::new(icon).small().text_color(color))
                     })),
-            );
-        Some(item)
+            )
+    }
+}
+
+/// The element id prefix of a folder's line in the list.
+pub fn folder_scope(folder: &FolderPath) -> String {
+    format!("connection-folder-{}", folder.names().join("/"))
+}
+
+impl ListDelegate for ConnectionRows {
+    type Item = ListItem;
+
+    fn perform_search(
+        &mut self,
+        query: &str,
+        _: &mut Window,
+        cx: &mut Context<ListState<Self>>,
+    ) -> Task<()> {
+        self.tree.set_query(query);
+        cx.notify();
+        Task::ready(())
+    }
+
+    fn items_count(&self, _: usize, _: &App) -> usize {
+        self.tree.entries().len()
+    }
+
+    fn render_item(
+        &mut self,
+        ix: IndexPath,
+        _: &mut Window,
+        cx: &mut Context<ListState<Self>>,
+    ) -> Option<Self::Item> {
+        let selected = self.tree.selected_index() == Some(ix.row);
+        match self.tree.entries().get(ix.row)? {
+            Entry::Folder {
+                folder,
+                count,
+                expanded,
+            } => Some(Self::render_folder(folder, *count, *expanded, selected, cx)),
+            Entry::Connection { row, nested } => {
+                let row = self.tree.rows().get(*row)?;
+                Some(Self::render_connection(row, *nested, selected, cx))
+            }
+        }
     }
 
     fn render_empty(
@@ -264,7 +236,7 @@ impl ListDelegate for ConnectionRows {
         _: &mut Window,
         cx: &mut Context<ListState<Self>>,
     ) -> impl IntoElement {
-        let message = if self.rows.is_empty() {
+        let message = if self.tree.is_empty() {
             t!(cx, "workspace-sidebar-empty")
         } else {
             t!(cx, "connection-list-no-match")
@@ -289,7 +261,7 @@ impl ListDelegate for ConnectionRows {
         _: &mut Window,
         cx: &mut Context<ListState<Self>>,
     ) {
-        self.selected = ix.map(|ix| ix.row);
+        self.tree.select_index(ix.map(|ix| ix.row));
         cx.notify();
     }
 
@@ -301,13 +273,13 @@ impl ListDelegate for ConnectionRows {
     ) {
         // A right click selects the row, so the context menu's commands act on it.
         if let Some(ix) = ix {
-            self.selected = Some(ix.row);
+            self.tree.select_index(Some(ix.row));
             cx.notify();
         }
     }
 }
 
-/// The searchable list of saved connections in the sidebar.
+/// The searchable list of saved connections and their folders in the sidebar.
 pub struct ConnectionList {
     list: Entity<ListState<ConnectionRows>>,
     /// The deletion waiting for confirmation, so a second request doesn't open a second dialog.
@@ -321,8 +293,11 @@ impl ConnectionList {
         let manager = manager(cx);
         let list = cx.new(|cx| ListState::new(ConnectionRows::new(), window, cx).searchable(true));
         let subscriptions = vec![
-            cx.observe_in(&manager, window, |this, manager, window, cx| {
-                this.refresh(&manager, window, cx)
+            cx.observe_in(&manager, window, |this, _, window, cx| {
+                this.refresh(window, cx);
+            }),
+            cx.observe_global_in::<CollapsedFolders>(window, |this, window, cx| {
+                this.refresh(window, cx);
             }),
             cx.subscribe_in(&list, window, |this, _, event: &ListEvent, window, cx| {
                 if let ListEvent::Confirm(_) = event {
@@ -335,17 +310,14 @@ impl ConnectionList {
             confirming_delete: false,
             _subscriptions: subscriptions,
         };
-        this.refresh(&manager, window, cx);
+        this.refresh(window, cx);
         this
     }
 
-    /// Takes over the manager's profiles and connection states, keeping the selection.
-    fn refresh(
-        &mut self,
-        manager: &Entity<ConnectionManager>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    /// Takes over the manager's profiles, folders and connection states and the collapsed
+    /// folders, keeping the selection.
+    fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let manager = manager(cx);
         let manager = manager.read(cx);
         let rows: Vec<Row> = manager
             .profiles()
@@ -353,60 +325,77 @@ impl ConnectionList {
             .map(|saved| Row {
                 id: saved.id.clone(),
                 profile: saved.profile.clone(),
-                state: match manager.state(&saved.id) {
-                    None => RowState::Closed,
-                    Some(SessionState::Connecting) => RowState::Connecting,
-                    Some(SessionState::Open(_)) => RowState::Open,
-                    Some(SessionState::Failed(failure)) if failure.is_canceled() => {
-                        RowState::Closed
-                    }
-                    Some(SessionState::Failed(_) | SessionState::Lost(_)) => RowState::Failed,
-                },
-            })
-            .collect();
-        let environment_names = rows
-            .iter()
-            .map(|row| {
-                row.profile
+                state: row_state(manager, &saved.id),
+                environment_name: saved
+                    .profile
                     .environment
                     .map(|env| environment_name(env, cx).to_string())
-                    .unwrap_or_default()
+                    .unwrap_or_default(),
             })
             .collect();
+        let folders = manager.folders().to_vec();
         let loading = manager.is_loading();
+        let collapsed = folders::collapsed(cx);
         self.list.update(cx, |list, cx| {
             let rows_state = list.delegate_mut();
-            rows_state.set_rows(rows, environment_names);
+            rows_state.tree.set_rows(rows, folders, collapsed);
             rows_state.loading = loading;
-            let selected = rows_state.selected.map(IndexPath::new);
+            let selected = rows_state.tree.selected_index().map(IndexPath::new);
             list.set_selected_index(selected, window, cx);
             cx.notify();
         });
         cx.notify();
     }
 
-    /// The selected connection.
+    fn tree<'a>(&self, cx: &'a App) -> &'a ConnectionTree {
+        &self.list.read(cx).delegate().tree
+    }
+
+    /// The selected connection, when a connection is selected.
     pub fn selected(&self, cx: &App) -> Option<ProfileId> {
-        self.list.read(cx).delegate().selected_id()
+        self.tree(cx).selected_connection()
+    }
+
+    /// What is selected: a folder or a connection.
+    pub fn selection(&self, cx: &App) -> Option<Selection> {
+        self.tree(cx).selection()
     }
 
     /// Selects the connection `id`, if the search shows it.
     pub fn select(&mut self, id: &ProfileId, window: &mut Window, cx: &mut Context<Self>) {
+        self.select_entry(&Selection::Connection(id.clone()), window, cx);
+    }
+
+    /// Selects `selection`, if it is shown.
+    pub fn select_entry(
+        &mut self,
+        selection: &Selection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.list.update(cx, |list, cx| {
-            if let Some(position) = list.delegate().position(id) {
+            if let Some(position) = list.delegate().tree.position(selection) {
                 list.set_selected_index(Some(IndexPath::new(position)), window, cx);
                 list.scroll_to_selected_item(window, cx);
             }
         });
     }
 
-    /// The names of the connections the search shows, in order.
+    /// The folder the folder commands act on: the selected folder, or the folder of the
+    /// selected connection.
+    pub fn current_folder(&self, cx: &App) -> Option<FolderPath> {
+        self.tree(cx).current_folder()
+    }
+
+    /// The names of the connections shown, in order.
     pub fn shown_names(&self, cx: &App) -> Vec<String> {
-        let rows = self.list.read(cx).delegate();
-        rows.shown
-            .iter()
-            .map(|index| rows.rows[*index].profile.name.clone())
-            .collect()
+        self.tree(cx).shown_names()
+    }
+
+    /// The folders and connections shown, in order, in the compact form of
+    /// [`ConnectionTree::outline`].
+    pub fn outline(&self, cx: &App) -> Vec<String> {
+        self.tree(cx).outline()
     }
 
     /// Types `query` into the search field.
@@ -415,7 +404,15 @@ impl ConnectionList {
             .update(cx, |list, cx| list.set_query(query, window, cx));
     }
 
+    /// Opens the selected connection, or collapses or expands the selected folder.
     fn open_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((folder, collapse)) = self.tree(cx).toggle() {
+            folders::set_collapsed(&folder, collapse, cx);
+            // A click on a folder leaves focus in the search field, where the arrows and typing
+            // keep working.
+            self.list.update(cx, |list, cx| list.focus(window, cx));
+            return;
+        }
         let Some(id) = self.selected(cx) else {
             return;
         };
@@ -425,9 +422,40 @@ impl ConnectionList {
             .detach();
     }
 
+    /// The arrows to the right and left: expand and collapse folders, or move between a folder
+    /// and its connections. Anything else is left to the search field.
+    fn arrow(&mut self, right: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let arrow = self.list.update(cx, |list, cx| {
+            let tree = &mut list.delegate_mut().tree;
+            let arrow = if right {
+                tree.move_right()
+            } else {
+                tree.move_left()
+            };
+            if arrow == Arrow::Moved {
+                let selected = list.delegate().tree.selected_index().map(IndexPath::new);
+                list.set_selected_index(selected, window, cx);
+                list.scroll_to_selected_item(window, cx);
+            }
+            arrow
+        });
+        match arrow {
+            Arrow::Expand(folder) => folders::set_collapsed(&folder, false, cx),
+            Arrow::Collapse(folder) => folders::set_collapsed(&folder, true, cx),
+            Arrow::Moved => {}
+            Arrow::Ignored => cx.propagate(),
+        }
+    }
+
     fn edit_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(id) = self.selected(cx) {
-            super::open_editor(Some(id), window, cx);
+        match self.selection(cx) {
+            Some(Selection::Connection(id)) => {
+                super::open_editor(Some(id), window, cx);
+            }
+            Some(Selection::Folder(folder)) => {
+                folder_dialog::open(FolderPurpose::Rename(folder), window, cx);
+            }
+            None => {}
         }
     }
 
@@ -461,9 +489,14 @@ impl ConnectionList {
     }
 
     fn delete_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(id) = self.selected(cx) else {
-            return;
-        };
+        match self.selection(cx) {
+            Some(Selection::Folder(folder)) => self.delete_folder(folder, window, cx),
+            Some(Selection::Connection(id)) => self.delete_connection(id, window, cx),
+            None => {}
+        }
+    }
+
+    fn delete_connection(&mut self, id: ProfileId, window: &mut Window, cx: &mut Context<Self>) {
         let manager = manager(cx);
         let Some(profile) = manager.read(cx).profile(&id).cloned() else {
             return;
@@ -520,6 +553,83 @@ impl ConnectionList {
                 })
         });
     }
+
+    /// Asks for the name of a new folder.
+    fn new_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        folder_dialog::open(FolderPurpose::New { then_move: None }, window, cx);
+    }
+
+    /// Asks for a new name for the selected folder, or the selected connection's folder.
+    fn rename_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(folder) = self.tree(cx).current_folder() {
+            folder_dialog::open(FolderPurpose::Rename(folder), window, cx);
+        }
+    }
+
+    /// Deletes the selected folder, or the selected connection's folder.
+    fn delete_current_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(folder) = self.tree(cx).current_folder() {
+            self.delete_folder(folder, window, cx);
+        }
+    }
+
+    /// Deletes `folder` at once: nothing is lost, its connections move to the top level. Says
+    /// so in a notification.
+    fn delete_folder(&mut self, folder: FolderPath, window: &mut Window, cx: &mut Context<Self>) {
+        let deleting =
+            manager(cx).update(cx, |manager, cx| manager.delete_folder(folder.clone(), cx));
+        cx.spawn_in(window, async move |_, cx| {
+            let result = deleting.await;
+            cx.update(|window, cx| match result {
+                Ok(moved) => {
+                    let message = t!(
+                        cx,
+                        "connection-folder-deleted",
+                        name = folder.name(),
+                        count = moved
+                    );
+                    let note = Notification::new()
+                        .with_type(NotificationType::Info)
+                        .content(move |_, _, _| {
+                            div()
+                                .id("connection-folder-deleted")
+                                .test_support()
+                                .role(Role::Status)
+                                .aria_label(message.clone())
+                                .text_sm()
+                                .child(message.clone())
+                                .into_any_element()
+                        });
+                    window.push_notification(note, cx);
+                }
+                Err(failure) => {
+                    let message = failure.message(cx);
+                    super::editor::notify_error(message, window, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Opens the folder picker for the selected connection.
+    fn move_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(id) = self.selected(cx) {
+            let focus = self.focus_handle(cx);
+            super::folder_picker::open(id, Some(focus), window, cx);
+        }
+    }
+}
+
+/// Whether the connection `id` is shown as open in the list.
+fn row_state(manager: &ConnectionManager, id: &ProfileId) -> RowState {
+    match manager.state(id) {
+        None => RowState::Closed,
+        Some(SessionState::Connecting) => RowState::Connecting,
+        Some(SessionState::Open(_)) => RowState::Open,
+        Some(SessionState::Failed(failure)) if failure.is_canceled() => RowState::Closed,
+        Some(SessionState::Failed(_) | SessionState::Lost(_)) => RowState::Failed,
+    }
 }
 
 impl Focusable for ConnectionList {
@@ -535,10 +645,16 @@ impl Render for ConnectionList {
             .read(cx)
             .load_failure()
             .map(|failure| failure.message(cx));
-        let open = t!(cx, "command-open-connection");
-        let edit = t!(cx, "command-edit-connection");
-        let duplicate = t!(cx, "command-duplicate-connection");
-        let delete = t!(cx, "command-delete-connection");
+        let labels = [
+            t!(cx, "command-open-connection"),
+            t!(cx, "command-edit-connection"),
+            t!(cx, "command-duplicate-connection"),
+            t!(cx, "command-move-to-folder"),
+            t!(cx, "command-delete-connection"),
+            t!(cx, "command-new-folder"),
+            t!(cx, "command-rename-folder"),
+            t!(cx, "command-delete-folder"),
+        ];
         let focus = self.list.focus_handle(cx);
         v_flex()
             .id("connection-list")
@@ -557,6 +673,22 @@ impl Render for ConnectionList {
             .on_action(cx.listener(|this, _: &DeleteConnection, window, cx| {
                 this.delete_selected(window, cx)
             }))
+            .on_action(cx.listener(|this, _: &NewFolder, window, cx| this.new_folder(window, cx)))
+            .on_action(
+                cx.listener(|this, _: &RenameFolder, window, cx| this.rename_folder(window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &DeleteFolder, window, cx| {
+                this.delete_current_folder(window, cx)
+            }))
+            .on_action(
+                cx.listener(|this, _: &MoveToFolder, window, cx| this.move_selected(window, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &ExpandFolder, window, cx| this.arrow(true, window, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &CollapseFolder, window, cx| this.arrow(false, window, cx)),
+            )
             .children(failure.map(|message| {
                 div()
                     .id("connection-list-failure")
@@ -578,96 +710,28 @@ impl Render for ConnectionList {
                         List::new(&self.list).search_placeholder(t!(cx, "connection-list-search")),
                     )
                     .context_menu(move |menu: PopupMenu, _, _| {
+                        let [
+                            open,
+                            edit,
+                            duplicate,
+                            move_to,
+                            delete,
+                            new,
+                            rename,
+                            delete_folder,
+                        ] = labels.clone();
                         menu.action_context(focus.clone())
-                            .menu(open.clone(), Box::new(OpenConnection))
-                            .menu(edit.clone(), Box::new(EditConnection))
-                            .menu(duplicate.clone(), Box::new(DuplicateConnection))
+                            .menu(open, Box::new(OpenConnection))
+                            .menu(edit, Box::new(EditConnection))
+                            .menu(duplicate, Box::new(DuplicateConnection))
+                            .menu(move_to, Box::new(MoveToFolder))
                             .separator()
-                            .menu(delete.clone(), Box::new(DeleteConnection))
+                            .menu(delete, Box::new(DeleteConnection))
+                            .separator()
+                            .menu(new, Box::new(NewFolder))
+                            .menu(rename, Box::new(RenameFolder))
+                            .menu(delete_folder, Box::new(DeleteFolder))
                     }),
             )
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use sextant_core::connection::Environment;
-
-    #[test]
-    fn search_matches_every_word_in_any_field() {
-        let mut profile = ConnectionProfile::new("Shop", "db.example.test");
-        profile.database = "orders".into();
-        profile.user = "app".into();
-        profile.environment = Some(Environment::Production);
-
-        for query in [
-            "",
-            "shop",
-            "SHOP",
-            "example",
-            "orders",
-            "app",
-            "prod",
-            "Produktion",
-        ] {
-            assert!(matches(&profile, "Produktion", query), "{query}");
-        }
-        assert!(matches(&profile, "", "shop orders"));
-        assert!(!matches(&profile, "", "shop staging"));
-        assert!(!matches(&profile, "", "billing"));
-    }
-
-    #[test]
-    fn filtering_keeps_the_selection_when_it_is_still_shown() {
-        let row = |id: &str, name: &str| Row {
-            id: ProfileId::new(id),
-            profile: ConnectionProfile::new(name, "localhost"),
-            state: RowState::Closed,
-        };
-        let mut rows = ConnectionRows::new();
-        rows.rows = vec![row("1", "Alpha"), row("2", "Beta"), row("3", "Alpine")];
-        rows.filter();
-        assert_eq!(rows.shown, [0, 1, 2]);
-        assert_eq!(rows.selected_id(), Some(ProfileId::new("1")));
-
-        rows.selected = Some(2);
-        rows.query = "alp".into();
-        rows.filter();
-        assert_eq!(rows.shown, [0, 2]);
-        assert_eq!(rows.selected_id(), Some(ProfileId::new("3")));
-
-        rows.query = "beta".into();
-        rows.filter();
-        assert_eq!(rows.selected_id(), Some(ProfileId::new("2")));
-
-        rows.query = "gamma".into();
-        rows.filter();
-        assert_eq!(rows.selected_id(), None);
-        assert!(rows.shown_row(0).is_none());
-    }
-
-    #[test]
-    fn new_rows_keep_the_selected_connection_and_select_one_just_added() {
-        let row = |id: &str, name: &str| Row {
-            id: ProfileId::new(id),
-            profile: ConnectionProfile::new(name, "localhost"),
-            state: RowState::Closed,
-        };
-        let mut rows = ConnectionRows::new();
-        rows.set_rows(vec![row("1", "Alpha"), row("2", "Beta")], Vec::new());
-        rows.selected = Some(1);
-
-        // A row before the selected one goes away: the selection stays on Beta.
-        rows.set_rows(vec![row("2", "Beta")], Vec::new());
-        assert_eq!(rows.selected_id(), Some(ProfileId::new("2")));
-
-        // One connection was added: it is selected.
-        rows.set_rows(vec![row("2", "Beta"), row("3", "Gamma")], Vec::new());
-        assert_eq!(rows.selected_id(), Some(ProfileId::new("3")));
-
-        // The selected one was deleted: the first row is selected.
-        rows.set_rows(vec![row("2", "Beta")], Vec::new());
-        assert_eq!(rows.selected_id(), Some(ProfileId::new("2")));
     }
 }

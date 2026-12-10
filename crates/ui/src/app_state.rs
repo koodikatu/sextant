@@ -1,6 +1,7 @@
 //! The state file ([`sextant_store::state`]): what the app remembers between runs that isn't a
-//! setting. It holds the commands recently run from the command palette ([`crate::palette`]) and
-//! whether the product tour was finished or dismissed ([`crate::tour`]).
+//! setting. It holds the commands recently run from the command palette ([`crate::palette`]),
+//! whether the product tour was finished or dismissed ([`crate::tour`]) and which connection
+//! folders are collapsed ([`crate::connections`]).
 //!
 //! [`load`] reads the file off the UI thread at startup and hands each feature its part. Each
 //! feature keeps its part in memory and calls [`save`] when it changes; the whole file is then
@@ -71,10 +72,12 @@ fn restore(loaded: LoadedState, cx: &mut App) {
     }
     let palette_changed = crate::palette::restore(loaded.state.recent_commands(), cx);
     let tour_changed = crate::tour::restore(loaded.state.tour(), cx);
+    let folders_changed =
+        crate::connections::folders::restore(loaded.state.collapsed_folders(), cx);
     let file = cx.default_global::<StateFile>();
     file.read = true;
     file.can_save = loaded.can_save();
-    if palette_changed || tour_changed {
+    if palette_changed || tour_changed || folders_changed {
         save(cx);
     }
     // Views that depend on the state, such as the tour's offer, show what was read.
@@ -86,7 +89,8 @@ fn restore(loaded: LoadedState, cx: &mut App) {
 pub(crate) fn save(cx: &mut App) {
     let header = crate::t!(cx, "state-file-header", app = sextant_core::APP_NAME).to_string();
     let state = AppState::with_recent_commands(crate::palette::recent(cx).iter().copied())
-        .with_tour(crate::tour::status(cx));
+        .with_tour(crate::tour::status(cx))
+        .with_collapsed_folders(crate::connections::folders::collapsed(cx));
     let file = cx.default_global::<StateFile>();
     let Some(path) = file.path.clone().filter(|_| file.read && file.can_save) else {
         return;

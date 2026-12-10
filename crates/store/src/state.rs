@@ -1,32 +1,39 @@
 //! What the app remembers between runs that isn't a setting: the commands recently run from the
-//! command palette, and whether the product tour was finished or dismissed.
+//! command palette, whether the product tour was finished or dismissed, and which connection
+//! folders are collapsed in the sidebar.
 //!
 //! The file lives in the state directory ([`crate::fs::state_dir`]) as [`STATE_FILE`]. The app
 //! owns it and rewrites it as it goes; it isn't meant to be edited by hand:
 //!
 //! ```toml
-//! version = 2
+//! version = 3
 //!
 //! [palette]
 //! recent = ["workspace::ToggleSidebar", "sextant::OpenSettings"]
 //!
 //! [tour]
 //! status = "finished"
+//!
+//! [connections]
+//! collapsed = [["Clients"]]
 //! ```
 //!
-//! Only the names of actions and how the tour ended are stored: never query text, connection
-//! data or anything else.
+//! Only the names of actions, how the tour ended and the paths of collapsed folders are stored:
+//! never query text, connection settings or anything else.
 //!
 //! Version 1 had no `tour` table. A file of that version is upgraded as it is read: its recent
-//! commands are kept, the tour counts as not seen yet, and the next write saves version 2.
+//! commands are kept, the tour counts as not seen yet, and the next write saves the current
+//! version. Version 2 had no `connections` table: every folder of such a file is expanded.
 //!
 //! Nothing in this file is worth stopping or warning the user for. A file that is missing, can't
 //! be read or isn't understood gives an empty state, and the problem is returned for the log.
 //! The next write replaces it, except when it was written by a newer build: then it is kept as it
 //! is, so running an older build doesn't throw away what a newer one remembered.
 
+use std::collections::BTreeSet;
 use std::fmt::{self, Write as _};
 
+use sextant_core::folder::FolderPath;
 use toml::{Table, Value};
 
 pub use crate::settings::FileRead;
@@ -36,7 +43,7 @@ pub const STATE_FILE: &str = "state.toml";
 
 /// The version of the file format this build writes. A file with a newer version is read as an
 /// empty state and never overwritten.
-pub const FORMAT_VERSION: u32 = 2;
+pub const FORMAT_VERSION: u32 = 3;
 
 /// How many recently run commands are remembered.
 pub const RECENT_COMMANDS_LIMIT: usize = 20;
@@ -49,6 +56,10 @@ const RECENT_KEY: &str = "recent";
 const TOUR_TABLE: &str = "tour";
 /// The key of how the tour ended in [`TOUR_TABLE`].
 const TOUR_STATUS_KEY: &str = "status";
+/// The table that holds what the connection list remembers.
+const CONNECTIONS_TABLE: &str = "connections";
+/// The key of the collapsed folders in [`CONNECTIONS_TABLE`].
+const COLLAPSED_KEY: &str = "collapsed";
 
 /// Whether the product tour was seen, and how it ended.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -92,6 +103,7 @@ impl TourStatus {
 pub struct AppState {
     recent_commands: Vec<String>,
     tour: TourStatus,
+    collapsed_folders: BTreeSet<FolderPath>,
 }
 
 impl AppState {
@@ -113,6 +125,7 @@ impl AppState {
         Self {
             recent_commands,
             tour: TourStatus::NotSeen,
+            collapsed_folders: BTreeSet::new(),
         }
     }
 
@@ -121,6 +134,19 @@ impl AppState {
     pub fn with_tour(mut self, tour: TourStatus) -> Self {
         self.tour = tour;
         self
+    }
+
+    /// This state, with `folders` remembered as the collapsed connection folders.
+    #[must_use]
+    pub fn with_collapsed_folders(mut self, folders: impl IntoIterator<Item = FolderPath>) -> Self {
+        self.collapsed_folders = folders.into_iter().collect();
+        self
+    }
+
+    /// The connection folders collapsed in the sidebar. They may name folders that no longer
+    /// exist: the caller ignores those.
+    pub fn collapsed_folders(&self) -> &BTreeSet<FolderPath> {
+        &self.collapsed_folders
     }
 
     /// The names of the actions recently run from the command palette, most recent first, such
@@ -168,6 +194,9 @@ pub enum StateProblem {
     /// `tour.status`, or the `tour` table, isn't what this build writes. The tour counts as not
     /// seen, so it is offered again.
     InvalidTour,
+    /// `connections.collapsed`, or the `connections` table, isn't what this build writes. Every
+    /// folder is shown expanded.
+    InvalidCollapsedFolders,
 }
 
 impl StateProblem {
@@ -195,6 +224,9 @@ impl fmt::Display for StateProblem {
                 f.write_str("the state file's recent commands are not a list of names")
             }
             Self::InvalidTour => f.write_str("the state file's tour status is not one it writes"),
+            Self::InvalidCollapsedFolders => {
+                f.write_str("the state file's collapsed folders are not a list of folder paths")
+            }
         }
     }
 }
@@ -275,7 +307,43 @@ pub fn parse(text: &str) -> LoadedState {
         Some(tour) => loaded.state.tour = tour,
         None => loaded.problems.push(StateProblem::InvalidTour),
     }
+    if version == 2 {
+        // Version 2 had no collapsed folders: every folder is expanded. A table added by hand is
+        // ignored, as version 2 ignored it.
+        loaded.upgraded_from = Some(2);
+        return loaded;
+    }
+    match collapsed_folders(table.get(CONNECTIONS_TABLE)) {
+        Some(folders) => loaded.state.collapsed_folders = folders,
+        None => loaded.problems.push(StateProblem::InvalidCollapsedFolders),
+    }
     loaded
+}
+
+/// The folder paths in the `connections` table: none when it is missing, `None` when it or any
+/// path in it is malformed.
+fn collapsed_folders(connections: Option<&Value>) -> Option<BTreeSet<FolderPath>> {
+    let Some(connections) = connections else {
+        return Some(BTreeSet::new());
+    };
+    let Value::Table(connections) = connections else {
+        return None;
+    };
+    match connections.get(COLLAPSED_KEY) {
+        None => Some(BTreeSet::new()),
+        Some(Value::Array(paths)) => paths
+            .iter()
+            .map(|path| {
+                let names = path
+                    .as_array()?
+                    .iter()
+                    .map(Value::as_str)
+                    .collect::<Option<Vec<_>>>()?;
+                FolderPath::from_names(names).ok()
+            })
+            .collect(),
+        Some(_) => None,
+    }
 }
 
 /// Upgrades what was read from a version 1 file: it had no tour, which counts as not seen, so
@@ -354,6 +422,20 @@ pub fn to_toml(state: &AppState, header: &str) -> String {
             Value::from(status)
         );
     }
+    if !state.collapsed_folders.is_empty() {
+        let _infallible = writeln!(text, "\n[{CONNECTIONS_TABLE}]\n{COLLAPSED_KEY} = [");
+        for folder in &state.collapsed_folders {
+            let path = Value::Array(
+                folder
+                    .names()
+                    .iter()
+                    .map(|name| Value::from(name.as_str()))
+                    .collect(),
+            );
+            let _infallible = writeln!(text, "    {path},");
+        }
+        text.push_str("]\n");
+    }
     text
 }
 
@@ -377,7 +459,7 @@ mod tests {
         let text = to_toml(&state, "Sextant's state.\n\nDon't edit.");
         assert_eq!(
             text,
-            "# Sextant's state.\n#\n# Don't edit.\n\nversion = 2\n\n[palette]\nrecent = [\n    \
+            "# Sextant's state.\n#\n# Don't edit.\n\nversion = 3\n\n[palette]\nrecent = [\n    \
              \"workspace::ToggleSidebar\",\n    \"sextant::Quit\",\n]\n"
         );
         let loaded = parse(&text);
@@ -389,7 +471,7 @@ mod tests {
     #[test]
     fn an_empty_state_writes_an_empty_list() {
         let text = to_toml(&AppState::default(), "");
-        assert_eq!(text, "version = 2\n\n[palette]\nrecent = []\n");
+        assert_eq!(text, "version = 3\n\n[palette]\nrecent = []\n");
         assert_eq!(parse(&text), LoadedState::default());
     }
 
@@ -399,9 +481,13 @@ mod tests {
         assert_eq!(loaded, LoadedState::default());
         assert!(loaded.can_save());
         // A file without a palette table, or without its list, remembers nothing either.
-        assert_eq!(parse("version = 2\n"), LoadedState::default());
-        assert_eq!(parse("version = 2\n[palette]\n"), LoadedState::default());
-        assert_eq!(parse("version = 2\n[tour]\n"), LoadedState::default());
+        assert_eq!(parse("version = 3\n"), LoadedState::default());
+        assert_eq!(parse("version = 3\n[palette]\n"), LoadedState::default());
+        assert_eq!(parse("version = 3\n[tour]\n"), LoadedState::default());
+        assert_eq!(
+            parse("version = 3\n[connections]\n"),
+            LoadedState::default()
+        );
     }
 
     #[test]
@@ -475,9 +561,9 @@ mod tests {
     #[test]
     fn a_file_from_a_newer_build_is_kept() {
         let loaded =
-            parse("version = 3\n[palette]\nrecent = [\"a::B\"]\n[tour]\nstatus = \"finished\"\n");
+            parse("version = 4\n[palette]\nrecent = [\"a::B\"]\n[tour]\nstatus = \"finished\"\n");
         assert_eq!(loaded.state, AppState::default());
-        assert_eq!(loaded.problems, [StateProblem::NewerVersion { found: 3 }]);
+        assert_eq!(loaded.problems, [StateProblem::NewerVersion { found: 4 }]);
         assert!(!loaded.can_save());
         assert!(loaded.problems[0].to_string().contains("kept"));
     }
@@ -504,8 +590,8 @@ mod tests {
     #[test]
     fn unknown_keys_are_ignored() {
         let loaded = parse(
-            "version = 2\nwindow = { width = 3 }\n[palette]\nrecent = [\"a::B\"]\nother = 1\n\
-             [tour]\nstatus = \"dismissed\"\nstep = 4\n",
+            "version = 3\nwindow = { width = 3 }\n[palette]\nrecent = [\"a::B\"]\nother = 1\n\
+             [tour]\nstatus = \"dismissed\"\nstep = 4\n[connections]\nwidth = 2\n",
         );
         assert_eq!(loaded.problems, []);
         assert_eq!(names(&loaded), ["a::B"]);
@@ -555,7 +641,7 @@ mod tests {
             &parse("version = 1\n[palette]\nrecent = [\"a::B\"]\n").state,
             "",
         );
-        assert!(upgraded.starts_with("version = 2\n"), "{upgraded}");
+        assert!(upgraded.starts_with("version = 3\n"), "{upgraded}");
         let reread = parse(&upgraded);
         assert_eq!(reread.upgraded_from, None);
         assert_eq!(names(&reread), ["a::B"]);
@@ -564,9 +650,9 @@ mod tests {
     #[test]
     fn a_malformed_tour_is_offered_again_and_the_rest_is_kept() {
         for text in [
-            "version = 2\ntour = \"finished\"\n[palette]\nrecent = [\"a::B\"]\n",
-            "version = 2\n[palette]\nrecent = [\"a::B\"]\n[tour]\nstatus = true\n",
-            "version = 2\n[palette]\nrecent = [\"a::B\"]\n[tour]\nstatus = \"skipped\"\n",
+            "version = 3\ntour = \"finished\"\n[palette]\nrecent = [\"a::B\"]\n",
+            "version = 3\n[palette]\nrecent = [\"a::B\"]\n[tour]\nstatus = true\n",
+            "version = 3\n[palette]\nrecent = [\"a::B\"]\n[tour]\nstatus = \"skipped\"\n",
         ] {
             let loaded = parse(text);
             assert_eq!(loaded.problems, [StateProblem::InvalidTour], "{text:?}");
@@ -598,8 +684,75 @@ mod tests {
         assert_eq!(names(&loaded), ["a::B", "a::C"]);
     }
 
+    fn folder(name: &str) -> FolderPath {
+        FolderPath::new(name).unwrap()
+    }
+
+    #[test]
+    fn collapsed_folders_round_trip_through_the_file() {
+        let state = AppState::with_recent_commands(["a::B"]).with_collapsed_folders([
+            folder("Zeta"),
+            folder("Quotes \"and\" 'more'"),
+            folder("数据库"),
+        ]);
+        let text = to_toml(&state, "");
+        assert_eq!(
+            text,
+            "version = 3\n\n[palette]\nrecent = [\n    \"a::B\",\n]\n\n[connections]\n\
+             collapsed = [\n    [\"\"\"Quotes \"and\" 'more'\"\"\"],\n    [\"Zeta\"],\n    [\"数据库\"],\n]\n"
+        );
+        let loaded = parse(&text);
+        assert_eq!(loaded.problems, []);
+        assert_eq!(loaded.state, state);
+        let names: Vec<&str> = loaded
+            .state
+            .collapsed_folders()
+            .iter()
+            .map(FolderPath::name)
+            .collect();
+        assert_eq!(names, ["Quotes \"and\" 'more'", "Zeta", "数据库"]);
+    }
+
+    #[test]
+    fn a_version_2_file_is_upgraded_with_every_folder_expanded() {
+        let loaded = parse(
+            "version = 2\n[palette]\nrecent = [\"a::B\"]\n[tour]\nstatus = \"finished\"\n\
+             [connections]\ncollapsed = [[\"Shop\"]]\n",
+        );
+        assert_eq!(loaded.problems, []);
+        assert_eq!(loaded.upgraded_from, Some(2));
+        assert_eq!(names(&loaded), ["a::B"]);
+        assert_eq!(loaded.state.tour(), TourStatus::Finished);
+        assert!(loaded.state.collapsed_folders().is_empty());
+        assert!(loaded.can_save());
+    }
+
+    #[test]
+    fn malformed_collapsed_folders_are_forgotten_and_the_rest_is_kept() {
+        for text in [
+            "version = 3\nconnections = 1\n",
+            "version = 3\n[connections]\ncollapsed = \"Shop\"\n",
+            "version = 3\n[connections]\ncollapsed = [\"Shop\"]\n",
+            "version = 3\n[connections]\ncollapsed = [[1]]\n",
+            "version = 3\n[connections]\ncollapsed = [[\"\"]]\n",
+            "version = 3\n[connections]\ncollapsed = [[\"a\", \"b\"]]\n",
+        ] {
+            let text = format!("{text}[palette]\nrecent = [\"a::B\"]\n");
+            let loaded = parse(&text);
+            assert_eq!(
+                loaded.problems,
+                [StateProblem::InvalidCollapsedFolders],
+                "{text:?}"
+            );
+            assert!(loaded.state.collapsed_folders().is_empty(), "{text:?}");
+            assert_eq!(names(&loaded), ["a::B"], "{text:?}");
+            assert!(loaded.can_save());
+            assert!(!loaded.problems[0].to_string().is_empty());
+        }
+    }
+
     proptest! {
-        /// Whatever names and tour status are remembered, the file gives them back.
+        /// Whatever names, tour status and folders are remembered, the file gives them back.
         #[test]
         fn written_state_reads_back(
             names in proptest::collection::vec("\\PC{1,40}", 0..30),
@@ -608,8 +761,13 @@ mod tests {
                 Just(TourStatus::Finished),
                 Just(TourStatus::Dismissed),
             ],
+            folders in proptest::collection::vec("\\PC{1,20}", 0..5),
         ) {
-            let state = AppState::with_recent_commands(names).with_tour(tour);
+            let folders: Vec<FolderPath> =
+                folders.iter().filter_map(|name| FolderPath::new(name).ok()).collect();
+            let state = AppState::with_recent_commands(names)
+                .with_tour(tour)
+                .with_collapsed_folders(folders);
             let loaded = parse(&to_toml(&state, "header\nsecond line"));
             prop_assert_eq!(loaded.problems, vec![]);
             prop_assert_eq!(loaded.state, state);

@@ -1169,3 +1169,5 @@ fn reconnect_is_a_workspace_command_with_a_shortcut(cx: &mut TestAppContext) {
         );
     });
 }
+
+mod folders;

@@ -5,6 +5,9 @@
 //! the profile's [`ProfileId`]. When there is no keychain, passwords are kept in memory until the
 //! app quits, and nothing else is written.
 //!
+//! The file also holds the folders that group connections in the sidebar. A folder exists as long
+//! as the user keeps it, with or without connections; a profile names the folder it is in.
+//!
 //! All methods do blocking I/O (files, and D-Bus or Keychain Services calls). Call them off the
 //! UI thread.
 
@@ -16,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use sextant_core::connection::{
     ConnectionProfile, Environment, ProfileColor, ProfileError, ProfileId, SslMode, TlsSettings,
 };
+use sextant_core::folder::FolderPath;
 use sextant_core::secret::Secret;
 
 use crate::fs::{read_optional, write_atomic};
@@ -26,7 +30,10 @@ pub const PROFILES_FILE: &str = "connections.toml";
 
 /// The version of the profile file format this build writes. Files with a newer version are
 /// refused rather than overwritten, so an older build never destroys a newer one's profiles.
-pub const FORMAT_VERSION: u32 = 1;
+///
+/// Version 2 added folders. A version 1 file loads with every connection at the top level, and
+/// the next write saves version 2.
+pub const FORMAT_VERSION: u32 = 2;
 
 /// The comment at the top of every profile file.
 const FILE_HEADER: &str = "\
@@ -101,6 +108,12 @@ pub enum StoreError {
     /// No profile has this id.
     #[error("no connection has the id {0}")]
     NotFound(ProfileId),
+    /// No folder has this path.
+    #[error("there is no folder named {0}")]
+    FolderNotFound(FolderPath),
+    /// Another folder already has this name, ignoring case.
+    #[error("a folder named {0} already exists")]
+    FolderExists(FolderPath),
     /// The keychain failed for a reason other than being unavailable.
     #[error(transparent)]
     Keychain(#[from] KeychainError),
@@ -111,6 +124,8 @@ pub struct ProfileStore<K> {
     path: PathBuf,
     keychain: K,
     profiles: Vec<SavedProfile>,
+    /// Every folder, sorted by name, without duplicates.
+    folders: Vec<FolderPath>,
     /// Passwords kept for this run of the app only.
     session: HashMap<ProfileId, Secret>,
 }
@@ -126,14 +141,15 @@ impl<K: Keychain> ProfileStore<K> {
             path: path.clone(),
             source,
         })?;
-        let profiles = match text {
+        let (profiles, folders) = match text {
             Some(text) => parse(&path, &text)?,
-            None => Vec::new(),
+            None => (Vec::new(), Vec::new()),
         };
         Ok(Self {
             path,
             keychain,
             profiles,
+            folders,
             session: HashMap::new(),
         })
     }
@@ -153,6 +169,97 @@ impl<K: Keychain> ProfileStore<K> {
         self.position(id).ok().map(|i| &self.profiles[i].profile)
     }
 
+    /// Every folder, sorted by name: those with connections and those without.
+    pub fn folders(&self) -> &[FolderPath] {
+        &self.folders
+    }
+
+    /// Creates the folder `folder`, empty.
+    ///
+    /// Fails with [`StoreError::FolderExists`] when a folder has the same name, ignoring case.
+    pub fn create_folder(&mut self, folder: FolderPath) -> Result<(), StoreError> {
+        if let Some(existing) = self.folders.iter().find(|f| f.same_name(&folder)) {
+            return Err(StoreError::FolderExists(existing.clone()));
+        }
+        let mut folders = self.folders.clone();
+        insert_folder(&mut folders, folder);
+        self.write(&self.profiles, &folders)?;
+        self.folders = folders;
+        tracing::debug!("folder created");
+        Ok(())
+    }
+
+    /// Renames the folder `from` to `to`, and moves its connections along.
+    ///
+    /// A change of case only is allowed. Fails with [`StoreError::FolderExists`] when another
+    /// folder has the name `to`, ignoring case.
+    pub fn rename_folder(&mut self, from: &FolderPath, to: FolderPath) -> Result<(), StoreError> {
+        self.folder_position(from)?;
+        if let Some(existing) = self.folders.iter().find(|f| *f != from && f.same_name(&to)) {
+            return Err(StoreError::FolderExists(existing.clone()));
+        }
+        if *from == to {
+            return Ok(());
+        }
+        let mut folders: Vec<FolderPath> = self
+            .folders
+            .iter()
+            .filter(|f| *f != from)
+            .cloned()
+            .collect();
+        insert_folder(&mut folders, to.clone());
+        let mut profiles = self.profiles.clone();
+        for saved in &mut profiles {
+            if saved.profile.folder.as_ref() == Some(from) {
+                saved.profile.folder = Some(to.clone());
+            }
+        }
+        self.write(&profiles, &folders)?;
+        self.profiles = profiles;
+        self.folders = folders;
+        tracing::debug!("folder renamed");
+        Ok(())
+    }
+
+    /// Deletes the folder `folder`. Its connections are kept: they move to the top level.
+    /// Returns how many moved.
+    pub fn delete_folder(&mut self, folder: &FolderPath) -> Result<usize, StoreError> {
+        let index = self.folder_position(folder)?;
+        let mut folders = self.folders.clone();
+        folders.remove(index);
+        let mut profiles = self.profiles.clone();
+        let mut moved = 0;
+        for saved in &mut profiles {
+            if saved.profile.folder.as_ref() == Some(folder) {
+                saved.profile.folder = None;
+                moved += 1;
+            }
+        }
+        self.write(&profiles, &folders)?;
+        self.profiles = profiles;
+        self.folders = folders;
+        tracing::debug!(moved, "folder deleted");
+        Ok(moved)
+    }
+
+    /// Moves the profile `id` into `folder`, or to the top level with `None`. A folder that
+    /// doesn't exist yet is created.
+    pub fn move_to_folder(
+        &mut self,
+        id: &ProfileId,
+        folder: Option<FolderPath>,
+    ) -> Result<(), StoreError> {
+        let index = self.position(id)?;
+        let mut profiles = self.profiles.clone();
+        profiles[index].profile.folder = folder;
+        let folders = self.folders_with(&profiles[index].profile);
+        self.write(&profiles, &folders)?;
+        self.profiles = profiles;
+        self.folders = folders;
+        tracing::debug!(%id, "connection moved");
+        Ok(())
+    }
+
     /// Saves a new profile and, if given, its password. Returns the new profile's id and where
     /// the password went.
     ///
@@ -170,12 +277,13 @@ impl<K: Keychain> ProfileStore<K> {
             Some(password) => Some(self.store_password(&id, &profile, password)?),
             None => None,
         };
+        let folders = self.folders_with(&profile);
         let mut profiles = self.profiles.clone();
         profiles.push(SavedProfile {
             id: id.clone(),
             profile,
         });
-        if let Err(err) = self.write(&profiles) {
+        if let Err(err) = self.write(&profiles, &folders) {
             // Undo the password, so no keychain entry outlives its missing profile. The write
             // error is the one to report; a failure to undo only leaves an unused entry.
             self.session.remove(&id);
@@ -185,6 +293,7 @@ impl<K: Keychain> ProfileStore<K> {
             return Err(err);
         }
         self.profiles = profiles;
+        self.folders = folders;
         tracing::debug!(%id, ?storage, "connection profile created");
         Ok((id, storage))
     }
@@ -201,10 +310,12 @@ impl<K: Keychain> ProfileStore<K> {
     ) -> Result<Option<PasswordStorage>, StoreError> {
         profile.validate()?;
         let index = self.position(id)?;
+        let folders = self.folders_with(&profile);
         let mut profiles = self.profiles.clone();
         profiles[index].profile = profile.clone();
-        self.write(&profiles)?;
+        self.write(&profiles, &folders)?;
         self.profiles = profiles;
+        self.folders = folders;
 
         let storage = match password {
             PasswordChange::Keep => None,
@@ -232,7 +343,7 @@ impl<K: Keychain> ProfileStore<K> {
         self.session.remove(id);
         let mut profiles = self.profiles.clone();
         profiles.remove(index);
-        self.write(&profiles)?;
+        self.write(&profiles, &self.folders)?;
         self.profiles = profiles;
         tracing::debug!(%id, "connection profile deleted");
         Ok(())
@@ -268,6 +379,22 @@ impl<K: Keychain> ProfileStore<K> {
         self.position(id)?;
         self.session.insert(id.clone(), password);
         Ok(())
+    }
+
+    fn folder_position(&self, folder: &FolderPath) -> Result<usize, StoreError> {
+        self.folders
+            .iter()
+            .position(|f| f == folder)
+            .ok_or_else(|| StoreError::FolderNotFound(folder.clone()))
+    }
+
+    /// The folders, with `profile`'s folder added if it is new.
+    fn folders_with(&self, profile: &ConnectionProfile) -> Vec<FolderPath> {
+        let mut folders = self.folders.clone();
+        if let Some(folder) = &profile.folder {
+            insert_folder(&mut folders, folder.clone());
+        }
+        folders
     }
 
     fn position(&self, id: &ProfileId) -> Result<usize, StoreError> {
@@ -314,8 +441,8 @@ impl<K: Keychain> ProfileStore<K> {
         }
     }
 
-    fn write(&self, profiles: &[SavedProfile]) -> Result<(), StoreError> {
-        let text = serialize(profiles).map_err(|err| StoreError::Invalid {
+    fn write(&self, profiles: &[SavedProfile], folders: &[FolderPath]) -> Result<(), StoreError> {
+        let text = serialize(profiles, folders).map_err(|err| StoreError::Invalid {
             path: self.path.clone(),
             reason: err.to_string(),
         })?;
@@ -326,19 +453,36 @@ impl<K: Keychain> ProfileStore<K> {
     }
 }
 
+/// Adds `folder` to the sorted `folders`, unless it is there already.
+fn insert_folder(folders: &mut Vec<FolderPath>, folder: FolderPath) {
+    if let Err(index) = folders.binary_search(&folder) {
+        folders.insert(index, folder);
+    }
+}
+
 /// The profile file, as written to disk. Separate from the domain types so that the file format
 /// only changes on purpose, with a new [`FORMAT_VERSION`].
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct FileV1 {
+struct FileV2 {
     version: u32,
+    /// Every folder, also those without connections. Added in version 2.
+    #[serde(default, rename = "folder", skip_serializing_if = "Vec::is_empty")]
+    folders: Vec<FolderV2>,
     #[serde(default, rename = "connection", skip_serializing_if = "Vec::is_empty")]
-    connections: Vec<RecordV1>,
+    connections: Vec<RecordV2>,
+}
+
+/// A folder: its path from the top level, one name per level.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FolderV2 {
+    path: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RecordV1 {
+struct RecordV2 {
     id: String,
     name: String,
     host: String,
@@ -361,6 +505,9 @@ struct RecordV1 {
     history: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     color: Option<String>,
+    /// The path of the folder the connection is in; absent at the top level. Added in version 2.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    folder: Option<Vec<String>>,
     #[serde(default)]
     tls: TlsV1,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -408,7 +555,7 @@ fn default_sslmode() -> String {
     SslMode::default().as_str().to_owned()
 }
 
-impl From<&SavedProfile> for RecordV1 {
+impl From<&SavedProfile> for RecordV2 {
     fn from(saved: &SavedProfile) -> Self {
         let p = &saved.profile;
         Self {
@@ -424,6 +571,7 @@ impl From<&SavedProfile> for RecordV1 {
             protected: p.protected,
             history: p.keep_history,
             color: p.color.map(|color| color.key().to_owned()),
+            folder: p.folder.as_ref().map(|folder| folder.names().to_vec()),
             tls: TlsV1 {
                 sslmode: p.tls.mode.as_str().to_owned(),
                 root_cert: p.tls.root_cert.clone(),
@@ -436,10 +584,10 @@ impl From<&SavedProfile> for RecordV1 {
     }
 }
 
-impl TryFrom<RecordV1> for SavedProfile {
+impl TryFrom<RecordV2> for SavedProfile {
     type Error = String;
 
-    fn try_from(record: RecordV1) -> Result<Self, Self::Error> {
+    fn try_from(record: RecordV2) -> Result<Self, Self::Error> {
         let environment = record
             .environment
             .map(|key| Environment::from_key(&key).ok_or(format!("unknown environment `{key}`")))
@@ -447,6 +595,10 @@ impl TryFrom<RecordV1> for SavedProfile {
         let color = record
             .color
             .map(|key| ProfileColor::from_key(&key).ok_or(format!("unknown color `{key}`")))
+            .transpose()?;
+        let folder = record
+            .folder
+            .map(|path| FolderPath::from_names(path).map_err(|err| err.to_string()))
             .transpose()?;
         let mode = record
             .tls
@@ -472,6 +624,7 @@ impl TryFrom<RecordV1> for SavedProfile {
             protected: record.protected,
             keep_history: record.history,
             color,
+            folder,
             options: record.options,
         };
         profile.validate().map_err(|err| err.to_string())?;
@@ -485,8 +638,8 @@ impl TryFrom<RecordV1> for SavedProfile {
     }
 }
 
-/// Reads a profile file, upgrading older formats.
-fn parse(path: &Path, text: &str) -> Result<Vec<SavedProfile>, StoreError> {
+/// Reads a profile file, upgrading older formats. Returns the profiles and the folders, sorted.
+fn parse(path: &Path, text: &str) -> Result<(Vec<SavedProfile>, Vec<FolderPath>), StoreError> {
     let invalid = |reason: String| StoreError::Invalid {
         path: path.to_owned(),
         reason,
@@ -506,11 +659,27 @@ fn parse(path: &Path, text: &str) -> Result<Vec<SavedProfile>, StoreError> {
     if version < 1 {
         return Err(invalid(format!("unknown format version {version}")));
     }
-    // Version 1 is the first format. Migrations from older versions go here, each one turning
-    // `table` into the next version.
-    let file: FileV1 = table
+    // Each migration turns `table` into the next version.
+    if version == 1 {
+        upgrade_from_v1(&table).map_err(invalid)?;
+    }
+    let file: FileV2 = table
         .try_into()
         .map_err(|err: toml::de::Error| invalid(err.to_string()))?;
+
+    let mut folders: Vec<FolderPath> = Vec::with_capacity(file.folders.len());
+    for (index, record) in file.folders.into_iter().enumerate() {
+        let folder = FolderPath::from_names(record.path)
+            .map_err(|err| invalid(format!("folder {}: {err}", index + 1)))?;
+        if folders.contains(&folder) {
+            return Err(invalid(format!(
+                "folder {}: the folder {folder} is listed twice",
+                index + 1
+            )));
+        }
+        folders.push(folder);
+    }
+    folders.sort();
 
     let mut profiles: Vec<SavedProfile> = Vec::with_capacity(file.connections.len());
     for (index, record) in file.connections.into_iter().enumerate() {
@@ -523,16 +692,47 @@ fn parse(path: &Path, text: &str) -> Result<Vec<SavedProfile>, StoreError> {
                 saved.id
             )));
         }
+        if let Some(folder) = &saved.profile.folder {
+            insert_folder(&mut folders, folder.clone());
+        }
         profiles.push(saved);
     }
-    Ok(profiles)
+    Ok((profiles, folders))
 }
 
-/// Writes profiles in the current file format.
-fn serialize(profiles: &[SavedProfile]) -> Result<String, toml::ser::Error> {
-    let file = FileV1 {
+/// Checks that a version 1 file holds nothing that came with version 2, so that a file mixing
+/// the two is refused as any file with unknown keys is. Its connections have no folder: they all
+/// load at the top level, with no other change.
+fn upgrade_from_v1(table: &toml::Table) -> Result<(), String> {
+    let unknown = || String::from("unknown field `folder` in format version 1");
+    if table.contains_key("folder") {
+        return Err(unknown());
+    }
+    let has_folder = |record: &toml::Value| {
+        record
+            .as_table()
+            .is_some_and(|record| record.contains_key("folder"))
+    };
+    match table.get("connection") {
+        Some(toml::Value::Array(records)) if records.iter().any(has_folder) => Err(unknown()),
+        _ => Ok(()),
+    }
+}
+
+/// Writes profiles and folders in the current file format.
+fn serialize(
+    profiles: &[SavedProfile],
+    folders: &[FolderPath],
+) -> Result<String, toml::ser::Error> {
+    let file = FileV2 {
         version: FORMAT_VERSION,
-        connections: profiles.iter().map(RecordV1::from).collect(),
+        folders: folders
+            .iter()
+            .map(|folder| FolderV2 {
+                path: folder.names().to_vec(),
+            })
+            .collect(),
+        connections: profiles.iter().map(RecordV2::from).collect(),
     };
     Ok(format!("{FILE_HEADER}\n{}", toml::to_string_pretty(&file)?))
 }

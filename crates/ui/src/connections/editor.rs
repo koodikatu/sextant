@@ -21,6 +21,7 @@ use gpui_kit::{
     Subscription, Task, TestSupportExt as _, Window, div, prelude::*,
 };
 use sextant_core::connection::{ConnectionProfile, Environment, ProfileColor, ProfileId, SslMode};
+use sextant_core::folder::FolderPath;
 use sextant_core::secret::Secret;
 use sextant_pg::{CancelHandle, ConnectError, ConnectParams, Encryption, Verification};
 use sextant_store::import::ImportError;
@@ -492,6 +493,7 @@ impl Focusable for ConnectionEditor {
 fn placeholder(field: Field, cx: &App) -> SharedString {
     match field {
         Field::Name => t!(cx, "connection-field-name-placeholder"),
+        Field::Folder => t!(cx, "connection-field-folder-placeholder"),
         Field::Host => t!(cx, "connection-field-host-placeholder"),
         Field::Port => SharedString::from(sextant_core::connection::DEFAULT_PORT.to_string()),
         Field::Database => t!(cx, "connection-field-database-placeholder"),
@@ -508,6 +510,7 @@ fn placeholder(field: Field, cx: &App) -> SharedString {
 fn label(field: Field, cx: &App) -> SharedString {
     match field {
         Field::Name => t!(cx, "connection-field-name"),
+        Field::Folder => t!(cx, "connection-field-folder"),
         Field::Host => t!(cx, "connection-field-host"),
         Field::Port => t!(cx, "connection-field-port"),
         Field::Database => t!(cx, "connection-field-database"),
@@ -525,6 +528,7 @@ fn label(field: Field, cx: &App) -> SharedString {
 pub fn field_id(field: Field) -> &'static str {
     match field {
         Field::Name => "connection-field-name",
+        Field::Folder => "connection-field-folder",
         Field::Host => "connection-field-host",
         Field::Port => "connection-field-port",
         Field::Database => "connection-field-database",
@@ -554,6 +558,7 @@ fn problem_message(error: &FieldError, cx: &App) -> SharedString {
         FieldError::FieldOption(key) => {
             t!(cx, "connection-problem-field-option", option = key.as_str())
         }
+        FieldError::InvalidFolder => t!(cx, "connection-folder-name-invalid"),
     }
 }
 
@@ -903,7 +908,8 @@ impl Render for ConnectionEditor {
 
         let main = Form::new()
             .columns(2)
-            .children(self.render_input(Field::Name, cx).map(|f| f.col_span(2)))
+            .children(self.render_input(Field::Name, cx))
+            .children(self.render_input(Field::Folder, cx))
             .children(self.render_input(Field::Host, cx))
             .children(self.render_input(Field::Port, cx))
             .children(self.render_input(Field::Database, cx))
@@ -1101,6 +1107,25 @@ pub fn open_editor(
         Some(id) => ConnectionForm::edit(manager(cx).read(cx).profile(id)?),
         None => ConnectionForm::new(),
     };
+    Some(open_form(id, form, window, cx))
+}
+
+/// Opens the form for a new connection over `window`, starting in `folder`, such as the folder
+/// selected in the connection list.
+pub fn open_new_editor(
+    folder: Option<&FolderPath>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Entity<ConnectionEditor> {
+    open_form(None, ConnectionForm::new().in_folder(folder), window, cx)
+}
+
+fn open_form(
+    id: Option<ProfileId>,
+    form: ConnectionForm,
+    window: &mut Window,
+    cx: &mut App,
+) -> Entity<ConnectionEditor> {
     let title = match &id {
         Some(_) => t!(cx, "connection-edit-title"),
         None => t!(cx, "connection-new-title"),
@@ -1125,5 +1150,5 @@ pub fn open_editor(
                 false
             })
     });
-    Some(editor)
+    editor
 }
