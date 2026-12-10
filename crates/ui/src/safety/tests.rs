@@ -62,6 +62,59 @@ fn only_protected_connections_ask_and_only_for_destructive_statements(cx: &mut T
     });
 }
 
+/// A staging connection the user marked protected.
+fn protected_staging() -> ConnectionProfile {
+    let mut profile = profile(Some(Environment::Staging), false);
+    profile.protected = Some(true);
+    profile
+}
+
+#[gpui_kit::test]
+fn the_protected_mark_decides_and_overrides_the_environment(cx: &mut TestAppContext) {
+    cx.update(crate::init);
+    cx.update(|cx| {
+        for sql in [
+            "DROP TABLE public.orders",
+            "TRUNCATE audit",
+            "UPDATE users SET active = false",
+            "DELETE FROM sessions",
+        ] {
+            let script = Script::new(sql);
+            let Verdict::Confirm(found) = check(&protected_staging(), &script, cx) else {
+                panic!("a staging connection marked protected asks before {sql}")
+            };
+            assert_eq!(found.len(), 1, "{sql}");
+        }
+        let safe = Script::new("DELETE FROM sessions WHERE expires < now()");
+        assert_eq!(check(&protected_staging(), &safe, cx), Verdict::Run);
+
+        // Any connection can be marked, even one without an environment.
+        let mut untagged = profile(None, false);
+        untagged.protected = Some(true);
+        assert!(matches!(
+            check(&untagged, &Script::new("TRUNCATE audit"), cx),
+            Verdict::Confirm(_)
+        ));
+
+        // Production with the mark turned off runs without asking.
+        let mut unprotected = prod();
+        unprotected.protected = Some(false);
+        assert_eq!(
+            check(&unprotected, &Script::new(DESTRUCTIVE), cx),
+            Verdict::Run
+        );
+
+        // The setting still turns every confirmation off.
+        settings::update(cx, |settings| {
+            settings.confirm_destructive_statements = false
+        });
+        assert_eq!(
+            check(&protected_staging(), &Script::new("TRUNCATE audit"), cx),
+            Verdict::Run
+        );
+    });
+}
+
 #[gpui_kit::test]
 fn the_setting_turns_the_confirmation_off_and_on_at_once(cx: &mut TestAppContext) {
     cx.update(crate::init);
@@ -201,6 +254,13 @@ async fn the_guard_runs_safe_statements_and_asks_before_destructive_ones(cx: &mu
     // Confirming runs them.
     let ran = app.guard(cx, &prod(), "DELETE FROM sessions");
     assert_eq!(app.label(cx, "ok").as_deref(), Some("Run them"));
+    app.click(cx, "ok");
+    assert!(ran.get());
+
+    // A staging connection marked protected asks the same way.
+    let ran = app.guard(cx, &protected_staging(), "TRUNCATE audit");
+    assert!(app.shows(cx, "ok"), "the confirmation is open");
+    assert!(!ran.get());
     app.click(cx, "ok");
     assert!(ran.get());
 

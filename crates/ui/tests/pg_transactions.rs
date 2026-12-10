@@ -565,6 +565,69 @@ async fn destructive_statements_on_production_run_only_once_confirmed(cx: &mut T
 }
 
 #[gpui_kit::test]
+async fn the_protected_mark_decides_which_connections_ask(cx: &mut TestAppContext) {
+    let db = Database::create();
+    let app = Harness::open(cx).await;
+    let mut staging = db.profile("Billing copy");
+    staging.environment = Some(Environment::Staging);
+    staging.protected = Some(true);
+    let (id, connection) = app.connect(cx, &db, staging.clone()).await;
+    app.run(
+        cx,
+        &id,
+        &connection,
+        "CREATE TABLE invoices (id int); INSERT INTO invoices VALUES (1), (2), (3)",
+    )
+    .await;
+
+    let guarded = |cx: &mut TestAppContext, profile: &ConnectionProfile, sql: &str| {
+        let started: Rc<RefCell<Option<Execution>>> = Rc::default();
+        let slot = started.clone();
+        let session = connection.user().clone();
+        let script = Script::new(sql);
+        let run = script.clone();
+        app.window(cx, |window, cx| {
+            safety::guard(profile, &script, window, cx, move |_, _| {
+                *slot.borrow_mut() = Some(session.execute(run));
+            })
+        });
+        app.render(cx);
+        started
+    };
+
+    // The staging connection marked protected asks; declining leaves the rows alone.
+    let started = guarded(cx, &staging, "UPDATE invoices SET id = 0");
+    assert!(app.shows(cx, "ok"), "the confirmation is open");
+    app.press(cx, "escape");
+    assert!(started.borrow().is_none());
+    assert_eq!(db.committed_rows("invoices"), 3);
+
+    // Confirming runs it.
+    let started = guarded(
+        cx,
+        &staging,
+        "DELETE FROM invoices WHERE id = 1; DELETE FROM invoices",
+    );
+    app.click(cx, "ok");
+    let execution = started.borrow_mut().take().unwrap();
+    assert_eq!(finish(execution).await, None);
+    assert_eq!(db.committed_rows("invoices"), 0);
+
+    // Production with the mark turned off runs without asking.
+    let mut production = staging.clone();
+    production.environment = Some(Environment::Production);
+    production.protected = Some(false);
+    app.run(cx, &id, &connection, "INSERT INTO invoices VALUES (4), (5)")
+        .await;
+    assert_eq!(db.committed_rows("invoices"), 2);
+    let started = guarded(cx, &production, "TRUNCATE invoices");
+    assert!(!app.shows(cx, "ok"));
+    let execution = started.borrow_mut().take().unwrap();
+    assert_eq!(finish(execution).await, None);
+    assert_eq!(db.committed_rows("invoices"), 0);
+}
+
+#[gpui_kit::test]
 async fn read_only_connections_are_enforced_by_the_server(cx: &mut TestAppContext) {
     let db = Database::create();
     let app = Harness::open(cx).await;

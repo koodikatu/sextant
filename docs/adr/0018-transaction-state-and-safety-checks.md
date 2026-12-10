@@ -63,7 +63,10 @@ an error can end a statement at any point.
   statement affects, so the confirmation can say so. A corpus of tricky cases, with snapshot
   and property tests, keeps it honest.
 - **A connection is protected when its environment is production.** The confirmation follows
-  the `safety.confirm_destructive_statements` setting, read at each check.
+  the `safety.confirm_destructive_statements` setting, read at each check. (Amended in #89:
+  each connection has an optional protected mark. Unset, it follows the environment as
+  described here; set, it decides, so any connection can be protected and production can be
+  left unprotected on purpose.)
 
 ## Consequences
 
