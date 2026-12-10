@@ -36,6 +36,9 @@ Planned for the release after v0.1:
 - **AI assistants over MCP** (#41): the assistant the user already works with creates, changes
   and deletes SQL scripts in Sextant through the Model Context Protocol, for the user to review
   and run. Off by default; Sextant never runs SQL for an assistant (ADR 0024).
+- **Product tour** (#165): a short, skippable tour for first-time users that points at the real
+  workspace areas and their shortcuts. Offered once from the empty state, never blocks the
+  window, and can be replayed from the command palette.
 
 ## Later
 
