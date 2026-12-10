@@ -6,17 +6,16 @@
 //! [`TransactionStatus`]. Nothing here guesses it from SQL.
 
 use gpui_kit::component::WindowExt as _;
-use gpui_kit::component::button::ButtonVariant;
 use gpui_kit::component::notification::{Notification, NotificationType};
-use gpui_kit::{App, SharedString, Window, actions};
+use gpui_kit::{App, PromptButton, PromptLevel, SharedString, Window, actions};
 use sextant_core::connection::ProfileId;
 use sextant_core::transaction::TransactionState;
 use sextant_pg::QueryError;
 
 use crate::commands::{self, CommandSpec};
 use crate::connections::{ConnectionManager, Ending, TransactionStatus, manager};
-use crate::t;
 use crate::workspace::KEY_CONTEXT;
+use crate::{prompts, t};
 
 actions!(
     transactions,
@@ -164,6 +163,9 @@ pub enum Closing {
 /// warning says what happens to the transaction, and confirming rolls it back before `then`
 /// runs. To keep the changes, the user cancels and commits first.
 ///
+/// The warning is a question like any other ([`prompts::ask`]): it waits for a question already
+/// open, and while it is open, quitting and closing the window ask nothing new.
+///
 /// As `then` may run before this returns, don't call this while updating an entity that
 /// `then` updates.
 pub fn confirm_closing(
@@ -213,28 +215,28 @@ pub fn confirm_closing(
             t!(cx, "transaction-quit-confirm"),
         ),
     };
-    let cancel = t!(cx, "connection-cancel");
+    // Rolling back loses the changes: a destructive answer, and Cancel is the one focused.
+    let answers = [
+        PromptButton::new(ok),
+        PromptButton::cancel(t!(cx, "connection-cancel")),
+    ];
+    let answer = prompts::ask(
+        PromptLevel::Warning,
+        &title,
+        Some(&description),
+        &answers,
+        window,
+        cx,
+    );
     let id = id.clone();
-    let then = std::cell::RefCell::new(Some(then));
-    let then = std::rc::Rc::new(then);
-    window.open_alert_dialog(cx, move |alert, _, _| {
-        let id = id.clone();
-        let then = then.clone();
-        alert
-            .ok_variant(ButtonVariant::Danger)
-            .title(title.clone())
-            .description(description.clone())
-            .ok_text(ok.clone())
-            .cancel_text(cancel.clone())
-            .show_cancel(true)
-            .on_ok(move |_, window, cx| {
-                let Some(then) = then.borrow_mut().take() else {
-                    return true;
-                };
-                roll_back_then(&id, window, cx, then);
-                true
-            })
-    });
+    window
+        .spawn(cx, async move |cx| {
+            if answer.await == Ok(0) {
+                cx.update(|window, cx| roll_back_then(&id, window, cx, then))
+                    .ok();
+            }
+        })
+        .detach();
 }
 
 /// Rolls back `id`'s open transaction, then runs `then`, whether or not the rollback worked:

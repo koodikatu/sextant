@@ -737,3 +737,63 @@ async fn questions_waiting_in_a_closed_window_are_cancelled(cx: &mut TestAppCont
     });
     assert_eq!(waiting, 0, "nothing is kept for the closed window");
 }
+
+/// Without Sextant's prompt, as on macOS, gpui leaves questions to the platform's own dialog,
+/// which it doesn't keep track of: the window still counts as asking while one is open, the next
+/// question waits its turn, and quitting asks nothing over it.
+#[gpui_kit::test]
+async fn a_question_in_the_platforms_dialog_is_asked_like_one_in_the_prompt(
+    cx: &mut TestAppContext,
+) {
+    cx.update(crate::init);
+    let (window, _) = cx.update(crate::open_main_window).await.unwrap();
+    let ask_in = |cx: &mut TestAppContext, message: &str| {
+        let answer = cx
+            .update_window(window, |_, window, cx| {
+                ask(PromptLevel::Info, message, None, &ok_buttons(), window, cx)
+            })
+            .unwrap();
+        cx.run_until_parked();
+        answer
+    };
+    let asking = |cx: &mut TestAppContext| {
+        cx.update_window(window, |_, window, cx| is_asking(window, cx))
+            .unwrap()
+    };
+    let waiting = |cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            cx.try_global::<Waiting>()
+                .and_then(|waiting| waiting.0.get(&window.window_id()))
+                .map_or(0, VecDeque::len)
+        })
+    };
+    let shown = |cx: &mut TestAppContext| cx.pending_prompt().map(|(message, _)| message);
+    assert!(!asking(cx));
+
+    let first = ask_in(cx, "First?");
+    let second = ask_in(cx, "Second?");
+    assert!(asking(cx));
+    assert_eq!(shown(cx).as_deref(), Some("First?"));
+    assert_eq!(waiting(cx), 1, "the second waits its turn");
+
+    // Quitting asks nothing while the question is open.
+    let quit = std::rc::Rc::new(std::cell::Cell::new(false));
+    let quitting = quit.clone();
+    cx.update(|cx| crate::confirm_quit(cx, move |_| quitting.set(true)));
+    cx.run_until_parked();
+    assert!(!quit.get());
+    assert_eq!(waiting(cx), 1);
+
+    cx.simulate_prompt_answer("Cancel");
+    cx.run_until_parked();
+    assert_eq!(answered(first), 1);
+    assert_eq!(shown(cx).as_deref(), Some("Second?"));
+    assert!(asking(cx));
+    assert_eq!(waiting(cx), 0);
+
+    cx.simulate_prompt_answer("OK");
+    cx.run_until_parked();
+    assert_eq!(answered(second), 0);
+    assert!(!asking(cx));
+    assert!(!cx.has_pending_prompt());
+}
