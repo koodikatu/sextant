@@ -18,7 +18,7 @@ use sextant_pg::{Connection, LostReason};
 
 use super::editor::encryption_message;
 use super::manager::{ConnectionManager, SessionState, manager};
-use super::{Disconnect, connection_tags, is_production, marker_color, production_band};
+use super::{connection_tags, is_production, marker_color, production_band};
 use crate::schema_browser::{BrowserEvent, SchemaBrowser, SchemaSource};
 use crate::schema_model::schema_model;
 use crate::t;
@@ -138,15 +138,7 @@ impl ConnectionTab {
 
     /// Closes the connection. An open transaction is rolled back, after a warning.
     fn disconnect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let id = self.id.clone();
-        let manager = self.manager.clone();
-        transactions::confirm_closing(
-            &self.id.clone(),
-            Closing::Connection,
-            window,
-            cx,
-            move |_, cx| manager.update(cx, |manager, cx| manager.disconnect(&id, cx)),
-        );
+        disconnect(&self.id, window, cx);
     }
 }
 
@@ -308,7 +300,6 @@ impl Render for ConnectionTab {
             .id("connection-tab")
             .test_support()
             .track_focus(&self.focus_handle)
-            .on_action(cx.listener(|this, _: &Disconnect, window, cx| this.disconnect(window, cx)))
             .size_full()
             .child(banner);
         match (&self.browser, connected) {
@@ -375,6 +366,19 @@ pub fn reconnect(id: &ProfileId, window: &mut Window, cx: &mut App) {
             manager.disconnect(&reopened, cx);
             manager.open(reopened, None, origin, cx).detach();
         });
+    });
+}
+
+/// Closes `id`'s connection, if it is open. An open transaction is rolled back, after a
+/// warning; cancelling the warning changes nothing.
+///
+/// Don't call this while updating the [`ConnectionManager`]: it may update it before
+/// returning.
+pub fn disconnect(id: &ProfileId, window: &mut Window, cx: &mut App) {
+    let manager = manager(cx);
+    let closed = id.clone();
+    transactions::confirm_closing(id, Closing::Connection, window, cx, move |_, cx| {
+        manager.update(cx, |manager, cx| manager.disconnect(&closed, cx));
     });
 }
 

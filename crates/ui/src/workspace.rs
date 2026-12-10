@@ -1089,6 +1089,13 @@ impl Workspace {
         }
     }
 
+    /// Closes the active tab's connection.
+    fn disconnect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(id) = self.active_connection(cx) {
+            connections::disconnect(&id, window, cx);
+        }
+    }
+
     /// Opens the active tab's connection again, with its saved settings.
     fn reconnect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(id) = self.active_connection(cx) {
@@ -1588,6 +1595,11 @@ impl Render for Workspace {
                 this.end_transaction(connections::Ending::Rollback, window, cx)
             }))
             .on_action(cx.listener(|this, _: &ToggleAutoCommit, _, cx| this.toggle_auto_commit(cx)))
+            .on_action(
+                cx.listener(|this, _: &connections::Disconnect, window, cx| {
+                    this.disconnect(window, cx)
+                }),
+            )
             .on_action(cx.listener(|this, _: &connections::Reconnect, window, cx| {
                 this.reconnect(window, cx)
             }))
