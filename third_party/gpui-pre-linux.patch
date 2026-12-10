@@ -68,10 +68,10 @@ index 955e8a4..d976340 100644
  delegate_noop!(WaylandClientStatePtr: ignore wp_cursor_shape_manager_v1::WpCursorShapeManagerV1);
 diff --git a/src/linux/wayland/toplevel_icon.rs b/src/linux/wayland/toplevel_icon.rs
 new file mode 100644
-index 0000000..87cbaa7
+index 0000000..8a44d18
 --- /dev/null
 +++ b/src/linux/wayland/toplevel_icon.rs
-@@ -0,0 +1,198 @@
+@@ -0,0 +1,195 @@
 +//! The window icon (`WindowParams::icon`) on Wayland, through the `xdg-toplevel-icon-v1`
 +//! protocol.
 +//!
@@ -263,10 +263,7 @@ index 0000000..87cbaa7
 +        assert_eq!(argb8888_square(0, 0, &[]), None);
 +        assert_eq!(argb8888_square(0, 1, &[]), None);
 +        let edge = MAX_EDGE + 1;
-+        assert_eq!(
-+            argb8888_square(edge, 1, &vec![0; edge as usize * 4]),
-+            None
-+        );
++        assert_eq!(argb8888_square(edge, 1, &vec![0; edge as usize * 4]), None);
 +        assert_eq!(argb8888_square(2, 2, &[0; 12]), None);
 +    }
 +}
