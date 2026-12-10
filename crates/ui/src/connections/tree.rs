@@ -10,6 +10,10 @@
 //! - While searching, a connection is shown when every word typed appears in its name, host,
 //!   database, user, environment or the name of its folder. A folder is shown, expanded, when it
 //!   holds a match or its own name matches; others are hidden.
+//! - A connection dragged over the list goes where the entry under the pointer is: into a folder
+//!   row's folder, into the folder of a connection in a folder, and to the top level over a
+//!   connection outside any folder or the empty space below the entries. A drop that would leave
+//!   it where it is has no target. Dragging is off while searching.
 
 use std::collections::BTreeSet;
 
@@ -120,6 +124,43 @@ pub enum Arrow {
     Ignored,
 }
 
+/// Where a dragged connection would be dropped.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DropTarget {
+    /// Out of any folder.
+    TopLevel,
+    /// Into this folder.
+    Folder(FolderPath),
+}
+
+impl DropTarget {
+    /// The folder the connection ends up in: `None` for the top level.
+    pub fn folder(&self) -> Option<&FolderPath> {
+        match self {
+            Self::TopLevel => None,
+            Self::Folder(folder) => Some(folder),
+        }
+    }
+}
+
+/// Where the pointer is while a connection is dragged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DragPlace {
+    /// Over the entry at this index.
+    Entry(usize),
+    /// Over the empty space below the entries.
+    Below,
+    /// Anywhere else: nothing would receive the connection.
+    Outside,
+}
+
+/// A connection being dragged, and where it would go.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Drag {
+    id: ProfileId,
+    target: Option<DropTarget>,
+}
+
 /// The connection list's model.
 #[derive(Debug, Default)]
 pub struct ConnectionTree {
@@ -133,6 +174,8 @@ pub struct ConnectionTree {
     selected: Option<usize>,
     /// Whether there were connections or folders before, so additions can be told apart.
     filled: bool,
+    /// The connection being dragged, if one is.
+    drag: Option<Drag>,
 }
 
 impl ConnectionTree {
@@ -300,6 +343,9 @@ impl ConnectionTree {
     /// Takes over what is typed in the search field.
     pub fn set_query(&mut self, query: &str) {
         query.clone_into(&mut self.query);
+        if self.is_searching() {
+            self.drag = None;
+        }
         self.rebuild(self.selection(), None);
     }
 
@@ -405,6 +451,96 @@ impl ConnectionTree {
                 }
             })
             .collect()
+    }
+
+    /// Whether a connection can be dragged: not while searching, where the list shows only part
+    /// of each folder.
+    pub fn can_drag(&self) -> bool {
+        !self.is_searching()
+    }
+
+    /// Starts dragging the connection `id`, with no target yet. Ignored when it can't be
+    /// dragged or isn't in the list.
+    pub fn start_drag(&mut self, id: ProfileId) {
+        if self.can_drag() && self.row(&id).is_some() {
+            self.drag = Some(Drag { id, target: None });
+        }
+    }
+
+    /// The connection being dragged.
+    pub fn dragging(&self) -> Option<&ProfileId> {
+        self.drag.as_ref().map(|drag| &drag.id)
+    }
+
+    /// Takes over where the pointer is while dragging. Returns whether the target changed.
+    pub fn drag_over(&mut self, place: DragPlace) -> bool {
+        let Some(drag) = &self.drag else {
+            return false;
+        };
+        let target = match place {
+            DragPlace::Entry(index) => self.target_at(index),
+            DragPlace::Below => Some(DropTarget::TopLevel),
+            DragPlace::Outside => None,
+        };
+        // Where the connection is now receives nothing: dropping there changes nothing. Nor
+        // does anything receive a connection that is gone meanwhile.
+        let current = self.row(&drag.id).map(|row| row.profile.folder.as_ref());
+        let target = current.and_then(|current| target.filter(|target| target.folder() != current));
+        let changed = drag.target != target;
+        if let Some(drag) = &mut self.drag {
+            drag.target = target;
+        }
+        changed
+    }
+
+    /// Where the entry at `index` sends a connection dropped on it.
+    fn target_at(&self, index: usize) -> Option<DropTarget> {
+        match self.entries.get(index)? {
+            Entry::Folder { folder, .. } => Some(DropTarget::Folder(folder.clone())),
+            Entry::Connection { row, .. } => Some(
+                self.rows
+                    .get(*row)?
+                    .profile
+                    .folder
+                    .clone()
+                    .map_or(DropTarget::TopLevel, DropTarget::Folder),
+            ),
+        }
+    }
+
+    /// What would receive the dragged connection if it were dropped now. `None` when nothing is
+    /// dragged, the pointer is outside the list, or the drop would change nothing.
+    pub fn drop_target(&self) -> Option<&DropTarget> {
+        self.drag.as_ref()?.target.as_ref()
+    }
+
+    /// Whether the entry at `index` belongs to the drop target, so it is highlighted: the
+    /// target folder and the connections shown in it, or every connection at the top level.
+    pub fn is_drop_target(&self, index: usize) -> bool {
+        let Some(target) = self.drop_target() else {
+            return false;
+        };
+        match self.entries.get(index) {
+            Some(Entry::Folder { folder, .. }) => target.folder() == Some(folder),
+            Some(Entry::Connection { row, .. }) => self
+                .rows
+                .get(*row)
+                .is_some_and(|row| row.profile.folder.as_ref() == target.folder()),
+            None => false,
+        }
+    }
+
+    /// Ends the drag with a drop: the connection to move and the folder it goes to (`None` for
+    /// the top level), or `None` when the drop changes nothing.
+    pub fn drop_dragged(&mut self) -> Option<(ProfileId, Option<FolderPath>)> {
+        let drag = self.drag.take()?;
+        let target = drag.target?;
+        Some((drag.id, target.folder().cloned()))
+    }
+
+    /// Ends the drag without a drop. Returns whether one was going on.
+    pub fn cancel_drag(&mut self) -> bool {
+        self.drag.take().is_some()
     }
 
     /// Recomputes the entries, then selects `selection` if it is shown; else, for a connection
@@ -726,5 +862,135 @@ mod tests {
             tree.row_at(2).map(|row| row.target()),
             Some("localhost".into())
         );
+    }
+
+    fn at(tree: &ConnectionTree, selection: Selection) -> usize {
+        tree.position(&selection).unwrap()
+    }
+
+    fn connection(id: &str) -> Selection {
+        Selection::Connection(ProfileId::new(id))
+    }
+
+    #[test]
+    fn a_dragged_connection_targets_the_folder_or_the_top_level_under_the_pointer() {
+        let mut tree = tree();
+        let shop = at(&tree, Selection::Folder(folder("Shop")));
+        let empty = at(&tree, Selection::Folder(folder("Empty")));
+        let blog = at(&tree, connection("3"));
+        let reports = at(&tree, connection("5"));
+        assert!(
+            !tree.drag_over(DragPlace::Entry(shop)),
+            "nothing is dragged"
+        );
+        assert_eq!(tree.drop_target(), None);
+
+        tree.start_drag(ProfileId::new("2"));
+        assert_eq!(tree.dragging(), Some(&ProfileId::new("2")));
+        // Onto a folder row: that folder, collapsed or not.
+        assert!(tree.drag_over(DragPlace::Entry(empty)));
+        assert_eq!(
+            tree.drop_target(),
+            Some(&DropTarget::Folder(folder("Empty")))
+        );
+        assert!(
+            !tree.drag_over(DragPlace::Entry(empty)),
+            "the same target again"
+        );
+        // Onto a connection in a folder: its folder.
+        tree.drag_over(DragPlace::Entry(blog));
+        assert_eq!(
+            tree.drop_target(),
+            Some(&DropTarget::Folder(folder("internal")))
+        );
+        assert!(tree.is_drop_target(at(&tree, Selection::Folder(folder("internal")))));
+        assert!(tree.is_drop_target(blog));
+        assert!(!tree.is_drop_target(shop));
+        assert!(!tree.is_drop_target(reports));
+        assert!(!tree.is_drop_target(99));
+        // Outside the list: nothing.
+        assert!(tree.drag_over(DragPlace::Outside));
+        assert_eq!(tree.drop_target(), None);
+        assert!(!tree.is_drop_target(blog));
+        // Billing is at the top level already: the top level receives nothing.
+        tree.drag_over(DragPlace::Entry(reports));
+        assert_eq!(tree.drop_target(), None);
+        tree.drag_over(DragPlace::Below);
+        assert_eq!(tree.drop_target(), None);
+        tree.drag_over(DragPlace::Entry(99));
+        assert_eq!(tree.drop_target(), None);
+
+        tree.drag_over(DragPlace::Entry(shop));
+        assert_eq!(
+            tree.drop_dragged(),
+            Some((ProfileId::new("2"), Some(folder("Shop"))))
+        );
+        assert_eq!(tree.dragging(), None);
+        assert_eq!(tree.drop_dragged(), None, "the drag is over");
+    }
+
+    #[test]
+    fn a_connection_in_a_folder_is_dragged_out_or_left_where_it_is() {
+        let mut tree = tree();
+        let shop = at(&tree, Selection::Folder(folder("Shop")));
+        let catalog = at(&tree, connection("4"));
+        let reports = at(&tree, connection("5"));
+        tree.start_drag(ProfileId::new("1"));
+        // Its own folder, or a connection beside it: nothing would change.
+        tree.drag_over(DragPlace::Entry(shop));
+        assert_eq!(tree.drop_target(), None);
+        tree.drag_over(DragPlace::Entry(catalog));
+        assert_eq!(tree.drop_target(), None);
+        // A connection at the top level, or the space below the list: out of the folder.
+        tree.drag_over(DragPlace::Entry(reports));
+        assert_eq!(tree.drop_target(), Some(&DropTarget::TopLevel));
+        assert!(tree.is_drop_target(reports));
+        assert!(tree.is_drop_target(at(&tree, connection("2"))));
+        assert!(!tree.is_drop_target(catalog));
+        assert!(!tree.is_drop_target(shop));
+        tree.drag_over(DragPlace::Outside);
+        tree.drag_over(DragPlace::Below);
+        assert_eq!(tree.drop_target(), Some(&DropTarget::TopLevel));
+        assert_eq!(tree.drop_dragged(), Some((ProfileId::new("1"), None)));
+
+        // A drop where it already is moves nothing.
+        tree.start_drag(ProfileId::new("1"));
+        tree.drag_over(DragPlace::Entry(catalog));
+        assert_eq!(tree.drop_dragged(), None);
+
+        // A cancelled drag moves nothing either.
+        tree.start_drag(ProfileId::new("1"));
+        tree.drag_over(DragPlace::Entry(reports));
+        assert!(tree.cancel_drag());
+        assert!(!tree.cancel_drag());
+        assert_eq!(tree.drop_dragged(), None);
+    }
+
+    #[test]
+    fn nothing_is_dragged_while_searching_or_once_gone() {
+        let mut tree = tree();
+        tree.start_drag(ProfileId::new("missing"));
+        assert_eq!(tree.dragging(), None);
+
+        tree.start_drag(ProfileId::new("1"));
+        tree.set_query("orders");
+        assert!(!tree.can_drag());
+        assert_eq!(tree.dragging(), None, "typing a search ends the drag");
+        tree.start_drag(ProfileId::new("1"));
+        assert_eq!(tree.dragging(), None);
+
+        tree.set_query("");
+        tree.start_drag(ProfileId::new("1"));
+        tree.drag_over(DragPlace::Below);
+        assert_eq!(tree.drop_target(), Some(&DropTarget::TopLevel));
+        // The dragged connection is deleted meanwhile: nothing receives it.
+        tree.set_rows(
+            vec![row("2", "Billing", None)],
+            folders(&["Shop"]),
+            BTreeSet::new(),
+        );
+        assert!(tree.drag_over(DragPlace::Entry(0)));
+        assert_eq!(tree.drop_target(), None);
+        assert_eq!(tree.drop_dragged(), None);
     }
 }
