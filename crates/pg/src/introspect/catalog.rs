@@ -52,10 +52,18 @@ pub(crate) enum Query {
     DdlColumns,
     /// For DDL: the constraints of table `$1`, as `pg_dump` reads them.
     DdlConstraints,
-    /// For DDL: the indexes of relation `$1` that don't belong to a constraint.
+    /// For DDL: the valid indexes of relation `$1`, including those of a constraint.
     DdlIndexes,
     /// For DDL: the sequences owned by the columns of table `$1`, or sequence `$1` itself.
     DdlSequences,
+    /// For DDL: the extended statistics on relation `$1`.
+    DdlStatistics,
+    /// For DDL: the rules of relation `$1`, other than a view's own `SELECT` rule.
+    DdlRules,
+    /// For DDL: the triggers of relation `$1` that `pg_dump` writes.
+    DdlTriggers,
+    /// For DDL: the row security policies of table `$1`.
+    DdlPolicies,
     /// For DDL: function, procedure or aggregate `$1`, as `pg_dump` reads a function.
     DdlFunction,
     /// For DDL: what `pg_dump` reads about aggregate `$1`.
@@ -81,7 +89,7 @@ pub(crate) enum Query {
 impl Query {
     /// Every query, for tests.
     #[cfg(test)]
-    pub(crate) const ALL: [Query; 28] = [
+    pub(crate) const ALL: [Query; 32] = [
         Query::Databases,
         Query::Schemas,
         Query::Tables,
@@ -100,6 +108,10 @@ impl Query {
         Query::DdlConstraints,
         Query::DdlIndexes,
         Query::DdlSequences,
+        Query::DdlStatistics,
+        Query::DdlRules,
+        Query::DdlTriggers,
+        Query::DdlPolicies,
         Query::DdlFunction,
         Query::DdlAggregate,
         Query::DdlType,
@@ -181,23 +193,27 @@ impl Catalog {
             Query::Keywords => KEYWORDS.to_owned(),
             Query::DdlRelation => DDL_RELATION.to_owned(),
             Query::DdlColumns => {
-                let not_null_name = if self.has_not_null_constraints() {
-                    DDL_NOT_NULL_NAME
+                let not_null = if self.has_not_null_constraints() {
+                    &NOT_NULL_CONSTRAINTS
                 } else {
-                    "NULL::text"
-                };
-                let not_null_local = if self.has_not_null_constraints() {
-                    DDL_NOT_NULL_LOCAL
-                } else {
-                    "false"
+                    &NOT_NULL_FLAGS
                 };
                 DDL_COLUMNS
-                    .replace("{not_null_name}", not_null_name)
-                    .replace("{not_null_local}", not_null_local)
+                    .replace("{not_null}", not_null.not_null)
+                    .replace("{not_null_name}", not_null.name)
+                    .replace("{not_null_local}", not_null.local)
+                    .replace("{not_null_no_inherit}", not_null.no_inherit)
+                    .replace("{not_null_comment}", not_null.comment)
+                    .replace("{not_null_join}", not_null.join)
+                    .replace("{parent_not_null}", not_null.parent)
             }
             Query::DdlConstraints => DDL_CONSTRAINTS.to_owned(),
             Query::DdlIndexes => DDL_INDEXES.to_owned(),
             Query::DdlSequences => DDL_SEQUENCES.to_owned(),
+            Query::DdlStatistics => DDL_STATISTICS.to_owned(),
+            Query::DdlRules => DDL_RULES.to_owned(),
+            Query::DdlTriggers => DDL_TRIGGERS.to_owned(),
+            Query::DdlPolicies => DDL_POLICIES.to_owned(),
             Query::DdlFunction => DDL_FUNCTION.to_owned(),
             Query::DdlAggregate => DDL_AGGREGATE.to_owned(),
             Query::DdlType => DDL_TYPE.to_owned(),
@@ -453,7 +469,11 @@ SELECT n.nspname::text, c.relname::text, c.relkind::text, c.relpersistence::text
        array_to_string(ARRAY(
            SELECT quote_ident(option_name) || ' ' || quote_literal(option_value)
            FROM pg_options_to_table(ft.ftoptions)
-           ORDER BY option_name), E',\\n    ')
+           ORDER BY option_name), E',\\n    '),
+       CASE WHEN c.relkind IN ('r', 'p', 'm') THEN
+           CASE c.relreplident WHEN 'n' THEN 'NOTHING' WHEN 'f' THEN 'FULL' END
+       END,
+       c.relrowsecurity, c.relforcerowsecurity
 FROM pg_class c
 JOIN pg_namespace n ON n.oid = c.relnamespace
 LEFT JOIN pg_class t ON t.oid = c.reltoastrelid
@@ -461,26 +481,68 @@ LEFT JOIN pg_foreign_table ft ON ft.ftrelid = c.oid
 LEFT JOIN pg_foreign_server fs ON fs.oid = ft.ftserver
 WHERE c.oid = $1";
 
-// The name of a column's `NOT NULL` constraint, when it isn't the one PostgreSQL chooses.
-const DDL_NOT_NULL_NAME: &str = "\
-(SELECT nn.conname::text
-        FROM pg_constraint nn
-        JOIN pg_class r ON r.oid = nn.conrelid
-        WHERE nn.conrelid = a.attrelid AND nn.contype = 'n' AND nn.conkey[1] = a.attnum
-          AND nn.conname::text <> r.relname::text || '_' || a.attname::text || '_not_null')";
+/// How [`Query::DdlColumns`] reads a column's `NOT NULL` constraint: the SQL of each of its
+/// placeholders.
+struct NotNullSql {
+    /// Whether the column has a valid `NOT NULL` constraint.
+    not_null: &'static str,
+    /// The constraint's name, when `pg_dump` writes it.
+    name: &'static str,
+    /// Whether the constraint is the table's own, not only inherited.
+    local: &'static str,
+    /// Whether the constraint is `NO INHERIT`.
+    no_inherit: &'static str,
+    /// The comment on the constraint.
+    comment: &'static str,
+    /// The join that finds the constraint as `nn`, if any.
+    join: &'static str,
+    /// Whether parent column `pa` has a valid `NOT NULL` constraint.
+    parent: &'static str,
+}
 
-// Whether the column's `NOT NULL` constraint is the table's own, not only inherited.
-const DDL_NOT_NULL_LOCAL: &str = "\
-coalesce((SELECT nn.conislocal
-          FROM pg_constraint nn
-          WHERE nn.conrelid = a.attrelid AND nn.contype = 'n' AND nn.conkey[1] = a.attnum),
-         false)";
+/// Before PostgreSQL 18, `NOT NULL` is a flag of the column, without a name or a comment.
+const NOT_NULL_FLAGS: NotNullSql = NotNullSql {
+    not_null: "a.attnotnull",
+    name: "NULL::text",
+    local: "false",
+    no_inherit: "false",
+    comment: "NULL::text",
+    join: "",
+    parent: "pa.attnotnull",
+};
+
+/// From PostgreSQL 18 on, `NOT NULL` is a constraint. One that is not valid yet is added after
+/// the table, as a check that is not valid is, so the column counts as nullable. `pg_dump`
+/// writes the constraint's name when it isn't the one PostgreSQL chooses, or when it has a
+/// comment, which needs the name.
+const NOT_NULL_CONSTRAINTS: NotNullSql = NotNullSql {
+    not_null: "coalesce(nn.convalidated, false)",
+    name: "\
+CASE WHEN nn.convalidated
+           AND (obj_description(nn.oid, 'pg_constraint') IS NOT NULL
+                OR nn.conname::text <> rel.relname::text || '_' || a.attname::text || '_not_null')
+       THEN nn.conname::text END",
+    local: "coalesce(nn.conislocal, false)",
+    no_inherit: "coalesce(nn.connoinherit, false)",
+    comment: "CASE WHEN nn.convalidated THEN obj_description(nn.oid, 'pg_constraint') END",
+    join: "\
+LEFT JOIN pg_constraint nn
+       ON nn.conrelid = a.attrelid AND nn.contype = 'n' AND nn.conkey = ARRAY[a.attnum]
+",
+    parent: "\
+EXISTS (SELECT 1
+                           FROM pg_constraint pn
+                           WHERE pn.conrelid = pa.attrelid AND pn.contype = 'n'
+                             AND pn.conkey = ARRAY[pa.attnum] AND pn.convalidated)",
+};
 
 // A default that uses a sequence the table owns is set after the sequence is created. What
 // the parents have for a column of the same name decides what a child leaves out, as
 // `pg_dump` decides it; generation expressions are compared as text, as it compares them.
+// Statistics targets, storage and compression count only when they aren't the defaults. Like
+// `pg_dump`, the attribute options leave out the column version some servers keep there.
 const DDL_COLUMNS: &str = "\
-SELECT a.attname::text, format_type(a.atttypid, a.atttypmod), a.attnotnull,
+SELECT a.attname::text, format_type(a.atttypid, a.atttypmod), {not_null},
        {not_null_name},
        pg_get_expr(d.adbin, d.adrelid),
        EXISTS (
@@ -500,14 +562,25 @@ SELECT a.attname::text, format_type(a.atttypid, a.atttypmod), a.attnotnull,
        array_to_string(ARRAY(
            SELECT quote_ident(option_name) || ' ' || quote_literal(option_value)
            FROM pg_options_to_table(a.attfdwoptions)
-           ORDER BY option_name), E',\\n    ')
+           ORDER BY option_name), E',\\n    '),
+       {not_null_no_inherit}, {not_null_comment},
+       CASE WHEN a.attstattarget >= 0 THEN a.attstattarget::int4 END,
+       CASE WHEN a.attstorage <> t.typstorage THEN
+           CASE a.attstorage WHEN 'p' THEN 'PLAIN' WHEN 'e' THEN 'EXTERNAL'
+                             WHEN 'm' THEN 'MAIN' WHEN 'x' THEN 'EXTENDED' END
+       END,
+       CASE a.attcompression WHEN 'p' THEN 'pglz' WHEN 'l' THEN 'lz4' END,
+       array_to_string(ARRAY(
+           SELECT option FROM unnest(a.attoptions) option
+           WHERE substr(option, 1, 10) <> 'pg_attver='), ', ')
 FROM pg_attribute a
+JOIN pg_class rel ON rel.oid = a.attrelid
 JOIN pg_type t ON t.oid = a.atttypid
-LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
+{not_null_join}LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
 LEFT JOIN pg_collation coll ON coll.oid = a.attcollation AND a.attcollation <> t.typcollation
 LEFT JOIN pg_namespace coll_ns ON coll_ns.oid = coll.collnamespace
 LEFT JOIN LATERAL (
-    SELECT bool_or(pa.attnotnull) AS not_null,
+    SELECT bool_or({parent_not_null}) AS not_null,
            bool_or(pd.oid IS NOT NULL AND pa.attgenerated = '') AS has_default,
            bool_or(pa.attgenerated <> ''
                    AND pg_get_expr(pd.adbin, pd.adrelid) = pg_get_expr(d.adbin, d.adrelid))
@@ -527,28 +600,45 @@ WHERE a.attrelid = $1
   AND NOT a.attisdropped
 ORDER BY a.attnum";
 
+// `NOT NULL` constraints are columns' (see [`NOT_NULL_CONSTRAINTS`]), except one that is not
+// valid yet, which is added after the table. Whether the table is clustered on a key's index,
+// or identifies its rows by it, is said with the key.
 const DDL_CONSTRAINTS: &str = "\
 SELECT con.conname::text, con.contype::text, pg_get_constraintdef(con.oid), con.convalidated,
-       obj_description(con.oid, 'pg_constraint'), con.conislocal, con.conparentid <> 0
+       obj_description(con.oid, 'pg_constraint'), con.conislocal, con.conparentid <> 0,
+       coalesce(i.indisclustered, false), coalesce(i.indisreplident, false)
 FROM pg_constraint con
+LEFT JOIN pg_index i ON i.indexrelid = con.conindid AND con.contype IN ('p', 'u', 'x')
 WHERE con.conrelid = $1
-  AND con.contype IN ('p', 'u', 'f', 'c', 'x')
+  AND (con.contype IN ('p', 'u', 'f', 'c', 'x') OR (con.contype = 'n' AND NOT con.convalidated))
 ORDER BY con.conname, con.oid";
 
-// An index of a partition is attached to its partitioned table's index, if any.
+// An index of a partition is attached to its partitioned table's index, if any. An index that
+// is not valid, such as one whose concurrent build failed, is left out, except on a partitioned
+// table, where an index is valid only once every partition has one. The statistics targets
+// are those of the index's expression columns, by column number.
 const DDL_INDEXES: &str = "\
 SELECT ic.relname::text, pg_get_indexdef(i.indexrelid), obj_description(ic.oid, 'pg_class'),
        EXISTS (
            SELECT 1 FROM pg_constraint con
            WHERE con.conrelid = i.indrelid AND con.conindid = i.indexrelid
              AND con.contype IN ('p', 'u', 'x')),
-       pn.nspname::text, pc.relname::text
+       pn.nspname::text, pc.relname::text, i.indisclustered, i.indisreplident,
+       ARRAY(SELECT ia.attnum::int4
+             FROM pg_attribute ia
+             WHERE ia.attrelid = i.indexrelid AND ia.attstattarget >= 0
+             ORDER BY ia.attnum),
+       ARRAY(SELECT ia.attstattarget::int4
+             FROM pg_attribute ia
+             WHERE ia.attrelid = i.indexrelid AND ia.attstattarget >= 0
+             ORDER BY ia.attnum)
 FROM pg_index i
 JOIN pg_class ic ON ic.oid = i.indexrelid
 LEFT JOIN pg_inherits inh ON inh.inhrelid = i.indexrelid
 LEFT JOIN pg_class pc ON pc.oid = inh.inhparent
 LEFT JOIN pg_namespace pn ON pn.oid = pc.relnamespace
 WHERE i.indrelid = $1
+  AND (i.indisvalid OR ic.relkind = 'I')
 ORDER BY ic.relname, ic.oid";
 
 const DDL_SEQUENCES: &str = "\
@@ -569,6 +659,61 @@ LEFT JOIN pg_attribute owner_att
 WHERE c.relkind = 'S'
   AND (c.oid = $1 OR d.refobjid = $1)
 ORDER BY c.relname, c.oid";
+
+// A statistics target counts only when it isn't the default.
+const DDL_STATISTICS: &str = "\
+SELECT n.nspname::text, s.stxname::text, pg_get_statisticsobjdef(s.oid),
+       CASE WHEN s.stxstattarget >= 0 THEN s.stxstattarget::int4 END,
+       obj_description(s.oid, 'pg_statistic_ext')
+FROM pg_statistic_ext s
+JOIN pg_namespace n ON n.oid = s.stxnamespace
+WHERE s.stxrelid = $1
+ORDER BY n.nspname, s.stxname, s.oid";
+
+// A view's `SELECT` rule is its definition. How a rule fires is the keyword `ALTER TABLE`
+// sets it with.
+const DDL_RULES: &str = "\
+SELECT r.rulename::text, pg_get_ruledef(r.oid),
+       CASE r.ev_enabled WHEN 'D' THEN 'DISABLE' WHEN 'A' THEN 'ENABLE ALWAYS'
+                         WHEN 'R' THEN 'ENABLE REPLICA' ELSE 'ENABLE' END,
+       obj_description(r.oid, 'pg_rewrite')
+FROM pg_rewrite r
+WHERE r.ev_class = $1
+  AND NOT (r.ev_type = '1' AND r.is_instead)
+ORDER BY r.rulename, r.oid";
+
+// The triggers `pg_dump` writes: those created on the relation itself, other than the ones
+// PostgreSQL creates for constraints, and those a partition got from its parent that fire
+// differently from the parent's. How a trigger fires is the keyword `ALTER TABLE` sets it with.
+const DDL_TRIGGERS: &str = "\
+SELECT t.tgname::text, pg_get_triggerdef(t.oid, false),
+       CASE t.tgenabled WHEN 'D' THEN 'DISABLE' WHEN 'f' THEN 'DISABLE'
+                        WHEN 'A' THEN 'ENABLE ALWAYS' WHEN 'R' THEN 'ENABLE REPLICA'
+                        ELSE 'ENABLE' END,
+       t.tgparentid <> 0, obj_description(t.oid, 'pg_trigger')
+FROM pg_trigger t
+LEFT JOIN pg_trigger parent ON parent.oid = t.tgparentid
+WHERE t.tgrelid = $1
+  AND ((NOT t.tgisinternal AND t.tgparentid = 0) OR t.tgenabled <> parent.tgenabled)
+ORDER BY t.tgname, t.oid";
+
+// Roles are listed as `pg_dump` lists them, in the order the server finds them; a policy for
+// everyone has none.
+const DDL_POLICIES: &str = "\
+SELECT pol.polname::text,
+       CASE pol.polcmd WHEN 'r' THEN 'SELECT' WHEN 'a' THEN 'INSERT' WHEN 'w' THEN 'UPDATE'
+                       WHEN 'd' THEN 'DELETE' END,
+       pol.polpermissive,
+       CASE WHEN pol.polroles <> '{0}' THEN
+           array_to_string(ARRAY(SELECT quote_ident(rolname)
+                                 FROM pg_roles
+                                 WHERE oid = ANY (pol.polroles)), ', ')
+       END,
+       pg_get_expr(pol.polqual, pol.polrelid), pg_get_expr(pol.polwithcheck, pol.polrelid),
+       obj_description(pol.oid, 'pg_policy')
+FROM pg_policy pol
+WHERE pol.polrelid = $1
+ORDER BY pol.polname, pol.oid";
 
 // Functions as `pg_dump` reads them. `prosrc` and `probin` only count for a function without an
 // SQL-standard body; `probin` is empty unless the function is in C.

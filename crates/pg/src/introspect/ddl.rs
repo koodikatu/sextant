@@ -15,8 +15,9 @@ use super::catalog::{Catalog, Query};
 use super::decode::LoadError;
 use super::{Args, fetch};
 use crate::ddl::{
-    ColumnDef, ConstraintDef, Ddl, IndexDef, Keywords, PartitionOf, Relation, RelationKind,
-    SequenceDef, SequenceOwnerDef, TableDef, TableStorage, Unsupported, render,
+    ColumnDef, ConstraintDef, Ddl, IndexDef, Keywords, PartitionOf, PolicyDef, Relation,
+    RelationKind, RuleDef, SequenceDef, SequenceOwnerDef, StatisticsDef, TableDef, TableStorage,
+    TriggerDef, Unsupported, render,
 };
 
 /// The DDL of relation `oid`; `None` if it doesn't exist (any more).
@@ -39,6 +40,8 @@ pub(super) async fn load(
         .major();
     let keywords = keywords(&fetch(client, catalog, Query::Keywords, &Args::None).await?)?;
     let is_table = matches!(kind, RelationKind::Table(_));
+    let is_view = matches!(kind, RelationKind::View { .. });
+    let is_materialized = matches!(kind, RelationKind::MaterializedView { .. });
     let columns = if matches!(kind, RelationKind::Sequence) {
         Vec::new()
     } else {
@@ -51,9 +54,31 @@ pub(super) async fn load(
     } else {
         Vec::new()
     };
-    let indexes = if is_table || matches!(kind, RelationKind::MaterializedView { .. }) {
+    let indexes = if is_table || is_materialized {
         let rows = fetch(client, catalog, Query::DdlIndexes, &args).await?;
         rows.iter().map(index).collect::<Result<_, _>>()?
+    } else {
+        Vec::new()
+    };
+    let statistics = if is_table || is_materialized {
+        let rows = fetch(client, catalog, Query::DdlStatistics, &args).await?;
+        rows.iter().map(statistics).collect::<Result<_, _>>()?
+    } else {
+        Vec::new()
+    };
+    let (rules, triggers) = if is_table || is_view {
+        let rules = fetch(client, catalog, Query::DdlRules, &args).await?;
+        let triggers = fetch(client, catalog, Query::DdlTriggers, &args).await?;
+        (
+            rules.iter().map(rule).collect::<Result<_, _>>()?,
+            triggers.iter().map(trigger).collect::<Result<_, _>>()?,
+        )
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    let policies = if is_table {
+        let rows = fetch(client, catalog, Query::DdlPolicies, &args).await?;
+        rows.iter().map(policy).collect::<Result<_, _>>()?
     } else {
         Vec::new()
     };
@@ -75,6 +100,13 @@ pub(super) async fn load(
         constraints,
         indexes,
         sequences,
+        replica_identity: row.try_get(17)?,
+        row_security: row.try_get(18)?,
+        force_row_security: row.try_get(19)?,
+        statistics,
+        rules,
+        triggers,
+        policies,
     };
     Ok(Some(Ddl::Sql(render(&relation, &keywords))))
 }
@@ -167,6 +199,8 @@ fn column(row: &Row) -> Result<ColumnDef, LoadError> {
         not_null: row.try_get(2)?,
         not_null_name: row.try_get(3)?,
         not_null_local: row.try_get(11)?,
+        not_null_no_inherit: row.try_get(17)?,
+        not_null_comment: row.try_get(18)?,
         parent_not_null: row.try_get(12)?,
         parent_default: row.try_get(13)?,
         parent_generated_same: row.try_get(14)?,
@@ -177,13 +211,17 @@ fn column(row: &Row) -> Result<ColumnDef, LoadError> {
         generated: row.try_get(6)?,
         collation: collation_schema.zip(collation_name),
         comment: row.try_get(9)?,
+        statistics: row.try_get(19)?,
+        storage: row.try_get(20)?,
+        compression: row.try_get(21)?,
+        options: row.try_get::<_, Option<String>>(22)?.unwrap_or_default(),
     })
 }
 
 fn constraint(row: &Row) -> Result<ConstraintDef, LoadError> {
     let code: String = row.try_get(1)?;
     let kind = match code.as_str() {
-        "p" | "u" | "f" | "c" | "x" => code.chars().next().unwrap_or('c'),
+        "p" | "u" | "f" | "c" | "x" | "n" => code.chars().next().unwrap_or('c'),
         other => return Err(LoadError::Unexpected(format!("contype `{other}`"))),
     };
     Ok(ConstraintDef {
@@ -194,6 +232,8 @@ fn constraint(row: &Row) -> Result<ConstraintDef, LoadError> {
         local: row.try_get(5)?,
         has_parent: row.try_get(6)?,
         comment: row.try_get(4)?,
+        clustered: row.try_get(7)?,
+        replica_identity: row.try_get(8)?,
     })
 }
 
@@ -206,6 +246,54 @@ fn index(row: &Row) -> Result<IndexDef, LoadError> {
         of_constraint: row.try_get(3)?,
         parent: parent_schema.zip(parent_name),
         comment: row.try_get(2)?,
+        clustered: row.try_get(6)?,
+        replica_identity: row.try_get(7)?,
+        statistics: {
+            let columns: Vec<i32> = row.try_get(8)?;
+            let targets: Vec<i32> = row.try_get(9)?;
+            columns.into_iter().zip(targets).collect()
+        },
+    })
+}
+
+fn statistics(row: &Row) -> Result<StatisticsDef, LoadError> {
+    Ok(StatisticsDef {
+        schema: row.try_get(0)?,
+        name: row.try_get(1)?,
+        definition: row.try_get(2)?,
+        target: row.try_get(3)?,
+        comment: row.try_get(4)?,
+    })
+}
+
+fn rule(row: &Row) -> Result<RuleDef, LoadError> {
+    Ok(RuleDef {
+        name: row.try_get(0)?,
+        definition: row.try_get(1)?,
+        firing: row.try_get(2)?,
+        comment: row.try_get(3)?,
+    })
+}
+
+fn trigger(row: &Row) -> Result<TriggerDef, LoadError> {
+    Ok(TriggerDef {
+        name: row.try_get(0)?,
+        definition: row.try_get(1)?,
+        firing: row.try_get(2)?,
+        inherited: row.try_get(3)?,
+        comment: row.try_get(4)?,
+    })
+}
+
+fn policy(row: &Row) -> Result<PolicyDef, LoadError> {
+    Ok(PolicyDef {
+        name: row.try_get(0)?,
+        command: row.try_get(1)?,
+        permissive: row.try_get(2)?,
+        roles: row.try_get(3)?,
+        using: row.try_get(4)?,
+        check: row.try_get(5)?,
+        comment: row.try_get(6)?,
     })
 }
 

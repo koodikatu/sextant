@@ -1,0 +1,94 @@
+---
+source: crates/pg/src/ddl/tests.rs
+expression: "render(&tuned(), &keywords())"
+---
+CREATE TABLE shop.tuned (
+    id integer NOT NULL,
+    body text,
+    payload jsonb,
+    n integer,
+    "user" text
+);
+ALTER TABLE ONLY shop.tuned ALTER COLUMN body SET STATISTICS 500;
+ALTER TABLE ONLY shop.tuned ALTER COLUMN body SET STORAGE EXTERNAL;
+ALTER TABLE ONLY shop.tuned ALTER COLUMN payload SET COMPRESSION pglz;
+ALTER TABLE ONLY shop.tuned ALTER COLUMN n SET STATISTICS 0;
+ALTER TABLE ONLY shop.tuned ALTER COLUMN n SET (n_distinct=100, n_distinct_inherited=-0.5);
+ALTER TABLE ONLY shop.tuned ALTER COLUMN "user" SET STORAGE MAIN;
+
+ALTER TABLE ONLY shop.tuned REPLICA IDENTITY FULL;
+
+ALTER TABLE ONLY shop.tuned FORCE ROW LEVEL SECURITY;
+
+COMMENT ON COLUMN shop.tuned.body IS 'Body';
+
+ALTER TABLE ONLY shop.tuned
+    ADD CONSTRAINT tuned_pkey PRIMARY KEY (id);
+
+ALTER TABLE shop.tuned CLUSTER ON tuned_pkey;
+
+ALTER TABLE ONLY shop.tuned REPLICA IDENTITY USING INDEX tuned_pkey;
+
+COMMENT ON CONSTRAINT tuned_pkey ON shop.tuned IS 'The key';
+
+CREATE INDEX tuned_expr_idx ON shop.tuned USING btree (lower(body));
+ALTER INDEX shop.tuned_expr_idx ALTER COLUMN 1 SET STATISTICS 10;
+
+CREATE INDEX tuned_n_idx ON shop.tuned USING btree (n, lower("user"), ((n + 1)));
+
+ALTER TABLE shop.tuned CLUSTER ON tuned_n_idx;
+ALTER INDEX shop.tuned_n_idx ALTER COLUMN 2 SET STATISTICS 30;
+ALTER INDEX shop.tuned_n_idx ALTER COLUMN 3 SET STATISTICS 300;
+
+COMMENT ON INDEX shop.tuned_n_idx IS 'By n';
+
+CREATE UNIQUE INDEX tuned_user_idx ON shop.tuned USING btree ("user");
+
+ALTER TABLE ONLY shop.tuned REPLICA IDENTITY USING INDEX tuned_user_idx;
+
+CREATE STATISTICS shop.tuned_stats (ndistinct, dependencies) ON n, "user" FROM shop.tuned;
+ALTER STATISTICS shop.tuned_stats SET STATISTICS 200;
+
+COMMENT ON STATISTICS shop.tuned_stats IS 'Pairs';
+
+CREATE STATISTICS stats.a_expr ON (n * 2), lower("user") FROM shop.tuned;
+
+CREATE RULE a_quiet AS
+    ON UPDATE TO shop.tuned
+   WHERE (new.n = 0) DO INSTEAD NOTHING;
+ALTER TABLE shop.tuned DISABLE RULE a_quiet;
+
+CREATE RULE tuned_log AS
+    ON DELETE TO shop.tuned DO
+ NOTIFY tuned;
+
+COMMENT ON RULE tuned_log ON shop.tuned IS 'Logs';
+
+CREATE TRIGGER a_off AFTER DELETE ON shop.tuned FOR EACH ROW EXECUTE FUNCTION shop.touch();
+
+ALTER TABLE shop.tuned DISABLE TRIGGER a_off;
+
+CREATE TRIGGER b_always AFTER DELETE ON shop.tuned FOR EACH ROW EXECUTE FUNCTION shop.touch();
+
+ALTER TABLE shop.tuned ENABLE ALWAYS TRIGGER b_always;
+
+CREATE TRIGGER c_replica AFTER DELETE ON shop.tuned FOR EACH ROW EXECUTE FUNCTION shop.touch();
+
+ALTER TABLE shop.tuned ENABLE REPLICA TRIGGER c_replica;
+
+CREATE TRIGGER tuned_touch BEFORE INSERT ON shop.tuned FOR EACH ROW WHEN ((new.n > 0)) EXECUTE FUNCTION shop.touch();
+
+COMMENT ON TRIGGER tuned_touch ON shop.tuned IS 'Touches';
+
+ALTER TABLE ONLY shop.tuned
+    ADD CONSTRAINT tuned_n_fkey FOREIGN KEY (n) REFERENCES shop.numbers(n);
+
+CREATE POLICY "All rows" ON shop.tuned AS RESTRICTIVE USING (true) WITH CHECK ((n < 100));
+
+ALTER TABLE shop.tuned ENABLE ROW LEVEL SECURITY;
+
+CREATE POLICY tuned_read ON shop.tuned FOR SELECT TO clerk, "Auditor" USING ((n > 0));
+
+COMMENT ON POLICY tuned_read ON shop.tuned IS 'Clerks read';
+
+CREATE POLICY zz_insert ON shop.tuned FOR INSERT WITH CHECK (("user" <> ''::text));

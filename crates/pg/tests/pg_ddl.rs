@@ -158,6 +158,129 @@ CREATE FOREIGN TABLE shop.remote_tagged PARTITION OF shop.tagged
 CREATE FOREIGN TABLE shop.remote_child () INHERITS (shop.base) SERVER shop_server;
 "#;
 
+/// What `pg_dump` writes about a relation besides creating it: column settings, replica
+/// identity, row-level security and policies, rules, triggers, clustering, index statistics
+/// targets and extended statistics, on objects of [`FIXTURE`]. Synthetic data.
+const SETTINGS_AND_OBJECTS: &str = r#"
+CREATE FUNCTION shop.touch() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN RETURN NEW; END$$;
+
+CREATE TABLE shop.tuned (
+    id integer PRIMARY KEY,
+    body text,
+    payload jsonb,
+    n integer CONSTRAINT tuned_n_check CHECK (n > 0),
+    code text NOT NULL
+);
+COMMENT ON TABLE shop.tuned IS 'Tuned';
+COMMENT ON COLUMN shop.tuned.body IS 'Body';
+ALTER TABLE shop.tuned ALTER COLUMN body SET STATISTICS 500;
+ALTER TABLE shop.tuned ALTER COLUMN n SET STATISTICS 0;
+ALTER TABLE shop.tuned ALTER COLUMN body SET STORAGE EXTERNAL;
+ALTER TABLE shop.tuned ALTER COLUMN code SET STORAGE MAIN;
+ALTER TABLE shop.tuned ALTER COLUMN payload SET COMPRESSION pglz;
+ALTER TABLE shop.tuned ALTER COLUMN n SET (n_distinct = 100, n_distinct_inherited = -0.5);
+ALTER TABLE shop.tuned REPLICA IDENTITY FULL;
+ALTER TABLE shop.tuned ENABLE ROW LEVEL SECURITY;
+ALTER TABLE shop.tuned FORCE ROW LEVEL SECURITY;
+CREATE POLICY tuned_read ON shop.tuned FOR SELECT TO pg_monitor, pg_read_all_stats
+    USING (n > 0);
+CREATE POLICY "All rows" ON shop.tuned AS RESTRICTIVE USING (true) WITH CHECK (n < 100);
+CREATE POLICY zz_insert ON shop.tuned FOR INSERT WITH CHECK (code <> '');
+COMMENT ON POLICY tuned_read ON shop.tuned IS 'Monitors read';
+CREATE TRIGGER tuned_touch BEFORE INSERT OR UPDATE OF body ON shop.tuned
+    FOR EACH ROW WHEN (NEW.n > 0) EXECUTE FUNCTION shop.touch();
+COMMENT ON TRIGGER tuned_touch ON shop.tuned IS 'Touches';
+CREATE TRIGGER a_off AFTER DELETE ON shop.tuned
+    FOR EACH STATEMENT EXECUTE FUNCTION shop.touch();
+ALTER TABLE shop.tuned DISABLE TRIGGER a_off;
+CREATE TRIGGER b_always AFTER DELETE ON shop.tuned FOR EACH ROW EXECUTE FUNCTION shop.touch();
+ALTER TABLE shop.tuned ENABLE ALWAYS TRIGGER b_always;
+CREATE TRIGGER c_replica AFTER DELETE ON shop.tuned FOR EACH ROW EXECUTE FUNCTION shop.touch();
+ALTER TABLE shop.tuned ENABLE REPLICA TRIGGER c_replica;
+CREATE RULE tuned_log AS ON DELETE TO shop.tuned DO ALSO NOTIFY tuned;
+COMMENT ON RULE tuned_log ON shop.tuned IS 'Logs';
+CREATE RULE a_quiet AS ON UPDATE TO shop.tuned WHERE NEW.n = 0 DO INSTEAD NOTHING;
+ALTER TABLE shop.tuned DISABLE RULE a_quiet;
+CREATE STATISTICS shop.tuned_stats (dependencies, ndistinct) ON n, code FROM shop.tuned;
+ALTER STATISTICS shop.tuned_stats SET STATISTICS 200;
+COMMENT ON STATISTICS shop.tuned_stats IS 'Pairs';
+CREATE STATISTICS shop.a_expr ON (n * 2), lower(code) FROM shop.tuned;
+CREATE INDEX tuned_n_idx ON shop.tuned (n, lower(code), (n + 1));
+ALTER INDEX shop.tuned_n_idx ALTER COLUMN 3 SET STATISTICS 300;
+ALTER INDEX shop.tuned_n_idx ALTER COLUMN 2 SET STATISTICS 30;
+ALTER TABLE shop.tuned CLUSTER ON tuned_n_idx;
+COMMENT ON INDEX shop.tuned_n_idx IS 'By n';
+
+CREATE TABLE shop.keyed (id integer PRIMARY KEY, k integer NOT NULL);
+CREATE UNIQUE INDEX keyed_k_idx ON shop.keyed (k);
+ALTER TABLE shop.keyed REPLICA IDENTITY USING INDEX keyed_k_idx;
+CREATE TABLE shop.keyed_pk (id integer PRIMARY KEY);
+ALTER TABLE shop.keyed_pk REPLICA IDENTITY USING INDEX keyed_pk_pkey;
+ALTER TABLE shop.keyed_pk CLUSTER ON keyed_pk_pkey;
+COMMENT ON CONSTRAINT keyed_pk_pkey ON shop.keyed_pk IS 'Identity';
+CREATE TABLE shop.nothing (x integer);
+ALTER TABLE shop.nothing REPLICA IDENTITY NOTHING;
+ALTER TABLE shop.nothing ENABLE ROW LEVEL SECURITY;
+CREATE TABLE shop.dupes (x integer);
+INSERT INTO shop.dupes VALUES (1), (1);
+CREATE INDEX dupes_x_idx ON shop.dupes (x);
+
+ALTER VIEW shop.big_orders ALTER COLUMN quantity SET DEFAULT 1;
+CREATE RULE big_orders_delete AS ON DELETE TO shop.big_orders DO INSTEAD NOTHING;
+CREATE TRIGGER big_orders_update INSTEAD OF UPDATE ON shop.big_orders
+    FOR EACH ROW EXECUTE FUNCTION shop.touch();
+
+ALTER MATERIALIZED VIEW shop.order_counts ALTER COLUMN orders SET STATISTICS 50;
+ALTER TABLE shop.order_counts REPLICA IDENTITY FULL;
+ALTER MATERIALIZED VIEW shop.order_counts CLUSTER ON order_counts_customer_idx;
+CREATE STATISTICS shop.order_counts_stats ON customer_id, orders FROM shop.order_counts;
+
+CREATE TRIGGER events_audit AFTER INSERT ON shop.events
+    FOR EACH ROW EXECUTE FUNCTION shop.touch();
+ALTER TABLE shop.events_2025 DISABLE TRIGGER events_audit;
+
+ALTER FOREIGN TABLE shop.supplier_stock ALTER COLUMN quantity SET STATISTICS 10;
+ALTER FOREIGN TABLE shop.supplier_stock ALTER COLUMN note SET STORAGE EXTERNAL;
+CREATE TRIGGER supplier_stock_touch AFTER INSERT ON shop.supplier_stock
+    FOR EACH ROW EXECUTE FUNCTION shop.touch();
+ALTER FOREIGN TABLE shop.supplier_stock DISABLE TRIGGER supplier_stock_touch;
+
+ALTER TABLE shop.base ALTER COLUMN label SET STORAGE EXTERNAL;
+"#;
+
+/// An index whose concurrent build failed, on duplicates: it stays behind, not valid, and
+/// `pg_dump` leaves it out. Run on its own, since a concurrent build can't be part of a
+/// transaction.
+const FAILING_INDEX: &str = "CREATE UNIQUE INDEX CONCURRENTLY dupes_x_key ON shop.dupes (x)";
+
+/// The extended statistics on relations of [`SETTINGS_AND_OBJECTS`], by relation.
+const STATISTICS: [(&str, &[&str]); 2] = [
+    ("shop.tuned", &["a_expr", "tuned_stats"]),
+    ("shop.order_counts", &["order_counts_stats"]),
+];
+
+/// `NOT NULL` constraints with names, comments, `NO INHERIT` and `NOT VALID`: PostgreSQL 18 and
+/// later.
+const NOT_NULL_CONSTRAINTS: &str = r#"
+CREATE TABLE shop.checked (
+    a integer CONSTRAINT a_required NOT NULL,
+    b integer NOT NULL,
+    c integer NOT NULL NO INHERIT,
+    d integer,
+    e integer CONSTRAINT "E required" NOT NULL NO INHERIT,
+    x integer CONSTRAINT checked_x_check CHECK (x > 0)
+);
+COMMENT ON TABLE shop.checked IS 'Not null';
+COMMENT ON COLUMN shop.checked.x IS 'Positive';
+COMMENT ON CONSTRAINT checked_x_check ON shop.checked IS 'Checked';
+COMMENT ON CONSTRAINT checked_b_not_null ON shop.checked IS 'Required';
+COMMENT ON CONSTRAINT a_required ON shop.checked IS 'Named';
+ALTER TABLE shop.checked ADD CONSTRAINT d_later NOT NULL d NOT VALID;
+COMMENT ON CONSTRAINT d_later ON shop.checked IS 'Later';
+CREATE TABLE shop.checked_child (f integer) INHERITS (shop.checked);
+ALTER TABLE shop.checked_child ADD CONSTRAINT f_later NOT NULL f NOT VALID;
+"#;
+
 /// Virtual generated columns: PostgreSQL 18 and later.
 const VIRTUAL: &str = "CREATE TABLE shop.measures (
     a integer,
@@ -385,7 +508,7 @@ const MATCHING_OBJECTS: [(&str, &[(&str, &str)]); 26] = [
 ];
 
 /// The relations whose DDL must match `pg_dump`, as `pg_dump --table` patterns.
-const MATCHING: [&str; 28] = [
+const MATCHING: [&str; 33] = [
     "shop.customers",
     "shop.products",
     "shop.orders",
@@ -414,6 +537,11 @@ const MATCHING: [&str; 28] = [
     "shop.remote_tagged",
     "shop.remote_child",
     "shop.extra_base",
+    "shop.tuned",
+    "shop.keyed",
+    "shop.keyed_pk",
+    "shop.nothing",
+    "shop.dupes",
 ];
 
 struct Fixture {
@@ -445,7 +573,14 @@ impl Fixture {
         }
         if major >= 18 {
             admin.batch_execute(VIRTUAL).await?;
+            admin.batch_execute(NOT_NULL_CONSTRAINTS).await?;
         }
+        admin.batch_execute(SETTINGS_AND_OBJECTS).await?;
+        let failed = admin.batch_execute(FAILING_INDEX).await;
+        assert!(
+            failed.is_err(),
+            "a unique index on duplicates can't be built"
+        );
         admin.batch_execute(ROUTINES_AND_TYPES).await?;
         if major >= 17 {
             admin.batch_execute(DOMAIN_NOT_NULL_COMMENT).await?;
@@ -476,8 +611,8 @@ impl Fixture {
     }
 
     /// What `pg_dump` prints for `relation`, without its comment lines, `SET` statements and
-    /// `\restrict` guards, with statements separated by one blank line.
-    async fn pg_dump(&self, relation: &str) -> TestResult<String> {
+    /// `\restrict` guards, with statements separated by one blank line; and its archive entries.
+    async fn pg_dump(&self, relation: &str) -> TestResult<(String, Vec<DumpEntry>)> {
         let table = format!("--table={relation}");
         let args = ["--schema-only", "--no-owner", "--no-privileges", &table];
         let (server, database) = self
@@ -485,6 +620,7 @@ impl Fixture {
             .as_ref()
             .ok_or("no pg_dump on the shared server")?;
         let dump = server.pg_dump(database, &args).await?;
+        let entries = dump_entries(&dump);
         let kept: Vec<&str> = dump
             .lines()
             .filter(|line| {
@@ -509,7 +645,7 @@ impl Fixture {
                 blank = false;
             }
         }
-        Ok(text.trim_end().to_owned() + "\n")
+        Ok((text.trim_end().to_owned() + "\n", entries))
     }
 
     async fn ddl(&self, relation: &str) -> TestResult<Option<Ddl>> {
@@ -560,6 +696,49 @@ impl Fixture {
         let dump = server.pg_dump(database, &args).await?;
         Ok(dump_entries(&dump))
     }
+}
+
+/// `expected`, what `pg_dump --table` prints for a relation, with the extended statistics
+/// `names` on it added where a dump of their schema puts them: after the relation's indexes,
+/// before its rules, triggers, foreign keys and policies. `pg_dump --table` leaves them out,
+/// since they belong to their schema. `entries` are those of the `--table` dump; `schema`,
+/// those of a dump of the schema.
+fn with_statistics(
+    expected: &str,
+    entries: &[DumpEntry],
+    schema: &[DumpEntry],
+    names: &[&str],
+) -> TestResult<String> {
+    let statistics: Vec<&str> = schema
+        .iter()
+        .filter(|entry| {
+            names.iter().any(|name| {
+                (entry.kind == "STATISTICS" && entry.name == *name)
+                    || (entry.kind == "COMMENT" && entry.name == format!("STATISTICS {name}"))
+            })
+        })
+        .map(|entry| entry.text.as_str())
+        .collect();
+    if statistics.len() < names.len() {
+        return Err(format!("no pg_dump entries for the statistics {names:?}").into());
+    }
+    let block = statistics.join("\n\n");
+    let later = ["RULE", "TRIGGER", "FK CONSTRAINT", "POLICY", "ROW SECURITY"];
+    let Some(next) = entries
+        .iter()
+        .find(|entry| later.contains(&entry.kind.as_str()))
+    else {
+        return Ok(format!("{expected}\n{block}\n"));
+    };
+    let first = next
+        .text
+        .lines()
+        .find(|line| !line.starts_with("SET "))
+        .ok_or("an empty entry")?;
+    let at = expected
+        .find(&format!("\n\n{first}\n"))
+        .ok_or_else(|| format!("no `{first}` in {expected}"))?;
+    Ok(format!("{}\n\n{block}{}", &expected[..at], &expected[at..]))
 }
 
 /// One archive entry of a plain-format dump.
@@ -620,11 +799,15 @@ async fn generated_ddl_matches_pg_dump() -> TestResult<()> {
         relations.push("shop.regenerated");
     }
     if fixture.major >= 18 {
-        relations.push("shop.measures");
+        relations.extend(["shop.measures", "shop.checked", "shop.checked_child"]);
     }
+    let schema = fixture.pg_dump_entries().await?;
     let mut differences = Vec::new();
     for relation in relations {
-        let expected = fixture.pg_dump(relation).await?;
+        let (mut expected, entries) = fixture.pg_dump(relation).await?;
+        if let Some((_, names)) = STATISTICS.iter().find(|(name, _)| *name == relation) {
+            expected = with_statistics(&expected, &entries, &schema, names)?;
+        }
         assert!(
             expected.starts_with("CREATE "),
             "pg_dump of {relation}: {expected}"

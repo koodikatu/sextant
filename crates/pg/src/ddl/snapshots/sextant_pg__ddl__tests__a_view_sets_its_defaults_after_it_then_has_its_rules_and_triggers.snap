@@ -1,0 +1,19 @@
+---
+source: crates/pg/src/ddl/tests.rs
+expression: "render(&view, &keywords())"
+---
+CREATE VIEW shop.big_orders AS
+ SELECT id,
+    quantity
+   FROM shop.orders;
+
+COMMENT ON COLUMN shop.big_orders.quantity IS 'How many';
+
+ALTER TABLE ONLY shop.big_orders ALTER COLUMN quantity SET DEFAULT 1;
+
+ALTER TABLE ONLY shop.big_orders ALTER COLUMN "user" SET DEFAULT 'x'::text;
+
+CREATE RULE big_orders_delete AS
+    ON DELETE TO shop.big_orders DO INSTEAD NOTHING;
+
+CREATE TRIGGER big_orders_update INSTEAD OF UPDATE ON shop.big_orders FOR EACH ROW EXECUTE FUNCTION shop.touch();

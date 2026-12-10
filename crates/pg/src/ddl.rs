@@ -18,9 +18,13 @@
 //! the layout around them is assembled here.
 //!
 //! Every kind of table is covered: ordinary, unlogged, partitioned and foreign tables,
-//! partitions, tables that inherit from others and typed tables (`CREATE TABLE … OF type`). What
-//! `pg_dump` writes for them differs between major versions, so the generator follows the
-//! server's version. Types that have no DDL of their own, such as array types and built-in
+//! partitions, tables that inherit from others and typed tables (`CREATE TABLE … OF type`), with
+//! what `pg_dump` writes about a table besides `CREATE TABLE`: per-column settings, replica
+//! identity, row-level security and its policies, rules, triggers, clustering and extended
+//! statistics. Extended statistics are the one addition to `pg_dump --table`, which leaves them
+//! out because they belong to a schema: they are written as a dump of their schema writes them,
+//! after the relation's indexes. What `pg_dump` writes differs between major versions, so the
+//! generator follows the server's version. Types that have no DDL of their own, such as array types and built-in
 //! pseudo-types, come out as [`Ddl::Unsupported`]. Ownership and privileges are left out, as
 //! with `--no-owner --no-privileges`.
 
@@ -158,6 +162,21 @@ pub(crate) struct Relation {
     pub indexes: Vec<IndexDef>,
     /// For a table, the sequences its columns own; for a sequence, the sequence itself.
     pub sequences: Vec<SequenceDef>,
+    /// For a table or materialized view, `NOTHING` or `FULL` when its replica identity is one of
+    /// these. A replica identity that is an index is said with the index.
+    pub replica_identity: Option<String>,
+    /// Whether row-level security is enabled on the table.
+    pub row_security: bool,
+    /// Whether row-level security applies to the table's owner too.
+    pub force_row_security: bool,
+    /// The extended statistics on the relation.
+    pub statistics: Vec<StatisticsDef>,
+    /// The rules of the relation, other than a view's own `SELECT` rule.
+    pub rules: Vec<RuleDef>,
+    /// The triggers `pg_dump` writes for the relation.
+    pub triggers: Vec<TriggerDef>,
+    /// The table's row security policies.
+    pub policies: Vec<PolicyDef>,
 }
 
 /// Which kind of relation, with what only that kind has.
@@ -227,13 +246,18 @@ pub(crate) struct ColumnDef {
     /// Whether the column is defined by the table itself, not only inherited from a parent.
     pub local: bool,
     pub not_null: bool,
-    /// The name of the `NOT NULL` constraint, when it is not the name PostgreSQL would choose
-    /// (PostgreSQL 18 and later).
+    /// The name of the `NOT NULL` constraint, when it is not the name PostgreSQL would choose or
+    /// the constraint has a comment (PostgreSQL 18 and later).
     pub not_null_name: Option<String>,
     /// Whether the `NOT NULL` constraint is defined by the table itself (PostgreSQL 18 and
     /// later; always false before).
     pub not_null_local: bool,
-    /// Whether a parent has a `NOT NULL` column of this name.
+    /// Whether the `NOT NULL` constraint is `NO INHERIT` (PostgreSQL 18 and later).
+    pub not_null_no_inherit: bool,
+    /// The comment on the `NOT NULL` constraint (PostgreSQL 18 and later).
+    pub not_null_comment: Option<String>,
+    /// Whether a parent has a `NOT NULL` column of this name: from PostgreSQL 18 on, one with a
+    /// valid constraint.
     pub parent_not_null: bool,
     /// Whether a parent has a default, other than a generation expression, for a column of
     /// this name.
@@ -255,12 +279,21 @@ pub(crate) struct ColumnDef {
     /// The collation's schema and name, when it differs from the data type's.
     pub collation: Option<(String, String)>,
     pub comment: Option<String>,
+    /// The statistics target, when it is set.
+    pub statistics: Option<i32>,
+    /// `PLAIN`, `EXTERNAL`, `MAIN` or `EXTENDED`, when it differs from the data type's storage.
+    pub storage: Option<String>,
+    /// `pglz` or `lz4`, when the column has a compression method of its own.
+    pub compression: Option<String>,
+    /// The attribute options, `name=value` separated by `, `; empty if it has none.
+    pub options: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ConstraintDef {
     pub name: String,
-    /// `pg_constraint.contype`: `p`, `u`, `f`, `c` or `x`.
+    /// `pg_constraint.contype`: `p`, `u`, `f`, `c` or `x`, or `n` for a `NOT NULL` constraint that
+    /// is not valid yet.
     pub kind: char,
     /// `pg_get_constraintdef`.
     pub definition: String,
@@ -271,6 +304,10 @@ pub(crate) struct ConstraintDef {
     /// partition of.
     pub has_parent: bool,
     pub comment: Option<String>,
+    /// Whether the table is clustered on the constraint's index.
+    pub clustered: bool,
+    /// Whether the constraint's index is the table's replica identity.
+    pub replica_identity: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -282,6 +319,65 @@ pub(crate) struct IndexDef {
     pub of_constraint: bool,
     /// The schema and name of the partitioned table's index it is attached to, if any.
     pub parent: Option<(String, String)>,
+    pub comment: Option<String>,
+    /// Whether the relation is clustered on the index.
+    pub clustered: bool,
+    /// Whether the index is the table's replica identity.
+    pub replica_identity: bool,
+    /// The statistics targets of its columns, as column number and target, for the columns that
+    /// have one.
+    pub statistics: Vec<(i32, i32)>,
+}
+
+/// An extended statistics object.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct StatisticsDef {
+    pub schema: String,
+    pub name: String,
+    /// `pg_get_statisticsobjdef`.
+    pub definition: String,
+    /// The statistics target, when it is set.
+    pub target: Option<i32>,
+    pub comment: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RuleDef {
+    pub name: String,
+    /// `pg_get_ruledef`, with its final `;`.
+    pub definition: String,
+    /// How it fires, as `ALTER TABLE` sets it: `ENABLE`, `DISABLE`, `ENABLE ALWAYS` or
+    /// `ENABLE REPLICA`.
+    pub firing: String,
+    pub comment: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TriggerDef {
+    pub name: String,
+    /// `pg_get_triggerdef`.
+    pub definition: String,
+    /// How it fires, as `ALTER TABLE` sets it: `ENABLE`, `DISABLE`, `ENABLE ALWAYS` or
+    /// `ENABLE REPLICA`.
+    pub firing: String,
+    /// Whether a partition got it from its parent, which creates it.
+    pub inherited: bool,
+    pub comment: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PolicyDef {
+    pub name: String,
+    /// `SELECT`, `INSERT`, `UPDATE` or `DELETE`; `None` for all commands.
+    pub command: Option<String>,
+    /// Whether it is permissive rather than restrictive.
+    pub permissive: bool,
+    /// The roles it applies to, quoted and separated by `, `; `None` for everyone.
+    pub roles: Option<String>,
+    /// The `USING` expression (`pg_get_expr`).
+    pub using: Option<String>,
+    /// The `WITH CHECK` expression (`pg_get_expr`).
+    pub check: Option<String>,
     pub comment: Option<String>,
 }
 
@@ -330,14 +426,30 @@ pub(crate) fn render(relation: &Relation, keywords: &Keywords) -> String {
             }
             out.push(sql);
             comments(relation, &name, "VIEW", keywords, &mut out);
+            // A view's defaults are for the rows inserted through it, set after it.
+            for column in &relation.columns {
+                if let Some(default) = &column.default {
+                    out.push(format!(
+                        "ALTER TABLE ONLY {name} ALTER COLUMN {} SET DEFAULT {default}",
+                        keywords.quote(&column.name)
+                    ));
+                }
+            }
+            rules_and_triggers(relation, &name, "ALTER TABLE", keywords, &mut out);
         }
         RelationKind::MaterializedView { definition } => {
             let mut sql = format!("CREATE MATERIALIZED VIEW {name}");
             push_options(&mut sql, " ", relation, keywords);
             let _ = write!(sql, " AS\n{}\n  WITH NO DATA", strip_semicolon(definition));
+            let alter = format!("ALTER TABLE ONLY {name}");
+            for column in &relation.columns {
+                column_settings(&mut sql, column, &alter, keywords);
+            }
             out.push(sql);
+            table_settings(relation, &name, &mut out);
             comments(relation, &name, "MATERIALIZED VIEW", keywords, &mut out);
-            indexes(relation, keywords, &mut out);
+            indexes(relation, &name, keywords, &mut out);
+            statistics(relation, keywords, &mut out);
         }
         RelationKind::Sequence => {
             for sequence in &relation.sequences {
@@ -513,17 +625,19 @@ fn table(relation: &Relation, def: &TableDef, name: &str, kw: &Keywords, out: &m
         let _ = write!(sql, "\nOPTIONS (\n    {options}\n)");
     }
     // What `CREATE TABLE` can't say about a column follows in the same entry, without a blank
-    // line: before PostgreSQL 18, the `NOT NULL` of a column the table doesn't write, and a
-    // foreign table's column options.
+    // line: before PostgreSQL 18, the `NOT NULL` of a column the table doesn't write, the
+    // column's settings and a foreign table's column options.
     let fdw_only = if major >= 17 { "ONLY " } else { "" };
+    let alter_only = format!("{alter} ONLY {name}");
     for (column, plan) in relation.columns.iter().zip(&plans) {
         if major < 18 && !plan.written && plan.not_null {
             let _ = write!(
                 sql,
-                ";\n{alter} ONLY {name} ALTER COLUMN {} SET NOT NULL",
+                ";\n{alter_only} ALTER COLUMN {} SET NOT NULL",
                 kw.quote(&column.name)
             );
         }
+        column_settings(&mut sql, column, &alter_only, kw);
         if foreign && !column.fdw_options.is_empty() {
             let _ = write!(
                 sql,
@@ -534,8 +648,17 @@ fn table(relation: &Relation, def: &TableDef, name: &str, kw: &Keywords, out: &m
         }
     }
     out.push(sql);
+    table_settings(relation, name, out);
 
     comments(relation, name, reltype, kw, out);
+    // From PostgreSQL 18 on, a `NOT NULL` constraint can have a comment; it then always has its
+    // name written.
+    for column in relation.columns.iter().filter(|column| column.not_null) {
+        if let Some(constraint) = &column.not_null_name {
+            let target = format!("CONSTRAINT {} ON {name}", kw.quote(constraint));
+            out.comment(&target, column.not_null_comment.as_ref());
+        }
+    }
     for check in checks.iter().filter(|c| c.local) {
         let target = format!("CONSTRAINT {} ON {name}", kw.quote(&check.name));
         out.comment(&target, check.comment.as_ref());
@@ -563,15 +686,22 @@ fn table(relation: &Relation, def: &TableDef, name: &str, kw: &Keywords, out: &m
     let mut later: Vec<&ConstraintDef> = relation
         .constraints
         .iter()
-        .filter(|c| matches!(c.kind, 'p' | 'u' | 'x') || (c.kind == 'c' && !c.validated && c.local))
+        .filter(|c| {
+            matches!(c.kind, 'p' | 'u' | 'x')
+                || (matches!(c.kind, 'c' | 'n') && !c.validated && c.local)
+        })
         .collect();
     later.sort_by(|a, b| a.name.as_bytes().cmp(b.name.as_bytes()));
     for constraint in later {
-        // A check that is not validated yet is added to the table's children too.
-        let only = if constraint.kind == 'c' { "" } else { "ONLY " };
+        // A check or `NOT NULL` that is not validated yet is added to the table's children too.
+        let only = if matches!(constraint.kind, 'c' | 'n') {
+            ""
+        } else {
+            "ONLY "
+        };
         alter_add_constraint(constraint, &format!("{alter} {only}{name}"), name, kw, out);
     }
-    indexes(relation, kw, out);
+    indexes(relation, name, kw, out);
     let mut attached: Vec<(&IndexDef, &(String, String))> = relation
         .indexes
         .iter()
@@ -585,6 +715,8 @@ fn table(relation: &Relation, def: &TableDef, name: &str, kw: &Keywords, out: &m
             kw.qualify(&relation.schema, &index.name)
         ));
     }
+    statistics(relation, kw, out);
+    rules_and_triggers(relation, name, alter, kw, out);
     // A partition's foreign keys come with its parent's. A partitioned table's apply to its
     // partitions; other tables' to the table only.
     let mut foreign_keys: Vec<&ConstraintDef> = relation
@@ -596,6 +728,156 @@ fn table(relation: &Relation, def: &TableDef, name: &str, kw: &Keywords, out: &m
     let only = if partitioned { "" } else { "ONLY " };
     for constraint in foreign_keys {
         alter_add_constraint(constraint, &format!("{alter} {only}{name}"), name, kw, out);
+    }
+    policies(relation, name, kw, out);
+}
+
+/// What `ALTER TABLE` sets for `column` that `CREATE TABLE` can't: its statistics target,
+/// storage, compression and attribute options, each as `;\n{alter} ALTER COLUMN …` after `sql`,
+/// where `alter` is the `ALTER TABLE` part, such as `ALTER TABLE ONLY shop.orders`.
+fn column_settings(sql: &mut String, column: &ColumnDef, alter: &str, kw: &Keywords) {
+    let name = kw.quote(&column.name);
+    if let Some(target) = column.statistics {
+        let _ = write!(
+            sql,
+            ";\n{alter} ALTER COLUMN {name} SET STATISTICS {target}"
+        );
+    }
+    if let Some(storage) = &column.storage {
+        let _ = write!(sql, ";\n{alter} ALTER COLUMN {name} SET STORAGE {storage}");
+    }
+    if let Some(compression) = &column.compression {
+        let _ = write!(
+            sql,
+            ";\n{alter} ALTER COLUMN {name} SET COMPRESSION {compression}"
+        );
+    }
+    if !column.options.is_empty() {
+        let _ = write!(
+            sql,
+            ";\n{alter} ALTER COLUMN {name} SET ({})",
+            column.options
+        );
+    }
+}
+
+/// The settings of a table or materialized view that only `ALTER TABLE` can make: its replica
+/// identity, unless that is an index, and whether row-level security applies to its owner.
+fn table_settings(relation: &Relation, name: &str, out: &mut Statements) {
+    if let Some(identity) = &relation.replica_identity {
+        out.push(format!(
+            "ALTER TABLE ONLY {name} REPLICA IDENTITY {identity}"
+        ));
+    }
+    if relation.force_row_security {
+        out.push(format!("ALTER TABLE ONLY {name} FORCE ROW LEVEL SECURITY"));
+    }
+}
+
+/// The extended statistics on the relation, ordered by schema and name as a dump of their
+/// schemas orders them, with their targets and comments.
+fn statistics(relation: &Relation, kw: &Keywords, out: &mut Statements) {
+    let mut statistics: Vec<&StatisticsDef> = relation.statistics.iter().collect();
+    statistics.sort_by(|a, b| {
+        (a.schema.as_bytes(), a.name.as_bytes()).cmp(&(b.schema.as_bytes(), b.name.as_bytes()))
+    });
+    for object in statistics {
+        let name = kw.qualify(&object.schema, &object.name);
+        let mut sql = object.definition.clone();
+        if let Some(target) = object.target {
+            let _ = write!(sql, ";\nALTER STATISTICS {name} SET STATISTICS {target}");
+        }
+        out.push(sql);
+        out.comment(&format!("STATISTICS {name}"), object.comment.as_ref());
+    }
+}
+
+/// The relation's rules, then its triggers, each ordered by name, with how they fire when that
+/// isn't the default, and their comments. `alter` is how a trigger's firing is changed:
+/// `ALTER TABLE` or `ALTER FOREIGN TABLE`.
+fn rules_and_triggers(
+    relation: &Relation,
+    name: &str,
+    alter: &str,
+    kw: &Keywords,
+    out: &mut Statements,
+) {
+    let mut rules: Vec<&RuleDef> = relation.rules.iter().collect();
+    rules.sort_by(|a, b| a.name.as_bytes().cmp(b.name.as_bytes()));
+    for rule in rules {
+        let mut sql = strip_semicolon(&rule.definition).to_owned();
+        if rule.firing != "ENABLE" {
+            let _ = write!(
+                sql,
+                ";\nALTER TABLE {name} {} RULE {}",
+                rule.firing,
+                kw.quote(&rule.name)
+            );
+        }
+        out.push(sql);
+        let target = format!("RULE {} ON {name}", kw.quote(&rule.name));
+        out.comment(&target, rule.comment.as_ref());
+    }
+    let mut triggers: Vec<&TriggerDef> = relation.triggers.iter().collect();
+    triggers.sort_by(|a, b| a.name.as_bytes().cmp(b.name.as_bytes()));
+    for trigger in triggers {
+        // A partition's copy of its parent's trigger exists already: only how it fires is set.
+        if !trigger.inherited {
+            out.push(trigger.definition.clone());
+        }
+        if trigger.inherited || trigger.firing != "ENABLE" {
+            out.push(format!(
+                "{alter} {name} {} TRIGGER {}",
+                trigger.firing,
+                kw.quote(&trigger.name)
+            ));
+        }
+        let target = format!("TRIGGER {} ON {name}", kw.quote(&trigger.name));
+        out.comment(&target, trigger.comment.as_ref());
+    }
+}
+
+/// The table's row security policies, with their comments, and whether row-level security is
+/// enabled, which `pg_dump` orders among the policies by the table's name.
+fn policies(relation: &Relation, name: &str, kw: &Keywords, out: &mut Statements) {
+    let mut entries: Vec<(&str, Option<&PolicyDef>)> = relation
+        .policies
+        .iter()
+        .map(|policy| (policy.name.as_str(), Some(policy)))
+        .collect();
+    if relation.row_security {
+        entries.push((relation.name.as_str(), None));
+    }
+    entries.sort_by(|a, b| {
+        a.0.as_bytes()
+            .cmp(b.0.as_bytes())
+            .then(a.1.is_some().cmp(&b.1.is_some()))
+    });
+    for (_, policy) in entries {
+        let Some(policy) = policy else {
+            out.push(format!("ALTER TABLE {name} ENABLE ROW LEVEL SECURITY"));
+            continue;
+        };
+        let policy_name = kw.quote(&policy.name);
+        let mut sql = format!("CREATE POLICY {policy_name} ON {name}");
+        if !policy.permissive {
+            sql.push_str(" AS RESTRICTIVE");
+        }
+        if let Some(command) = &policy.command {
+            let _ = write!(sql, " FOR {command}");
+        }
+        if let Some(roles) = &policy.roles {
+            let _ = write!(sql, " TO {roles}");
+        }
+        if let Some(using) = &policy.using {
+            let _ = write!(sql, " USING ({using})");
+        }
+        if let Some(check) = &policy.check {
+            let _ = write!(sql, " WITH CHECK ({check})");
+        }
+        out.push(sql);
+        let target = format!("POLICY {policy_name} ON {name}");
+        out.comment(&target, policy.comment.as_ref());
     }
 }
 
@@ -631,6 +913,9 @@ fn column_line(
             }
             None => line.push_str(" NOT NULL"),
         }
+        if column.not_null_no_inherit {
+            line.push_str(" NO INHERIT");
+        }
     }
     if let Some((schema, collation)) = &column.collation {
         let _ = write!(line, " COLLATE {}", kw.qualify(schema, collation));
@@ -652,12 +937,22 @@ fn alter_add_constraint(
         kw.quote(&constraint.name),
         constraint.definition
     ));
+    let index = kw.quote(&constraint.name);
+    if constraint.clustered {
+        out.push(format!("ALTER TABLE {table} CLUSTER ON {index}"));
+    }
+    if constraint.replica_identity {
+        out.push(format!(
+            "ALTER TABLE ONLY {table} REPLICA IDENTITY USING INDEX {index}"
+        ));
+    }
     let target = format!("CONSTRAINT {} ON {table}", kw.quote(&constraint.name));
     out.comment(&target, constraint.comment.as_ref());
 }
 
-/// The indexes that don't belong to a constraint, ordered by name, and their comments.
-fn indexes(relation: &Relation, kw: &Keywords, out: &mut Statements) {
+/// The indexes that don't belong to a constraint, ordered by name, with what is set about them
+/// afterwards and their comments. `name` is the relation's qualified name.
+fn indexes(relation: &Relation, name: &str, kw: &Keywords, out: &mut Statements) {
     let mut indexes: Vec<&IndexDef> = relation
         .indexes
         .iter()
@@ -665,9 +960,27 @@ fn indexes(relation: &Relation, kw: &Keywords, out: &mut Statements) {
         .collect();
     indexes.sort_by(|a, b| a.name.as_bytes().cmp(b.name.as_bytes()));
     for index in indexes {
-        out.push(index.definition.clone());
-        let target = format!("INDEX {}", kw.qualify(&relation.schema, &index.name));
-        out.comment(&target, index.comment.as_ref());
+        let qualified = kw.qualify(&relation.schema, &index.name);
+        let mut sql = index.definition.clone();
+        // Clustering starts a statement of its own, which the statistics targets follow.
+        if index.clustered {
+            out.push(sql);
+            sql = format!("ALTER TABLE {name} CLUSTER ON {}", kw.quote(&index.name));
+        }
+        for (column, target) in &index.statistics {
+            let _ = write!(
+                sql,
+                ";\nALTER INDEX {qualified} ALTER COLUMN {column} SET STATISTICS {target}"
+            );
+        }
+        out.push(sql);
+        if index.replica_identity {
+            out.push(format!(
+                "ALTER TABLE ONLY {name} REPLICA IDENTITY USING INDEX {}",
+                kw.quote(&index.name)
+            ));
+        }
+        out.comment(&format!("INDEX {qualified}"), index.comment.as_ref());
     }
 }
 

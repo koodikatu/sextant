@@ -2,12 +2,11 @@
 source: crates/pg/src/introspect/catalog.rs
 expression: "Catalog::new(version).sql(Query::DdlColumns)"
 ---
-SELECT a.attname::text, format_type(a.atttypid, a.atttypmod), a.attnotnull,
-       (SELECT nn.conname::text
-        FROM pg_constraint nn
-        JOIN pg_class r ON r.oid = nn.conrelid
-        WHERE nn.conrelid = a.attrelid AND nn.contype = 'n' AND nn.conkey[1] = a.attnum
-          AND nn.conname::text <> r.relname::text || '_' || a.attname::text || '_not_null'),
+SELECT a.attname::text, format_type(a.atttypid, a.atttypmod), coalesce(nn.convalidated, false),
+       CASE WHEN nn.convalidated
+           AND (obj_description(nn.oid, 'pg_constraint') IS NOT NULL
+                OR nn.conname::text <> rel.relname::text || '_' || a.attname::text || '_not_null')
+       THEN nn.conname::text END,
        pg_get_expr(d.adbin, d.adrelid),
        EXISTS (
            SELECT 1
@@ -20,23 +19,36 @@ SELECT a.attname::text, format_type(a.atttypid, a.atttypmod), a.attnotnull,
              AND uses.refclassid = 'pg_class'::regclass),
        a.attgenerated::text, coll_ns.nspname::text, coll.collname::text,
        col_description(a.attrelid, a.attnum),
-       a.attislocal, coalesce((SELECT nn.conislocal
-          FROM pg_constraint nn
-          WHERE nn.conrelid = a.attrelid AND nn.contype = 'n' AND nn.conkey[1] = a.attnum),
-         false),
+       a.attislocal, coalesce(nn.conislocal, false),
        coalesce(parent.not_null, false), coalesce(parent.has_default, false),
        coalesce(parent.generated_same, false), coalesce(parent.generated_differs, false),
        array_to_string(ARRAY(
            SELECT quote_ident(option_name) || ' ' || quote_literal(option_value)
            FROM pg_options_to_table(a.attfdwoptions)
-           ORDER BY option_name), E',\n    ')
+           ORDER BY option_name), E',\n    '),
+       coalesce(nn.connoinherit, false), CASE WHEN nn.convalidated THEN obj_description(nn.oid, 'pg_constraint') END,
+       CASE WHEN a.attstattarget >= 0 THEN a.attstattarget::int4 END,
+       CASE WHEN a.attstorage <> t.typstorage THEN
+           CASE a.attstorage WHEN 'p' THEN 'PLAIN' WHEN 'e' THEN 'EXTERNAL'
+                             WHEN 'm' THEN 'MAIN' WHEN 'x' THEN 'EXTENDED' END
+       END,
+       CASE a.attcompression WHEN 'p' THEN 'pglz' WHEN 'l' THEN 'lz4' END,
+       array_to_string(ARRAY(
+           SELECT option FROM unnest(a.attoptions) option
+           WHERE substr(option, 1, 10) <> 'pg_attver='), ', ')
 FROM pg_attribute a
+JOIN pg_class rel ON rel.oid = a.attrelid
 JOIN pg_type t ON t.oid = a.atttypid
+LEFT JOIN pg_constraint nn
+       ON nn.conrelid = a.attrelid AND nn.contype = 'n' AND nn.conkey = ARRAY[a.attnum]
 LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
 LEFT JOIN pg_collation coll ON coll.oid = a.attcollation AND a.attcollation <> t.typcollation
 LEFT JOIN pg_namespace coll_ns ON coll_ns.oid = coll.collnamespace
 LEFT JOIN LATERAL (
-    SELECT bool_or(pa.attnotnull) AS not_null,
+    SELECT bool_or(EXISTS (SELECT 1
+                           FROM pg_constraint pn
+                           WHERE pn.conrelid = pa.attrelid AND pn.contype = 'n'
+                             AND pn.conkey = ARRAY[pa.attnum] AND pn.convalidated)) AS not_null,
            bool_or(pd.oid IS NOT NULL AND pa.attgenerated = '') AS has_default,
            bool_or(pa.attgenerated <> ''
                    AND pg_get_expr(pd.adbin, pd.adrelid) = pg_get_expr(d.adbin, d.adrelid))

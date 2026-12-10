@@ -1,0 +1,28 @@
+---
+source: crates/pg/src/ddl/tests.rs
+expression: "render(&table, &keywords())"
+---
+CREATE TABLE shop.checked (
+    a integer CONSTRAINT a_required NOT NULL,
+    b integer CONSTRAINT checked_b_not_null NOT NULL,
+    c integer NOT NULL NO INHERIT,
+    d integer,
+    e integer CONSTRAINT "E required" NOT NULL NO INHERIT,
+    x integer,
+    CONSTRAINT checked_x_check CHECK ((x > 0))
+);
+
+COMMENT ON TABLE shop.checked IS 'Not null';
+
+COMMENT ON COLUMN shop.checked.x IS 'Positive';
+
+COMMENT ON CONSTRAINT a_required ON shop.checked IS 'Named';
+
+COMMENT ON CONSTRAINT checked_b_not_null ON shop.checked IS 'Required';
+
+COMMENT ON CONSTRAINT checked_x_check ON shop.checked IS 'Checked';
+
+ALTER TABLE shop.checked
+    ADD CONSTRAINT d_later NOT NULL d NOT VALID;
+
+COMMENT ON CONSTRAINT d_later ON shop.checked IS 'Later';
