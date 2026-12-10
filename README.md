@@ -1,4 +1,9 @@
-# Sextant
+<h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/logo/sextant-logo-dark.svg">
+    <img alt="Sextant" src="assets/logo/sextant-logo.svg" width="295">
+  </picture>
+</h1>
 
 A fast, modern, keyboard-first PostgreSQL client, built in Rust with [gpui](https://gpui.rs) and
 [gpui-kit](https://gpui-kit.com).
