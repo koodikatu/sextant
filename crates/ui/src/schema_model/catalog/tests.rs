@@ -107,3 +107,76 @@ fn results_for_lists_not_loading_or_of_the_wrong_kind_are_dropped() {
     assert_eq!(catalog.state(TABLES), &LoadState::NotLoaded);
     assert!(!catalog.cancel(Container::Folder(Oid(1), SchemaObjectKind::View)));
 }
+
+#[test]
+fn the_revision_changes_only_with_the_schemas_and_objects() {
+    let mut catalog = Catalog::default();
+    let objects = |items: Vec<SchemaObject>, next: bool| {
+        let next = next.then(|| PageCursor::after(items[items.len() - 1].id()));
+        Ok(Loaded::Objects(Page { items, next }))
+    };
+    let mut revision = catalog.revision();
+    let mut changed = |catalog: &Catalog| {
+        let now = catalog.revision();
+        std::mem::replace(&mut revision, now) != now
+    };
+
+    // Starting, failing and cancelling loads, and loading the databases, change no object.
+    catalog.start_first(Container::Root, 10);
+    catalog.start_first(TABLES, 1);
+    catalog.cancel(TABLES);
+    catalog.start_first(Container::Databases, 10);
+    catalog.finish(Container::Databases, Ok(Loaded::Databases(vec![])));
+    catalog.finish(Container::Root, Err("gone".into()));
+    assert!(catalog.load_everything(10).is_empty());
+    assert!(!changed(&catalog));
+    assert_eq!(catalog.generation(TABLES), 0, "never loaded");
+
+    catalog.start_first(Container::Root, 10);
+    catalog.finish(
+        Container::Root,
+        Ok(Loaded::Schemas(Page {
+            items: vec![schema(PUBLIC, "public")],
+            next: None,
+        })),
+    );
+    assert!(changed(&catalog));
+
+    // The first page replaces the folder's items; the next one adds to them.
+    catalog.start_first(TABLES, 1);
+    catalog.finish(TABLES, objects(vec![table(1, "orders")], true));
+    assert!(changed(&catalog));
+    let first = catalog.generation(TABLES);
+    assert_ne!(first, 0);
+    catalog.start_next(TABLES, 1);
+    catalog.finish(TABLES, objects(vec![table(2, "refunds")], false));
+    assert!(changed(&catalog));
+    assert_eq!(catalog.generation(TABLES), first, "a page was only added");
+
+    // A dropped result changes nothing.
+    assert!(!catalog.finish(TABLES, objects(vec![table(3, "late")], false)));
+    catalog.start_first(TABLES, 1);
+    catalog.finish(TABLES, Err("gone".into()));
+    assert!(!changed(&catalog));
+    assert_eq!(catalog.generation(TABLES), first);
+
+    // Loading the folder again replaces its items, even with the same objects.
+    catalog.start_first(TABLES, 1);
+    catalog.finish(TABLES, objects(vec![table(1, "orders")], false));
+    assert!(changed(&catalog));
+    assert_ne!(catalog.generation(TABLES), first);
+
+    // A copy changes on its own, never to a number the original had.
+    let mut copy = catalog.clone();
+    copy.start_first(TABLES, 1);
+    copy.finish(TABLES, objects(vec![table(4, "copied")], false));
+    catalog.start_first(TABLES, 1);
+    catalog.finish(TABLES, objects(vec![table(5, "kept")], false));
+    assert_ne!(copy.revision(), catalog.revision());
+    assert_ne!(copy.generation(TABLES), catalog.generation(TABLES));
+    assert_ne!(catalog.generation(Container::Root), 0);
+    assert_eq!(
+        catalog.generation(Container::Folder(PUBLIC, SchemaObjectKind::View)),
+        0
+    );
+}
