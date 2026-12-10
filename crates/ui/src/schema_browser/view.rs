@@ -1281,11 +1281,6 @@ fn object_summary(object: &SchemaObject, cx: &App) -> Option<Vec<gpui_kit::AnyEl
 
 fn unsupported_ddl(reason: Unsupported, cx: &App) -> SharedString {
     match reason {
-        Unsupported::PartitionedTable => t!(cx, "schema-ddl-unsupported-partitioned"),
-        Unsupported::Partition => t!(cx, "schema-ddl-unsupported-partition"),
-        Unsupported::ForeignTable => t!(cx, "schema-ddl-unsupported-foreign"),
-        Unsupported::InheritingTable => t!(cx, "schema-ddl-unsupported-inheriting"),
-        Unsupported::TypedTable => t!(cx, "schema-ddl-unsupported-typed"),
         Unsupported::DependentType => t!(cx, "schema-ddl-unsupported-dependent-type"),
         _ => t!(cx, "schema-ddl-not-for-kind"),
     }

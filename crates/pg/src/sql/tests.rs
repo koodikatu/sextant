@@ -1,4 +1,5 @@
 use super::*;
+use crate::lexer::{self, TokenKind};
 use proptest::prelude::*;
 
 /// The SQL of each statement of `text`.
@@ -222,6 +223,30 @@ fn unterminated_quotes_and_comments_run_to_the_end() {
         assert_eq!(statements.len(), 1, "{text}");
         assert!(text.starts_with(statements[0].as_str()), "{text}");
     }
+}
+
+#[test]
+fn a_line_comment_ends_at_a_carriage_return_as_in_postgresql() {
+    // PostgreSQL ends `-- ...` at `\r` as well as `\n`, and so does the editor's lexer.
+    assert_eq!(
+        sql_of("SELECT 1 -- one\r; SELECT 2"),
+        ["SELECT 1", "SELECT 2"]
+    );
+}
+
+#[test]
+fn split_clamps_its_range_to_the_text_and_its_characters() {
+    // `ä` is the bytes 7..9.
+    let text = "SELECT ä; SELECT 2";
+    let ranges = |range: Range<usize>| -> Vec<Range<usize>> {
+        split(text, range).into_iter().map(|s| s.range).collect()
+    };
+    assert_eq!(ranges(0..999), [0..9, 11..19]);
+    assert_eq!(ranges(8..999), [7..9, 11..19]);
+    assert_eq!(ranges(0..8), [Range { start: 0, end: 6 }]);
+    assert!(ranges(30..40).is_empty());
+    let (start, end) = (15, 3);
+    assert!(ranges(start..end).is_empty(), "a reversed range is empty");
 }
 
 #[test]
@@ -486,6 +511,108 @@ fn separator() -> impl Strategy<Value = String> {
     ]
 }
 
+/// A fragment of a script that is likely to confuse a splitter: openings and closings of
+/// strings, quoted identifiers, dollar quotes and comments, function bodies, `COPY` data and
+/// its end marker, and characters that might end any of them.
+fn tricky_fragment() -> impl Strategy<Value = String> {
+    prop_oneof![
+        4 => "[a-z;'\"$()\\\\/*:.E&U \n\r-]{1,6}",
+        1 => prop::sample::select(vec![
+            ";",
+            "$$",
+            "$a$",
+            "$1",
+            "E'",
+            "U&'",
+            "U&\"",
+            "/*",
+            "*/",
+            "--",
+            "\\.\n",
+            "\n\\.\r\n",
+            "COPY t FROM STDIN;\n",
+            "COPY t TO STDOUT",
+            "CREATE FUNCTION f() BEGIN ATOMIC ",
+            "CASE ",
+            " END",
+            "ä€",
+        ])
+        .prop_map(str::to_owned),
+    ]
+}
+
+/// The tokens of `text` that aren't white space or comments, as `lexer::tokenize` reads them
+/// when it starts at byte `from`, with offsets into all of `text`.
+fn significant_tokens(text: &str, from: usize) -> Vec<(TokenKind, Range<usize>)> {
+    lexer::tokenize(&text[from..])
+        .filter(|token| !token.kind().is_trivia())
+        .map(|token| (token.kind(), token.start() + from..token.end() + from))
+        .collect()
+}
+
+/// Where lexing starts again after the data of a `COPY ... FROM STDIN` statement: after the
+/// `\.` line that ends the data, or at the end of the text.
+fn after_copy_data(text: &str, data: &Range<usize>) -> usize {
+    text[data.end..]
+        .find('\n')
+        .map_or(text.len(), |at| data.end + at + 1)
+}
+
+/// Checks that the statements of `text` start and end on tokens of `lexer::tokenize`, and that
+/// what separates them, outside `COPY` data, is `;` tokens of that lexer.
+fn check_boundaries_are_lexer_semicolons(text: &str) -> Result<(), TestCaseError> {
+    let script = Script::new(text);
+    let statements = script.statements();
+    let mut tokens = significant_tokens(text, 0);
+    let is_semicolon = |token: &(TokenKind, Range<usize>)| token.0 == TokenKind::Semicolon;
+    for (index, statement) in statements.iter().enumerate() {
+        let first = tokens
+            .iter()
+            .position(|(_, range)| range.start == statement.range.start);
+        let last = tokens
+            .iter()
+            .position(|(_, range)| range.end == statement.range.end);
+        let (Some(first), Some(last)) = (first, last) else {
+            return Err(TestCaseError::fail(format!(
+                "statement {index} at {:?} is not on lexer tokens",
+                statement.range
+            )));
+        };
+        prop_assert!(first <= last);
+        prop_assert!(
+            tokens[..first].iter().all(is_semicolon),
+            "only `;` tokens come before statement {} at {:?}",
+            index,
+            statement.range
+        );
+        let after = tokens.get(last + 1);
+        prop_assert!(
+            after.is_none_or(is_semicolon),
+            "statement {} at {:?} ends at a `;` token, not {:?}",
+            index,
+            statement.range,
+            after
+        );
+        prop_assert!(
+            after.is_some() || index + 1 == statements.len(),
+            "only the last statement ends without a `;`"
+        );
+        match &statement.kind {
+            StatementKind::CopyFromStdin { data } => {
+                tokens = significant_tokens(text, after_copy_data(text, data));
+            }
+            StatementKind::Sql | StatementKind::CopyToStdout => {
+                tokens.drain(..=last);
+            }
+        }
+    }
+    prop_assert!(
+        tokens.iter().all(is_semicolon),
+        "only `;` tokens follow the last statement"
+    );
+    Ok(())
+}
+
 proptest! {
     #[test]
     fn generated_scripts_split_into_their_statements(
@@ -524,6 +651,22 @@ proptest! {
                 previous_end = range.end;
             }
         }
+    }
+
+    /// The splitter and the editor's lexer agree on every `;`: each statement boundary, outside
+    /// `COPY` data, is at a `;` token of `sextant_pg::lexer`.
+    #[test]
+    fn statement_boundaries_are_semicolon_tokens_of_the_lexer(
+        fragments in prop::collection::vec(tricky_fragment(), 0..24),
+    ) {
+        check_boundaries_are_lexer_semicolons(&fragments.concat())?;
+    }
+
+    #[test]
+    fn statement_boundaries_in_any_text_are_semicolon_tokens_of_the_lexer(
+        text in "(?s).{0,80}",
+    ) {
+        check_boundaries_are_lexer_semicolons(&text)?;
     }
 
     #[test]

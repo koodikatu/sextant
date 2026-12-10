@@ -17,10 +17,12 @@
 //! `pg_get_function_sqlbody`), called as `pg_dump` calls them, so they match it exactly. Only
 //! the layout around them is assembled here.
 //!
-//! Not every object is covered yet: partitioned tables, partitions, foreign tables, tables
-//! that inherit from another table and typed tables come out as [`Ddl::Unsupported`]. So do
-//! the types that have no DDL of their own, such as array types and built-in pseudo-types.
-//! Ownership and privileges are left out, as with `--no-owner --no-privileges`.
+//! Every kind of table is covered: ordinary, unlogged, partitioned and foreign tables,
+//! partitions, tables that inherit from others and typed tables (`CREATE TABLE … OF type`). What
+//! `pg_dump` writes for them differs between major versions, so the generator follows the
+//! server's version. Types that have no DDL of their own, such as array types and built-in
+//! pseudo-types, come out as [`Ddl::Unsupported`]. Ownership and privileges are left out, as
+//! with `--no-owner --no-privileges`.
 
 use std::borrow::Cow;
 use std::collections::HashSet;
@@ -63,16 +65,6 @@ pub enum Ddl {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Unsupported {
-    /// A partitioned table.
-    PartitionedTable,
-    /// A partition of a partitioned table.
-    Partition,
-    /// A foreign table.
-    ForeignTable,
-    /// A table that inherits from another table.
-    InheritingTable,
-    /// A table created from a composite type (`CREATE TABLE … OF type`).
-    TypedTable,
     /// A relation that is not a table, view, materialized view or sequence, such as an index.
     OtherRelation,
     /// A data type that has no DDL of its own: an array or multirange type, the row type of a
@@ -148,6 +140,8 @@ pub fn quote_literal(text: &str) -> String {
 /// What `pg_dump` reads about a relation, as the DDL loader found it in the catalogs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Relation {
+    /// The server's major version, such as 17: the `pg_dump` whose output to match.
+    pub major: u32,
     pub schema: String,
     pub name: String,
     pub kind: RelationKind,
@@ -160,7 +154,7 @@ pub(crate) struct Relation {
     pub columns: Vec<ColumnDef>,
     /// The constraints other than `NOT NULL`.
     pub constraints: Vec<ConstraintDef>,
-    /// The indexes that don't belong to a constraint.
+    /// The indexes, including those of a constraint.
     pub indexes: Vec<IndexDef>,
     /// For a table, the sequences its columns own; for a sequence, the sequence itself.
     pub sequences: Vec<SequenceDef>,
@@ -169,9 +163,7 @@ pub(crate) struct Relation {
 /// Which kind of relation, with what only that kind has.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum RelationKind {
-    Table {
-        unlogged: bool,
-    },
+    Table(TableDef),
     View {
         /// `pg_get_viewdef`, with its final `;`.
         definition: String,
@@ -185,15 +177,74 @@ pub(crate) enum RelationKind {
     Sequence,
 }
 
+/// What a table has besides its columns and constraints: an ordinary, partitioned or foreign
+/// table, which may be a partition, inherit from other tables or be typed.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct TableDef {
+    pub unlogged: bool,
+    pub storage: TableStorage,
+    /// For a typed table, its type (`format_type`).
+    pub of_type: Option<String>,
+    /// For a table that inherits from others, their schemas and names, in order. Empty for a
+    /// partition, whose parent is in `partition_of`.
+    pub inherits: Vec<(String, String)>,
+    /// For a partition, its parent and bound.
+    pub partition_of: Option<PartitionOf>,
+}
+
+/// Where a table's rows are.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) enum TableStorage {
+    #[default]
+    Heap,
+    /// A partitioned table: its rows are in its partitions.
+    Partitioned {
+        /// `pg_get_partkeydef`, such as `RANGE (at)`.
+        key: String,
+    },
+    /// A foreign table.
+    Foreign {
+        server: String,
+        /// The table's options, `name 'value'`, one per line as `pg_dump` lists them; empty if
+        /// it has none.
+        options: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PartitionOf {
+    pub schema: String,
+    pub name: String,
+    /// `pg_get_expr` of the partition bound, such as `FOR VALUES IN (1)` or `DEFAULT`.
+    pub bound: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ColumnDef {
     pub name: String,
     /// `format_type`.
     pub data_type: String,
+    /// Whether the column is defined by the table itself, not only inherited from a parent.
+    pub local: bool,
     pub not_null: bool,
     /// The name of the `NOT NULL` constraint, when it is not the name PostgreSQL would choose
     /// (PostgreSQL 18 and later).
     pub not_null_name: Option<String>,
+    /// Whether the `NOT NULL` constraint is defined by the table itself (PostgreSQL 18 and
+    /// later; always false before).
+    pub not_null_local: bool,
+    /// Whether a parent has a `NOT NULL` column of this name.
+    pub parent_not_null: bool,
+    /// Whether a parent has a default, other than a generation expression, for a column of
+    /// this name.
+    pub parent_default: bool,
+    /// Whether a parent generates a column of this name with the same expression.
+    pub parent_generated_same: bool,
+    /// Whether a parent generates a column of this name with a different expression.
+    pub parent_generated_differs: bool,
+    /// A foreign table column's options, `name 'value'`, one per line as `pg_dump` lists them;
+    /// empty if it has none.
+    pub fdw_options: String,
     /// The default, or the generation expression of a generated column (`pg_get_expr`).
     pub default: Option<String>,
     /// Whether the default uses a sequence this table owns. `pg_dump` then sets it in a
@@ -214,6 +265,11 @@ pub(crate) struct ConstraintDef {
     /// `pg_get_constraintdef`.
     pub definition: String,
     pub validated: bool,
+    /// Whether the table defines it itself, rather than only inheriting it.
+    pub local: bool,
+    /// Whether it was created for the constraint of a partitioned table this table is a
+    /// partition of.
+    pub has_parent: bool,
     pub comment: Option<String>,
 }
 
@@ -222,6 +278,10 @@ pub(crate) struct IndexDef {
     pub name: String,
     /// `pg_get_indexdef`.
     pub definition: String,
+    /// Whether it is the index of a primary key, unique or exclusion constraint.
+    pub of_constraint: bool,
+    /// The schema and name of the partitioned table's index it is attached to, if any.
+    pub parent: Option<(String, String)>,
     pub comment: Option<String>,
 }
 
@@ -257,7 +317,7 @@ pub(crate) fn render(relation: &Relation, keywords: &Keywords) -> String {
     let mut out = Statements::default();
     let name = keywords.qualify(&relation.schema, &relation.name);
     match &relation.kind {
-        RelationKind::Table { unlogged } => table(relation, &name, *unlogged, keywords, &mut out),
+        RelationKind::Table(def) => table(relation, def, &name, keywords, &mut out),
         RelationKind::View {
             definition,
             check_option,
@@ -312,18 +372,102 @@ impl Statements {
     }
 }
 
-fn table(relation: &Relation, name: &str, unlogged: bool, kw: &Keywords, out: &mut Statements) {
-    let mut lines: Vec<String> = relation
+/// What `pg_dump` writes for one column of a table.
+struct ColumnPlan<'a> {
+    /// Whether the column is written in `CREATE TABLE`, rather than only coming from a parent.
+    written: bool,
+    /// The default or generation expression to write, inline or separately.
+    default: Option<&'a str>,
+    /// Whether to write its `NOT NULL` constraint.
+    not_null: bool,
+}
+
+impl<'a> ColumnPlan<'a> {
+    /// The plan for `column` of `table`, as `pg_dump` of major version `major` makes it.
+    fn new(column: &'a ColumnDef, table: &TableDef, major: u32) -> Self {
+        let partition = table.partition_of.is_some();
+        // A partition is created on its own and attached afterwards, so it writes every column
+        // and constraint itself. Other children leave out what they inherit.
+        let written = column.local || partition;
+        // A child that dropped the default it inherited says so with `DEFAULT NULL`.
+        let mut default = column
+            .default
+            .as_deref()
+            .or(column.parent_default.then_some("NULL"));
+        // A generation expression a child inherits is not repeated. Up to PostgreSQL 15, any
+        // generated parent column counts; from 16 on, only when every parent's expression is
+        // the child's.
+        let inherited_generation = if major >= 16 {
+            column.parent_generated_same && !column.parent_generated_differs
+        } else {
+            column.parent_generated_same || column.parent_generated_differs
+        };
+        if inherited_generation && !partition {
+            default = None;
+        }
+        // An inherited `NOT NULL` is left to the parent. Before PostgreSQL 18, a `NOT NULL`
+        // counts as inherited whenever a parent has one; from 18 on, only when the child doesn't
+        // define it too.
+        let not_null =
+            column.not_null && (partition || column.not_null_local || !column.parent_not_null);
+        Self {
+            written,
+            default,
+            not_null,
+        }
+    }
+
+    /// The default to set in a separate statement after the table and its sequences: one that
+    /// uses a sequence the table owns, or that of a column the table doesn't write.
+    fn separate_default(&self, column: &ColumnDef) -> Option<&'a str> {
+        self.default
+            .filter(|_| column.default_is_separate || !self.written)
+    }
+}
+
+fn table(relation: &Relation, def: &TableDef, name: &str, kw: &Keywords, out: &mut Statements) {
+    let major = relation.major;
+    let typed = def.of_type.is_some();
+    let partitioned = matches!(def.storage, TableStorage::Partitioned { .. });
+    let foreign = matches!(def.storage, TableStorage::Foreign { .. });
+    let alter = if foreign {
+        "ALTER FOREIGN TABLE"
+    } else {
+        "ALTER TABLE"
+    };
+    let plans: Vec<ColumnPlan> = relation
         .columns
         .iter()
-        .map(|column| column_line(column, kw))
+        .map(|column| ColumnPlan::new(column, def, major))
         .collect();
+
+    let mut lines = Vec::new();
+    for (column, plan) in relation.columns.iter().zip(&plans) {
+        if plan.written {
+            let default = plan.default.filter(|_| !column.default_is_separate);
+            // A typed table's columns come from its type: only their options are written.
+            if typed && default.is_none() && !plan.not_null {
+                continue;
+            }
+            lines.push(column_line(column, default, plan.not_null, typed, kw));
+        } else if major >= 18 && plan.not_null {
+            // A column only inherited, with a `NOT NULL` of its own.
+            let mut line = "    ".to_owned();
+            if let Some(constraint) = &column.not_null_name {
+                let _ = write!(line, "CONSTRAINT {} ", kw.quote(constraint));
+            }
+            let _ = write!(line, "NOT NULL {}", kw.quote(&column.name));
+            lines.push(line);
+        }
+    }
     // Valid check constraints are part of the table; the ones not yet validated are added
-    // afterwards, so the existing rows are not checked.
+    // afterwards, so the existing rows are not checked. A partition writes the checks it
+    // inherits too.
+    let partition = def.partition_of.is_some();
     let mut checks: Vec<&ConstraintDef> = relation
         .constraints
         .iter()
-        .filter(|c| c.kind == 'c' && c.validated)
+        .filter(|c| c.kind == 'c' && c.validated && (c.local || partition))
         .collect();
     checks.sort_by(|a, b| a.name.as_bytes().cmp(b.name.as_bytes()));
     lines.extend(
@@ -331,18 +475,68 @@ fn table(relation: &Relation, name: &str, unlogged: bool, kw: &Keywords, out: &m
             .iter()
             .map(|c| format!("    CONSTRAINT {} {}", kw.quote(&c.name), c.definition)),
     );
+
+    // PostgreSQL 18 refuses unlogged partitioned tables, and its `pg_dump` leaves the flag out.
+    let unlogged = def.unlogged && !(partitioned && major >= 18);
     let persistence = if unlogged { "UNLOGGED " } else { "" };
-    let mut sql = format!("CREATE {persistence}TABLE {name} (\n");
-    if !lines.is_empty() {
-        sql.push_str(&lines.join(",\n"));
-        sql.push('\n');
+    let reltype = if foreign { "FOREIGN TABLE" } else { "TABLE" };
+    let mut sql = format!("CREATE {persistence}{reltype} {name}");
+    if let Some(of_type) = &def.of_type {
+        let _ = write!(sql, " OF {of_type}");
     }
-    sql.push(')');
+    if !lines.is_empty() {
+        let _ = write!(sql, " (\n{}\n)", lines.join(",\n"));
+    } else if !typed {
+        sql.push_str(" (\n)");
+    }
+    if !def.inherits.is_empty() {
+        let parents: Vec<String> = def
+            .inherits
+            .iter()
+            .map(|(schema, parent)| kw.qualify(schema, parent))
+            .collect();
+        let _ = write!(sql, "\nINHERITS ({})", parents.join(", "));
+    }
+    match &def.storage {
+        TableStorage::Heap => {}
+        TableStorage::Partitioned { key } => {
+            let _ = write!(sql, "\nPARTITION BY {key}");
+        }
+        TableStorage::Foreign { server, .. } => {
+            let _ = write!(sql, "\nSERVER {}", kw.quote(server));
+        }
+    }
     push_options(&mut sql, "\n", relation, kw);
+    if let TableStorage::Foreign { options, .. } = &def.storage
+        && !options.is_empty()
+    {
+        let _ = write!(sql, "\nOPTIONS (\n    {options}\n)");
+    }
+    // What `CREATE TABLE` can't say about a column follows in the same entry, without a blank
+    // line: before PostgreSQL 18, the `NOT NULL` of a column the table doesn't write, and a
+    // foreign table's column options.
+    let fdw_only = if major >= 17 { "ONLY " } else { "" };
+    for (column, plan) in relation.columns.iter().zip(&plans) {
+        if major < 18 && !plan.written && plan.not_null {
+            let _ = write!(
+                sql,
+                ";\n{alter} ONLY {name} ALTER COLUMN {} SET NOT NULL",
+                kw.quote(&column.name)
+            );
+        }
+        if foreign && !column.fdw_options.is_empty() {
+            let _ = write!(
+                sql,
+                ";\nALTER FOREIGN TABLE {fdw_only}{name} ALTER COLUMN {} OPTIONS (\n    {}\n)",
+                kw.quote(&column.name),
+                column.fdw_options
+            );
+        }
+    }
     out.push(sql);
 
-    comments(relation, name, "TABLE", kw, out);
-    for check in &checks {
+    comments(relation, name, reltype, kw, out);
+    for check in checks.iter().filter(|c| c.local) {
         let target = format!("CONSTRAINT {} ON {name}", kw.quote(&check.name));
         out.comment(&target, check.comment.as_ref());
     }
@@ -350,10 +544,17 @@ fn table(relation: &Relation, name: &str, unlogged: bool, kw: &Keywords, out: &m
     for sequence in &relation.sequences {
         sequence_statements(sequence, true, kw, out);
     }
-    for column in relation.columns.iter().filter(|c| c.default_is_separate) {
-        if let Some(default) = &column.default {
+    if let Some(parent) = &def.partition_of {
+        out.push(format!(
+            "ALTER TABLE ONLY {} ATTACH PARTITION {name} {}",
+            kw.qualify(&parent.schema, &parent.name),
+            parent.bound
+        ));
+    }
+    for (column, plan) in relation.columns.iter().zip(&plans) {
+        if let Some(default) = plan.separate_default(column) {
             out.push(format!(
-                "ALTER TABLE ONLY {name} ALTER COLUMN {} SET DEFAULT {default}",
+                "{alter} ONLY {name} ALTER COLUMN {} SET DEFAULT {default}",
                 kw.quote(&column.name)
             ));
         }
@@ -362,39 +563,68 @@ fn table(relation: &Relation, name: &str, unlogged: bool, kw: &Keywords, out: &m
     let mut later: Vec<&ConstraintDef> = relation
         .constraints
         .iter()
-        .filter(|c| matches!(c.kind, 'p' | 'u' | 'x') || (c.kind == 'c' && !c.validated))
+        .filter(|c| matches!(c.kind, 'p' | 'u' | 'x') || (c.kind == 'c' && !c.validated && c.local))
         .collect();
     later.sort_by(|a, b| a.name.as_bytes().cmp(b.name.as_bytes()));
     for constraint in later {
-        alter_add_constraint(constraint, name, kw, out);
+        // A check that is not validated yet is added to the table's children too.
+        let only = if constraint.kind == 'c' { "" } else { "ONLY " };
+        alter_add_constraint(constraint, &format!("{alter} {only}{name}"), name, kw, out);
     }
     indexes(relation, kw, out);
-    let mut foreign: Vec<&ConstraintDef> = relation
+    let mut attached: Vec<(&IndexDef, &(String, String))> = relation
+        .indexes
+        .iter()
+        .filter_map(|index| index.parent.as_ref().map(|parent| (index, parent)))
+        .collect();
+    attached.sort_by(|a, b| a.0.name.as_bytes().cmp(b.0.name.as_bytes()));
+    for (index, (schema, parent)) in attached {
+        out.push(format!(
+            "ALTER INDEX {} ATTACH PARTITION {}",
+            kw.qualify(schema, parent),
+            kw.qualify(&relation.schema, &index.name)
+        ));
+    }
+    // A partition's foreign keys come with its parent's. A partitioned table's apply to its
+    // partitions; other tables' to the table only.
+    let mut foreign_keys: Vec<&ConstraintDef> = relation
         .constraints
         .iter()
-        .filter(|c| c.kind == 'f')
+        .filter(|c| c.kind == 'f' && !c.has_parent)
         .collect();
-    foreign.sort_by(|a, b| a.name.as_bytes().cmp(b.name.as_bytes()));
-    for constraint in foreign {
-        alter_add_constraint(constraint, name, kw, out);
+    foreign_keys.sort_by(|a, b| a.name.as_bytes().cmp(b.name.as_bytes()));
+    let only = if partitioned { "" } else { "ONLY " };
+    for constraint in foreign_keys {
+        alter_add_constraint(constraint, &format!("{alter} {only}{name}"), name, kw, out);
     }
 }
 
-fn column_line(column: &ColumnDef, kw: &Keywords) -> String {
-    let mut line = format!("    {} {}", kw.quote(&column.name), column.data_type);
-    match (column.generated.as_str(), &column.default) {
+/// A column in `CREATE TABLE`. A typed table's column leaves out its type, which comes from
+/// the table's type.
+fn column_line(
+    column: &ColumnDef,
+    default: Option<&str>,
+    not_null: bool,
+    typed: bool,
+    kw: &Keywords,
+) -> String {
+    let mut line = format!("    {}", kw.quote(&column.name));
+    if !typed {
+        let _ = write!(line, " {}", column.data_type);
+    }
+    match (column.generated.as_str(), default) {
         ("s", Some(expression)) => {
             let _ = write!(line, " GENERATED ALWAYS AS ({expression}) STORED");
         }
         ("v", Some(expression)) => {
             let _ = write!(line, " GENERATED ALWAYS AS ({expression})");
         }
-        (_, Some(default)) if !column.default_is_separate => {
+        (_, Some(default)) => {
             let _ = write!(line, " DEFAULT {default}");
         }
         _ => {}
     }
-    if column.not_null {
+    if not_null {
         match &column.not_null_name {
             Some(constraint) => {
                 let _ = write!(line, " CONSTRAINT {} NOT NULL", kw.quote(constraint));
@@ -408,17 +638,17 @@ fn column_line(column: &ColumnDef, kw: &Keywords) -> String {
     line
 }
 
-/// `ALTER TABLE ONLY t ADD CONSTRAINT …` and its comment. A check that is not validated yet is
-/// added to the table's children too, as `pg_dump` does.
+/// `{alter}\n    ADD CONSTRAINT …` and the constraint's comment, where `alter` is the
+/// `ALTER TABLE` part, such as `ALTER TABLE ONLY shop.orders`.
 fn alter_add_constraint(
     constraint: &ConstraintDef,
+    alter: &str,
     table: &str,
     kw: &Keywords,
     out: &mut Statements,
 ) {
-    let only = if constraint.kind == 'c' { "" } else { "ONLY " };
     out.push(format!(
-        "ALTER TABLE {only}{table}\n    ADD CONSTRAINT {} {}",
+        "{alter}\n    ADD CONSTRAINT {} {}",
         kw.quote(&constraint.name),
         constraint.definition
     ));
@@ -426,8 +656,13 @@ fn alter_add_constraint(
     out.comment(&target, constraint.comment.as_ref());
 }
 
+/// The indexes that don't belong to a constraint, ordered by name, and their comments.
 fn indexes(relation: &Relation, kw: &Keywords, out: &mut Statements) {
-    let mut indexes: Vec<&IndexDef> = relation.indexes.iter().collect();
+    let mut indexes: Vec<&IndexDef> = relation
+        .indexes
+        .iter()
+        .filter(|index| !index.of_constraint)
+        .collect();
     indexes.sort_by(|a, b| a.name.as_bytes().cmp(b.name.as_bytes()));
     for index in indexes {
         out.push(index.definition.clone());

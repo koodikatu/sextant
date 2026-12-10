@@ -78,14 +78,84 @@ CREATE SEQUENCE shop.invoice_numbers AS integer
 COMMENT ON SEQUENCE shop.invoice_numbers IS 'Printed on invoices';
 CREATE UNLOGGED SEQUENCE shop.countdown INCREMENT -1;
 
-CREATE TABLE shop.events (id bigint, at date NOT NULL) PARTITION BY RANGE (at);
-CREATE TABLE shop.events_2026 PARTITION OF shop.events
-    FOR VALUES FROM ('2026-01-01') TO ('2027-01-01');
-CREATE TABLE shop.child (extra integer) INHERITS (shop.scratch);
+CREATE TABLE shop.events (
+    id bigint GENERATED ALWAYS AS IDENTITY,
+    at date NOT NULL,
+    kind text DEFAULT 'misc',
+    customer_id integer REFERENCES shop.customers (id),
+    PRIMARY KEY (id, at),
+    CONSTRAINT events_id_check CHECK (id > 0)
+) PARTITION BY RANGE (at);
+COMMENT ON TABLE shop.events IS 'Partitioned by day';
+CREATE INDEX events_kind_idx ON shop.events (kind);
+ALTER TABLE shop.events ADD CONSTRAINT events_kind_check CHECK (kind <> '') NOT VALID;
+CREATE TABLE shop.events_2026 PARTITION OF shop.events (
+    kind DEFAULT 'new',
+    CONSTRAINT events_2026_kind_check CHECK (kind <> 'old')
+) FOR VALUES FROM ('2026-01-01') TO ('2027-01-01');
+COMMENT ON TABLE shop.events_2026 IS 'This year';
+CREATE INDEX events_2026_at_idx ON shop.events_2026 (at);
+CREATE TABLE shop.events_other PARTITION OF shop.events DEFAULT;
+CREATE TABLE shop.events_2025 (
+    id bigint NOT NULL,
+    at date NOT NULL,
+    kind text,
+    customer_id integer,
+    CONSTRAINT events_id_check CHECK (id > 0),
+    CONSTRAINT events_kind_check CHECK (kind <> '')
+);
+CREATE INDEX events_2025_by_kind ON shop.events_2025 (kind);
+ALTER TABLE shop.events ATTACH PARTITION shop.events_2025
+    FOR VALUES FROM ('2025-01-01') TO ('2026-01-01');
+CREATE TABLE shop.tagged (code text, n integer) PARTITION BY LIST (lower(code));
+CREATE TABLE shop.tagged_ab PARTITION OF shop.tagged
+    FOR VALUES IN ('a', 'b') PARTITION BY HASH (n);
+CREATE TABLE shop.tagged_ab_0 PARTITION OF shop.tagged_ab
+    FOR VALUES WITH (MODULUS 2, REMAINDER 0);
+
+CREATE TABLE shop.base (
+    id integer NOT NULL,
+    label text DEFAULT 'none',
+    total numeric GENERATED ALWAYS AS (id * 2) STORED,
+    CONSTRAINT base_id_check CHECK (id > 0)
+);
+CREATE TABLE shop.extra_base (note text);
+CREATE TABLE shop.child (
+    label text DEFAULT 'child',
+    id integer NOT NULL,
+    extra integer CHECK (extra > 0),
+    CONSTRAINT base_id_check CHECK (id > 0)
+) INHERITS (shop.base, shop.extra_base);
+COMMENT ON TABLE shop.child IS 'Inherits';
+COMMENT ON COLUMN shop.child.note IS 'Inherited';
+CREATE TABLE shop.bare_child () INHERITS (shop.base);
+ALTER TABLE ONLY shop.bare_child ALTER COLUMN label SET DEFAULT 'other';
+ALTER TABLE ONLY shop.bare_child ALTER COLUMN label SET NOT NULL;
+CREATE TABLE shop.no_default_child () INHERITS (shop.base);
+ALTER TABLE ONLY shop.no_default_child ALTER COLUMN label DROP DEFAULT;
+
 CREATE TABLE shop.typed OF shop.address_type;
+CREATE TABLE shop.addresses OF shop.address_type (
+    street WITH OPTIONS NOT NULL DEFAULT 'main',
+    PRIMARY KEY (city),
+    CONSTRAINT addresses_city_check CHECK (city <> '')
+);
+COMMENT ON COLUMN shop.addresses.city IS 'Town';
+
 CREATE FOREIGN DATA WRAPPER shop_wrapper;
 CREATE SERVER shop_server FOREIGN DATA WRAPPER shop_wrapper;
-CREATE FOREIGN TABLE shop.supplier_stock (sku text) SERVER shop_server;
+CREATE FOREIGN TABLE shop.supplier_stock (
+    sku text OPTIONS (column_name 'SKU', "Odd" 'it''s') NOT NULL DEFAULT 'none',
+    quantity integer CHECK (quantity >= 0),
+    note text OPTIONS (column_name 'remarks') COLLATE "C"
+) SERVER shop_server OPTIONS (table_name 'stock', schema_name 'remote');
+COMMENT ON FOREIGN TABLE shop.supplier_stock IS 'At the supplier';
+COMMENT ON COLUMN shop.supplier_stock.sku IS 'Their code';
+ALTER FOREIGN TABLE shop.supplier_stock
+    ADD CONSTRAINT supplier_stock_sku_check CHECK (sku <> '') NOT VALID;
+CREATE FOREIGN TABLE shop.remote_tagged PARTITION OF shop.tagged
+    FOR VALUES IN ('remote') SERVER shop_server;
+CREATE FOREIGN TABLE shop.remote_child () INHERITS (shop.base) SERVER shop_server;
 "#;
 
 /// Virtual generated columns: PostgreSQL 18 and later.
@@ -93,6 +163,12 @@ const VIRTUAL: &str = "CREATE TABLE shop.measures (
     a integer,
     doubled integer GENERATED ALWAYS AS (a * 2) VIRTUAL
 );";
+
+/// A child that generates an inherited column with an expression of its own: PostgreSQL 16 and
+/// later.
+const REGENERATED: &str = "CREATE TABLE shop.regenerated (
+    total numeric GENERATED ALWAYS AS (id * 3) STORED
+) INHERITS (shop.base);";
 
 /// Functions, procedures, aggregates and data types of every kind, in the schema `shop`, with
 /// every clause the generator writes. Needs the superuser, for functions in `internal` and C.
@@ -309,7 +385,7 @@ const MATCHING_OBJECTS: [(&str, &[(&str, &str)]); 26] = [
 ];
 
 /// The relations whose DDL must match `pg_dump`, as `pg_dump --table` patterns.
-const MATCHING: [&str; 11] = [
+const MATCHING: [&str; 28] = [
     "shop.customers",
     "shop.products",
     "shop.orders",
@@ -321,6 +397,23 @@ const MATCHING: [&str; 11] = [
     "shop.order_counts",
     "shop.invoice_numbers",
     "shop.countdown",
+    "shop.events",
+    "shop.events_2026",
+    "shop.events_2025",
+    "shop.events_other",
+    "shop.tagged",
+    "shop.tagged_ab",
+    "shop.tagged_ab_0",
+    "shop.base",
+    "shop.child",
+    "shop.bare_child",
+    "shop.no_default_child",
+    "shop.typed",
+    "shop.addresses",
+    "shop.supplier_stock",
+    "shop.remote_tagged",
+    "shop.remote_child",
+    "shop.extra_base",
 ];
 
 struct Fixture {
@@ -347,6 +440,9 @@ impl Fixture {
         };
         let admin = db.connect().await?;
         admin.batch_execute(FIXTURE).await?;
+        if major >= 16 {
+            admin.batch_execute(REGENERATED).await?;
+        }
         if major >= 18 {
             admin.batch_execute(VIRTUAL).await?;
         }
@@ -520,9 +616,13 @@ fn dump_entries(dump: &str) -> Vec<DumpEntry> {
 async fn generated_ddl_matches_pg_dump() -> TestResult<()> {
     let fixture = Fixture::new(true).await?;
     let mut relations = MATCHING.to_vec();
+    if fixture.major >= 16 {
+        relations.push("shop.regenerated");
+    }
     if fixture.major >= 18 {
         relations.push("shop.measures");
     }
+    let mut differences = Vec::new();
     for relation in relations {
         let expected = fixture.pg_dump(relation).await?;
         assert!(
@@ -532,12 +632,18 @@ async fn generated_ddl_matches_pg_dump() -> TestResult<()> {
         let Some(Ddl::Sql(generated)) = fixture.ddl(relation).await? else {
             return Err(format!("no DDL for {relation}").into());
         };
-        assert_eq!(
-            generated, expected,
-            "DDL of {relation} differs from pg_dump {}",
-            fixture.major
-        );
+        if generated != expected {
+            differences.push(format!(
+                "{relation}:\n--- pg_dump\n{expected}--- generated\n{generated}"
+            ));
+        }
     }
+    assert!(
+        differences.is_empty(),
+        "DDL differs from pg_dump {}:\n{}",
+        fixture.major,
+        differences.join("\n")
+    );
     Ok(())
 }
 
@@ -643,20 +749,11 @@ async fn types_without_ddl_of_their_own_say_so() -> TestResult<()> {
 #[tokio::test]
 async fn ddl_says_which_relations_it_does_not_cover() -> TestResult<()> {
     let fixture = Fixture::new(false).await?;
-    for (relation, reason) in [
-        ("shop.events", Unsupported::PartitionedTable),
-        ("shop.events_2026", Unsupported::Partition),
-        ("shop.child", Unsupported::InheritingTable),
-        ("shop.typed", Unsupported::TypedTable),
-        ("shop.supplier_stock", Unsupported::ForeignTable),
-        ("shop.products_tags_idx", Unsupported::OtherRelation),
-    ] {
-        assert_eq!(
-            fixture.ddl(relation).await?,
-            Some(Ddl::Unsupported(reason)),
-            "{relation}"
-        );
-    }
+    assert_eq!(
+        fixture.ddl("shop.products_tags_idx").await?,
+        Some(Ddl::Unsupported(Unsupported::OtherRelation)),
+        "an index"
+    );
     // A relation that is gone has no DDL.
     let gone = fixture.oid("shop.scratch").await?;
     fixture

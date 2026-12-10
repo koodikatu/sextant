@@ -302,19 +302,66 @@ fn recognizes_keywords_in_any_case() {
     }
 }
 
-#[test]
-fn the_keyword_list_is_sorted_lowercase_and_unique() {
-    let words = keywords();
-    assert!(words.len() > 400);
+/// Checks that `words` is in byte order without duplicates, and lower case.
+fn assert_sorted_lowercase_and_unique(words: &[&str]) {
     for pair in words.windows(2) {
         assert!(pair[0] < pair[1], "{} before {}", pair[0], pair[1]);
     }
     for word in words {
         assert!(
-            word.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'),
-            "{word}"
+            !word.is_empty() && word.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'),
+            "{word:?}"
         );
     }
+}
+
+#[test]
+fn the_keyword_list_is_sorted_lowercase_and_unique() {
+    let words = keywords();
+    assert!(words.len() > 400);
+    assert_sorted_lowercase_and_unique(words);
+}
+
+#[test]
+fn the_plpgsql_keyword_list_is_sorted_lowercase_and_unique() {
+    let words = plpgsql_keywords();
+    assert!(words.len() > 100);
+    assert_sorted_lowercase_and_unique(words);
+}
+
+#[test]
+fn recognizes_plpgsql_keywords_in_any_case() {
+    for word in [
+        "raise",
+        "RAISE",
+        "Notice",
+        "perform",
+        "elsif",
+        "elseif",
+        "loop",
+        "exception",
+        "foreach",
+        "begin",
+        "alias",
+        "while",
+        "pg_routine_oid",
+    ] {
+        assert!(is_plpgsql_keyword(word), "{word}");
+    }
+    for word in [
+        "",
+        "select",
+        "raises",
+        "rais",
+        "r\u{430}ise",
+        "returns",
+        "function",
+    ] {
+        assert!(!is_plpgsql_keyword(word), "{word}");
+    }
+    // Some are SQL key words too, others only PL/pgSQL ones.
+    assert!(is_keyword("begin") && is_plpgsql_keyword("begin"));
+    assert!(!is_keyword("raise") && is_plpgsql_keyword("raise"));
 }
 
 /// Text made of the characters that matter to the lexer, plus some that don't.

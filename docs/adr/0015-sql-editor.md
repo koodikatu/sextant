@@ -64,7 +64,11 @@ function body.
 - The lexer knows no grammar: a key word used as a column name (`name`, `type`) is highlighted
   as a key word, as in most SQL editors. Words qualified with a dot (`t.name`) are not.
 - PL/pgSQL-only words (`RAISE`, `PERFORM`, `ELSIF`) are not key words of the server's SQL
-  grammar and aren't highlighted yet.
+  grammar. They are highlighted as key words only in PL/pgSQL bodies (`LANGUAGE plpgsql`, and
+  `DO` blocks that name no other language), from a second list in the lexer: the union of
+  PL/pgSQL's key word lists of every supported major. The server has no function that lists
+  them, so an integration test runs PL/pgSQL that uses every one of them on each supported
+  major instead.
 - Editing behavior (cursor movement, search, undo grouping) is gpui-kit's. Changes we need
   there go upstream, or into `third_party/` per the rules.
 - The statement splitter from #17 still has its own small lexer; moving it onto

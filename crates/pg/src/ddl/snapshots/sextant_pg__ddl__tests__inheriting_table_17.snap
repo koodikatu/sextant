@@ -1,0 +1,19 @@
+---
+source: crates/pg/src/ddl/tests.rs
+expression: "render(&child(17), &keywords())"
+---
+CREATE TABLE shop.child (
+    id integer,
+    extra integer,
+    CONSTRAINT child_extra_check CHECK ((extra > 0))
+)
+INHERITS (shop.base, other."Extra");
+ALTER TABLE ONLY shop.child ALTER COLUMN code SET NOT NULL;
+
+COMMENT ON TABLE shop.child IS 'Inherits';
+
+COMMENT ON COLUMN shop.child.note IS 'Inherited';
+
+ALTER TABLE ONLY shop.child ALTER COLUMN label SET DEFAULT 'other'::text;
+
+ALTER TABLE ONLY shop.child ALTER COLUMN note SET DEFAULT NULL;

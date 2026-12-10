@@ -19,7 +19,7 @@ use sextant_core::connection::{ConnectionProfile, ProfileId};
 use super::manager::{ConnectionManager, SessionState, manager};
 use super::{
     DeleteConnection, DuplicateConnection, EditConnection, LIST_CONTEXT, OpenConnection,
-    connection_tags, environment_name, marker_color,
+    connection_tags, environment_name, marker, marker_color,
 };
 use crate::t;
 use crate::theme::{ActiveTokens as _, scale};
@@ -218,14 +218,16 @@ impl ListDelegate for ConnectionRows {
                 h_flex()
                     .w_full()
                     .gap(scale::SPACE_SM)
-                    .child(
+                    .child(marker(
+                        format!("{scope}-color"),
                         div()
-                            .flex_none()
                             .w(scale::SPACE_XS)
                             .h(scale::SIZE_ICON)
-                            .rounded(scale::RADIUS_SM)
-                            .bg(marker_color(&row.profile, &tokens)),
-                    )
+                            .rounded(scale::RADIUS_SM),
+                        marker_color(&row.profile, &tokens),
+                        row.profile.color,
+                        cx,
+                    ))
                     .child(
                         v_flex()
                             .flex_1()

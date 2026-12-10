@@ -1,0 +1,14 @@
+---
+source: crates/pg/src/ddl/tests.rs
+expression: "render(&typed(vec![street, city.clone(), zip],\nvec![constraint(\"addresses_pkey\", 'p', \"PRIMARY KEY (zip)\"),\nconstraint(\"addresses_city_check\", 'c', \"CHECK ((city <> ''::text))\"),],),\n&keywords())"
+---
+CREATE TABLE shop.addresses OF shop.address_type (
+    street DEFAULT 'main'::text NOT NULL,
+    zip NOT NULL,
+    CONSTRAINT addresses_city_check CHECK ((city <> ''::text))
+);
+
+COMMENT ON COLUMN shop.addresses.city IS 'Town';
+
+ALTER TABLE ONLY shop.addresses
+    ADD CONSTRAINT addresses_pkey PRIMARY KEY (zip);

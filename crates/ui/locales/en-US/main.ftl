@@ -813,6 +813,18 @@ connection-environment-staging = Staging
 connection-environment-production = Production
 # The choice for a connection without an environment.
 connection-environment-none = None
+# The colors a connection can be given, as offered in the form and read aloud wherever the color
+# marks the connection.
+connection-color-blue = Blue
+connection-color-teal = Teal
+connection-color-green = Green
+connection-color-amber = Amber
+connection-color-orange = Orange
+connection-color-red = Red
+connection-color-violet = Violet
+connection-color-cyan = Cyan
+# The color choice that gives a connection no color of its own, so its environment's color marks it.
+connection-color-environment = Environment color
 # The short tags shown next to a connection's name. Keep them short and in capitals if your
 # language has them.
 connection-tag-development = DEV
@@ -880,6 +892,9 @@ connection-field-options = Other parameters
 # The label of the TLS mode choice. The choices are libpq's sslmode values and stay untranslated.
 connection-field-sslmode = TLS (sslmode)
 connection-field-environment = Environment
+# The label of the color choice: the color that marks the connection in the list, on its tab and in
+# the status bar.
+connection-field-color = Color
 connection-field-read-only = Read-only
 # The switch that makes a connection ask before destructive statements run.
 connection-field-protected = Protected
@@ -1307,11 +1322,6 @@ schema-constraint-check = check
 schema-constraint-exclusion = exclusion
 # A constraint added with NOT VALID, which existing rows may break.
 schema-constraint-not-validated = not validated
-schema-ddl-unsupported-partitioned = DDL for partitioned tables isn't generated yet.
-schema-ddl-unsupported-partition = DDL for partitions isn't generated yet.
-schema-ddl-unsupported-foreign = DDL for foreign tables isn't generated yet.
-schema-ddl-unsupported-inheriting = DDL for tables that inherit from another table isn't generated yet.
-schema-ddl-unsupported-typed = DDL for tables of a composite type isn't generated yet.
 schema-ddl-unsupported-dependent-type = This type has no DDL of its own: it comes with another object or is built into PostgreSQL.
 schema-ddl-not-for-kind = DDL for this kind of object isn't generated yet.
 # The planner's estimate of a table's row count.
