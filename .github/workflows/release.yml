@@ -7,6 +7,9 @@ name: Release
 #
 # Pull requests that touch packaging, and manual runs, are dry runs: they build and test the
 # packages and upload them as workflow artifacts, but publish nothing.
+#
+# When a macOS job never gets a runner, ci-retry.yml re-runs the failed jobs, at most twice; see
+# scripts/ci-retry.sh for why that is safe for a tag release too.
 on:
   push:
     tags: ["v[0-9]+.[0-9]+.[0-9]+*"]
@@ -206,6 +209,19 @@ jobs:
       id-token: write # sign the attestations
       attestations: write # store the attestations
     steps:
+      # Re-running this job (by hand, with "Re-run all jobs") must not create a second draft:
+      # GitHub allows several draft releases for one tag. Drafts are listed only with write access.
+      - name: Check that the tag has no release yet
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          existing=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq '.[] | select(.tag_name == env.GITHUB_REF_NAME) | .html_url')
+          if [ -n "$existing" ]; then
+            echo "::error::$GITHUB_REF_NAME already has a release: $existing. Delete it first to" \
+              "build a new one."
+            exit 1
+          fi
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release
