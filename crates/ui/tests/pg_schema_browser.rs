@@ -675,4 +675,49 @@ async fn another_database_of_the_server_opens_in_its_own_tab(cx: &mut TestAppCon
         app.window(cx, |_, cx| app.workspace.read(cx).tab_count()),
         2
     );
+
+    // From an editor whose connection's tab was closed, "Show databases" opens the tab again.
+    app.press(cx, "secondary-n");
+    let workspace = app.workspace.clone();
+    app.window(cx, |window, cx| {
+        workspace.update(cx, |workspace, cx| {
+            let index = workspace
+                .tab_titles(cx)
+                .iter()
+                .position(|title| title == "Local")
+                .unwrap();
+            workspace.close_tab(index, window, cx);
+            let editor = workspace
+                .tab_titles(cx)
+                .iter()
+                .position(|title| title == "Untitled-1")
+                .unwrap();
+            workspace.activate_tab(editor, window, cx);
+        })
+    });
+    app.render(cx);
+    let tab_closed = app.window(cx, |_, cx| {
+        app.workspace.read(cx).connection_tab(&id).is_none()
+    });
+    assert!(tab_closed);
+    let editor_on = app.window(cx, |_, cx| app.workspace.read(cx).active_connection(cx));
+    assert_eq!(
+        editor_on.as_ref(),
+        Some(&id),
+        "the editor runs on the saved connection"
+    );
+    app.press(cx, "secondary-shift-d");
+    let reopened = app.browser(cx, &id);
+    wait_for_loads(cx, &reopened).await;
+    app.render(cx);
+    let names: Vec<String> = reopened.read_with(cx, |b, _| {
+        b.tree()
+            .databases()
+            .iter()
+            .map(|d| d.id.name.clone())
+            .collect()
+    });
+    assert!(names.contains(&second), "{names:?}");
+    let selected = app.selected(cx, &reopened).unwrap_or_default();
+    assert!(selected.starts_with("Databases, "), "{selected}");
 }

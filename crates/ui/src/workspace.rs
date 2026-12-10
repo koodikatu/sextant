@@ -1285,21 +1285,24 @@ impl Workspace {
             .detach();
     }
 
-    /// Shows the databases of the active connection's server in its tab's schema browser, and
-    /// focuses them. Does nothing when no connection is open in the active tab.
+    /// Shows the databases of the active connection's server in its tab's schema browser,
+    /// opening the tab if needed, and focuses them. Does nothing when the active tab has no
+    /// open connection.
     pub fn show_databases(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.end_resize_mode(cx);
-        let Some(tab) = self
-            .active_connection(cx)
-            .and_then(|id| self.connection_tab(&id))
-        else {
+        let Some(id) = self.active_connection(cx) else {
             return;
         };
-        let Some(browser) = tab.read(cx).browser().cloned() else {
+        if connections::manager(cx).read(cx).connection(&id).is_none() {
             return;
-        };
-        self.open_tab(tab, window, cx);
-        browser.update(cx, |browser, cx| browser.show_databases(window, cx));
+        }
+        self.open_connection_tab(id.clone(), window, cx);
+        let browser = self
+            .connection_tab(&id)
+            .and_then(|tab| tab.read(cx).browser().cloned());
+        if let Some(browser) = browser {
+            browser.update(cx, |browser, cx| browser.show_databases(window, cx));
+        }
     }
 
     /// Shows the rows of a table or view of the connection `profile`: runs `sql` on the
