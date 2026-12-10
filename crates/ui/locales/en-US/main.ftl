@@ -1344,6 +1344,9 @@ transaction-disconnect-confirm = Roll back and disconnect
 # When the window closes. Confirming rolls the transaction back.
 transaction-close-window-description = Closing the window rolls the transaction back, and its changes are lost. To keep them, cancel and commit first.
 transaction-close-window-confirm = Roll back and close
+# When the app quits. Confirming rolls the transaction back.
+transaction-quit-description = Quitting rolls the transaction back, and its changes are lost. To keep them, cancel and commit first.
+transaction-quit-confirm = Roll back and quit
 
 ## Safety: the checks before statements run. $name holds a connection's name; $statement is the
 ## statement's number in what runs, from 1. Object and table names come from the SQL and are

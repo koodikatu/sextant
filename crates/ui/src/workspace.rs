@@ -268,9 +268,9 @@ struct OpenTab {
     connection: ConnectionOf,
 }
 
-/// What to do once the user agreed to lose unsaved changes.
+/// What the user is about to do that loses unsaved changes: it names the answer that does it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AfterDiscard {
+pub enum Discarding {
     /// Close the window.
     CloseWindow,
     /// Quit the application.
@@ -375,11 +375,7 @@ impl Workspace {
         let closing = cx.weak_entity();
         window.on_window_should_close(cx, move |window, cx| {
             closing
-                .update(cx, |this, cx| {
-                    let unsaved = this.dirty_tab_count(cx);
-                    !this.confirm_discard(unsaved, AfterDiscard::CloseWindow, window, cx)
-                        && this.request_close_window(window, cx)
-                })
+                .update(cx, |this, cx| this.may_close_window(window, cx))
                 .unwrap_or(true)
         });
         let sidebar_split = cx.new(|_| ResizableState::default());
@@ -1083,22 +1079,23 @@ impl Workspace {
         }
     }
 
-    /// Closes the window, after asking if `unsaved` tabs, in this window or others, have
-    /// unsaved changes; or quits. Returns whether it asked: the caller must then not go on, as
-    /// the answer does it.
+    /// Asks before `unsaved` tabs, in this window or others, lose their changes, and runs
+    /// `then` if the user agrees. Returns whether it asked: with nothing unsaved it asks nothing
+    /// and doesn't run `then`, and the caller goes on.
     pub fn confirm_discard(
         &mut self,
         unsaved: usize,
-        then: AfterDiscard,
+        discarding: Discarding,
         window: &mut Window,
         cx: &mut Context<Self>,
+        then: impl FnOnce(&mut Window, &mut App) + 'static,
     ) -> bool {
         if unsaved == 0 {
             return false;
         }
-        let discard = match then {
-            AfterDiscard::CloseWindow => crate::t!(cx, "workspace-discard-close-window"),
-            AfterDiscard::Quit => crate::t!(cx, "workspace-discard-quit"),
+        let discard = match discarding {
+            Discarding::CloseWindow => crate::t!(cx, "workspace-discard-close-window"),
+            Discarding::Quit => crate::t!(cx, "workspace-discard-quit"),
         };
         let answers = [
             PromptButton::new(discard),
@@ -1111,34 +1108,40 @@ impl Workspace {
             &answers,
             cx,
         );
-        cx.spawn_in(window, async move |this, cx| {
-            if answer.await != Ok(0) {
-                return;
-            }
-            match then {
-                AfterDiscard::CloseWindow => {
-                    this.update_in(cx, |this, window, cx| {
-                        if this.request_close_window(window, cx) {
-                            window.remove_window();
-                        }
-                    })
-                    .ok();
-                }
-                AfterDiscard::Quit => {
-                    cx.update(|_, cx| cx.quit()).ok();
-                }
+        cx.spawn_in(window, async move |_, cx| {
+            if answer.await == Ok(0) {
+                cx.update(then).ok();
             }
         })
         .detach();
         true
     }
 
+    /// Whether the window may close now. If tabs have unsaved changes, or a connection shown
+    /// here has an open transaction, it asks first, and closes the window once the user agrees.
+    fn may_close_window(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let unsaved = self.dirty_tab_count(cx);
+        let this = cx.weak_entity();
+        let asked = self.confirm_discard(
+            unsaved,
+            Discarding::CloseWindow,
+            window,
+            cx,
+            move |window, cx| {
+                let close = this
+                    .update(cx, |this, cx| this.request_close_window(window, cx))
+                    .unwrap_or(true);
+                if close {
+                    window.remove_window();
+                }
+            },
+        );
+        !asked && self.request_close_window(window, cx)
+    }
+
     /// Closes the window, asking first if tabs have unsaved changes.
     pub fn close_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let unsaved = self.dirty_tab_count(cx);
-        if !self.confirm_discard(unsaved, AfterDiscard::CloseWindow, window, cx)
-            && self.request_close_window(window, cx)
-        {
+        if self.may_close_window(window, cx) {
             window.remove_window();
         }
     }
