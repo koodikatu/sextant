@@ -603,3 +603,56 @@ async fn the_registry_keeps_one_model_per_connection(cx: &mut TestAppContext) {
     let index = SchemaIndex::default();
     first.update(cx, |model, cx| model.set_index(index, cx));
 }
+
+fn database(oid: u32, name: &str, current: bool) -> sextant_core::schema::Database {
+    sextant_core::schema::Database {
+        id: ObjectId::new(oid, name),
+        owner: "app".into(),
+        encoding: "UTF8".into(),
+        is_template: false,
+        allows_connections: true,
+        can_connect: true,
+        is_current: current,
+        comment: None,
+    }
+}
+
+#[gpui_kit::test]
+async fn the_databases_load_when_asked_and_again_with_everything(cx: &mut TestAppContext) {
+    let mut served = served();
+    served.databases = vec![database(16_384, "local", true)];
+    let fake = Fake::new(served);
+    let model = open(cx, &fake, 100);
+
+    // Completion needs no other database: only the browser asks for them.
+    update(cx, &model, |model, cx| model.enable_completion(cx));
+    update(cx, &model, |model, cx| model.request(&[PUBLIC], &[], cx));
+    assert!(!fake.calls().contains(&Call::Databases));
+    update(cx, &model, |model, cx| model.refresh_all(cx));
+    assert!(
+        !fake.calls().contains(&Call::Databases),
+        "a refresh loads only what was loaded before"
+    );
+
+    update(cx, &model, |model, cx| model.load(Container::Databases, cx));
+    let names = |cx: &mut TestAppContext| {
+        model.read_with(cx, |m, _| {
+            m.catalog()
+                .databases()
+                .iter()
+                .map(|d| d.id.name.clone())
+                .collect::<Vec<_>>()
+        })
+    };
+    assert_eq!(names(cx), ["local"]);
+    assert!(model.read_with(cx, |m, _| m.catalog().is_complete(Container::Databases)));
+
+    // A database created meanwhile shows after a refresh of everything.
+    fake.lock()
+        .catalog
+        .databases
+        .push(database(16_390, "reports", false));
+    update(cx, &model, |model, cx| model.refresh_all(cx));
+    assert_eq!(names(cx), ["local", "reports"]);
+    assert_eq!(counts(&fake)[&Call::Databases], 2);
+}

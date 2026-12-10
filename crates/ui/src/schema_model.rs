@@ -8,7 +8,7 @@
 //! per connection, not once per feature.
 //!
 //! - The schema browser loads lazily, a page at a time: the schemas when it opens, a folder
-//!   when it is expanded.
+//!   when it is expanded, and the server's databases when their folder is expanded.
 //! - Once an editor completes on the connection, the model also loads what completion needs:
 //!   the search path, every schema, and every table, view, materialized view and function of
 //!   the schemas on the search path or named in the SQL. The columns of a relation load the
@@ -347,11 +347,14 @@ impl SchemaModel {
         }
         let mut containers: Vec<Container> = self.catalog.folders().collect();
         containers.sort_by_key(|container| match container {
-            Container::Root => (0, 0, 0),
+            Container::Databases | Container::Root => (0, 0, 0),
             Container::Folder(schema, kind) => (1, schema.0, kind_order(*kind)),
         });
         if self.completion || self.catalog.state(Container::Root) != &LoadState::NotLoaded {
             containers.insert(0, Container::Root);
+        }
+        if self.catalog.state(Container::Databases) != &LoadState::NotLoaded {
+            containers.insert(0, Container::Databases);
         }
         let columns = self.index.loaded_columns();
         for container in containers {
@@ -579,6 +582,7 @@ impl SchemaModel {
     fn wanted(&self, container: Container) -> bool {
         self.completion
             && match container {
+                Container::Databases => false,
                 Container::Root => true,
                 Container::Folder(schema, kind) => {
                     self.completing.contains(&schema) && COMPLETION_KINDS.contains(&kind)
@@ -629,6 +633,7 @@ impl SchemaModel {
             (old.cancel)();
         }
         let load = match container {
+            Container::Databases => source.databases().map(Loaded::Databases),
             Container::Root => source.schemas(page).map(Loaded::Schemas),
             Container::Folder(schema, kind) => {
                 source.objects(schema, kind, page).map(Loaded::Objects)
@@ -699,6 +704,8 @@ impl SchemaModel {
     /// Brings what completion knows in step with a list that loaded.
     fn index_list(&mut self, container: Container) {
         match container {
+            // Completion suggests nothing from other databases.
+            Container::Databases => {}
             Container::Root => {
                 if self.catalog.is_complete(Container::Root) {
                     Arc::make_mut(&mut self.index).set_schemas(self.catalog.schemas());

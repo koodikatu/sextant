@@ -364,19 +364,7 @@ impl TestServer {
 
     /// Creates a new, empty database with a unique name. It lives as long as the server.
     pub async fn create_database(&self) -> Result<TestDatabase, Error> {
-        let name = unique_database_name();
-        let admin = connect(&self.config).await?;
-        // The name is generated from digits and underscores, so it needs no quoting.
-        admin
-            .batch_execute(&format!("CREATE DATABASE {name}"))
-            .await?;
-        let mut config = self.config.clone();
-        config.dbname(&name);
-        Ok(TestDatabase {
-            config,
-            name,
-            _server: None,
-        })
+        create_database_on(&self.config).await
     }
 }
 
@@ -1039,6 +1027,30 @@ impl TestDatabase {
     pub async fn connect(&self) -> Result<Client, Error> {
         connect(&self.config).await
     }
+
+    /// Creates another fresh database on this database's server, for a test that needs two
+    /// databases on one server. It lives as long as the server: keep `self` alive while it is
+    /// used.
+    pub async fn create_another(&self) -> Result<TestDatabase, Error> {
+        create_database_on(&self.config).await
+    }
+}
+
+/// Creates a new, empty database with a unique name on the server `config` connects to.
+async fn create_database_on(config: &Config) -> Result<TestDatabase, Error> {
+    let name = unique_database_name();
+    let admin = connect(config).await?;
+    // The name is generated from digits and underscores, so it needs no quoting.
+    admin
+        .batch_execute(&format!("CREATE DATABASE {name}"))
+        .await?;
+    let mut config = config.clone();
+    config.dbname(&name);
+    Ok(TestDatabase {
+        config,
+        name,
+        _server: None,
+    })
 }
 
 async fn connect(config: &Config) -> Result<Client, Error> {

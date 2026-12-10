@@ -10,7 +10,7 @@ use gpui_kit::{AnyWindowHandle, App, Context, ElementId, Entity, TestAppContext,
 use sextant_core::connection::{ConnectionProfile, Environment, ProfileId, SslMode};
 use sextant_core::secret::Secret;
 use sextant_store::keychain::{Keychain, KeychainError};
-use sextant_store::profiles::PROFILES_FILE;
+use sextant_store::profiles::{PROFILES_FILE, PasswordChange};
 use tempfile::TempDir;
 
 use super::*;
@@ -641,6 +641,93 @@ async fn deleting_an_open_tabs_connection_closes_its_tab(cx: &mut TestAppContext
         0
     );
     assert!(app.workspace(cx, |w, _, _| w.connection_tab(&id)).is_none());
+}
+
+#[gpui_kit::test]
+async fn a_saved_connection_opens_on_another_database_without_changing_it(cx: &mut TestAppContext) {
+    let app = Harness::open(cx).await;
+    let id = app
+        .create(cx, profile("Orders", "orders.example.test"), Some("secret"))
+        .await;
+    let manager = cx.update(|cx| manager(cx));
+    let on_database = |cx: &mut TestAppContext, from: &ProfileId, database: &str| {
+        cx.update(|cx| manager.update(cx, |m, cx| m.on_database(from, database, cx)))
+    };
+
+    let archive = on_database(cx, &id, "archive").unwrap();
+    assert_ne!(archive, id, "a connection of its own");
+    assert_eq!(
+        on_database(cx, &archive, "archive").as_ref(),
+        Some(&archive),
+        "asked again, from the saved profile or from itself, it is the same one"
+    );
+    assert_eq!(on_database(cx, &id, "archive").as_ref(), Some(&archive));
+    assert_eq!(
+        on_database(cx, &archive, "shop").as_ref(),
+        Some(&id),
+        "the saved profile's own database is the saved profile"
+    );
+    assert_eq!(on_database(cx, &ProfileId::new("missing"), "shop"), None);
+
+    let (opened, saved_id, listed) = cx.update(|cx| {
+        let manager = manager.read(cx);
+        (
+            manager.profile(&archive).cloned().unwrap(),
+            manager.saved_id(&archive).clone(),
+            manager
+                .on_databases()
+                .map(|saved| saved.id.clone())
+                .collect::<Vec<_>>(),
+        )
+    });
+    assert_eq!(opened.name, "Orders · archive");
+    assert_eq!(opened.database, "archive");
+    assert_eq!(opened.host, "orders.example.test");
+    assert_eq!(saved_id, id);
+    assert_eq!(listed, std::slice::from_ref(&archive));
+    let saved = app.profiles(cx);
+    assert_eq!(saved.len(), 1, "nothing new is saved");
+    assert_eq!(
+        saved[0].1.database, "shop",
+        "the saved profile is unchanged"
+    );
+
+    // It connects with the saved profile's password.
+    let password = cx.update(|cx| manager.update(cx, |m, cx| m.password(archive.clone(), cx)));
+    let password = password.await.unwrap().unwrap();
+    assert_eq!(password.expose(), "secret");
+
+    // Its tab is named after both.
+    app.workspace(cx, |workspace, window, cx| {
+        workspace.open_connection_tab(archive.clone(), window, cx)
+    });
+    assert_eq!(
+        app.workspace(cx, |workspace, _, cx| workspace.tab_titles(cx)),
+        ["Orders · archive"]
+    );
+
+    // It follows edits of the saved profile.
+    let mut renamed = profile("Billing", "orders.example.test");
+    renamed.database = "shop".into();
+    let updating = cx.update(|cx| {
+        manager.update(cx, |m, cx| {
+            m.update(id.clone(), renamed, PasswordChange::Keep, cx)
+        })
+    });
+    updating.await.unwrap();
+    app.render(cx);
+    assert_eq!(
+        app.workspace(cx, |workspace, _, cx| workspace.tab_titles(cx)),
+        ["Billing · archive"]
+    );
+
+    // Deleting the saved profile closes it and its tab.
+    let deleting = cx.update(|cx| manager.update(cx, |m, cx| m.delete(id.clone(), cx)));
+    deleting.await.unwrap();
+    app.render(cx);
+    assert_eq!(app.workspace(cx, |w, _, _| w.tab_count()), 0);
+    assert!(cx.update(|cx| manager.read(cx).profile(&archive).is_none()));
+    assert!(cx.update(|cx| manager.read(cx).on_databases().next().is_none()));
 }
 
 #[gpui_kit::test]

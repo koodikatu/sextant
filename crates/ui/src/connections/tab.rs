@@ -32,9 +32,16 @@ pub enum ConnectionTabEvent {
         /// The connection.
         profile: ProfileId,
         /// The table or view.
-        object: SchemaObject,
+        object: Box<SchemaObject>,
         /// The query that reads it.
         sql: String,
+    },
+    /// Open the same saved connection on another database of its server, in a tab of its own.
+    OpenDatabase {
+        /// The connection.
+        profile: ProfileId,
+        /// The database's name.
+        database: String,
     },
 }
 
@@ -96,11 +103,19 @@ impl ConnectionTab {
                 let model = schema_model(&self.id, cx);
                 let view = cx.new(|cx| SchemaBrowser::new(model, source, cx));
                 let events = cx.subscribe(&view, |this, _, event: &BrowserEvent, cx| {
-                    let BrowserEvent::OpenData { object, sql } = event;
-                    cx.emit(ConnectionTabEvent::OpenData {
-                        profile: this.id.clone(),
-                        object: object.clone(),
-                        sql: sql.clone(),
+                    let profile = this.id.clone();
+                    cx.emit(match event {
+                        BrowserEvent::OpenData { object, sql } => ConnectionTabEvent::OpenData {
+                            profile,
+                            object: object.clone(),
+                            sql: sql.clone(),
+                        },
+                        BrowserEvent::OpenDatabase { database } => {
+                            ConnectionTabEvent::OpenDatabase {
+                                profile,
+                                database: database.clone(),
+                            }
+                        }
                     });
                 });
                 self.browser = Some(Browser {
