@@ -16,6 +16,8 @@ sextant-mcp.workspace = true
 gpui-kit.workspace = true
 fluent-bundle.workspace = true
 fluent-langneg.workspace = true
+# Decodes the app icon for the window (`app_icon`).
+image.workspace = true
 # The time of day a query finished, in the editor's status line.
 jiff.workspace = true
 # Builds gpui-kit's editor highlight style, which only its theme file format can create.

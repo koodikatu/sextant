@@ -57,6 +57,9 @@ futures-channel = { version = "0.3", default-features = false, features = ["allo
 # Already in the tree through gpui-kit, at this version.
 lsp-types = "0.97"
 thiserror = "2"
+# Decodes the app icon embedded in the binary into the image type gpui takes for a window's icon
+# (`sextant-ui`). Already in the tree through gpui, at this version and with PNG support.
+image = { version = "0.25", default-features = false, features = ["png"] }
 tokio = { version = "1", features = ["rt"] }
 tokio-postgres = "0.7"
 # Hashes for SCRAM channel binding (`sextant-pg`), independent of the TLS crypto provider. Already

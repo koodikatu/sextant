@@ -2,6 +2,7 @@
 //!
 //! Keep behavior in models that can be tested headlessly; `render` only maps state to elements.
 
+pub mod app_icon;
 pub mod app_state;
 pub mod assistants;
 pub mod commands;
@@ -54,6 +55,7 @@ actions!(
 pub fn init(cx: &mut App) {
     // First: gpui-kit's theme resolves fonts while it initializes.
     fonts::init(cx);
+    app_icon::init(cx);
     gpui_kit::init(cx);
     i18n::init(cx);
     theme::init(cx);
@@ -177,7 +179,8 @@ fn window_showing(id: &ProfileId, cx: &mut App) -> Option<AnyWindowHandle> {
         .or_else(|| windows.first().copied())
 }
 
-/// The options for the main window: titled with the app name and centered on screen.
+/// The options for the main window: titled with the app name, centered on screen and showing the
+/// app icon ([`app_icon`]).
 pub fn main_window_options(cx: &App) -> WindowOptions {
     WindowOptions {
         titlebar: Some(TitlebarOptions {
@@ -191,6 +194,9 @@ pub fn main_window_options(cx: &App) -> WindowOptions {
         ))),
         // Matches the desktop entry, so Wayland and X11 desktops show its name and icon.
         app_id: Some(APP_ID.to_owned()),
+        // For X11 window managers that cannot match the window to the desktop entry, as with an
+        // uninstalled build.
+        icon: app_icon::icon(),
         ..Default::default()
     }
 }
@@ -225,6 +231,7 @@ pub fn open_main_window(
 mod tests {
     use super::*;
     use gpui_kit::{Keystroke, TestAppContext, VisualTestContext};
+    use std::sync::Arc;
 
     async fn open(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<Workspace>) {
         cx.update(init);
@@ -285,6 +292,15 @@ mod tests {
         cx.update(init);
         let id = ProfileId::new("not-open");
         assert!(cx.update(|cx| window_showing(&id, cx)).is_none());
+    }
+
+    #[gpui_kit::test]
+    fn main_window_options_show_the_app_icon(cx: &mut TestAppContext) {
+        cx.update(init);
+        let options = cx.update(|cx| main_window_options(cx));
+        let icon = options.icon.unwrap();
+        assert_eq!(icon.dimensions(), (app_icon::SIZE, app_icon::SIZE));
+        assert!(Arc::ptr_eq(&icon, &app_icon::icon().unwrap()));
     }
 
     #[gpui_kit::test]
