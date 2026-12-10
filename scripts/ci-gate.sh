@@ -4,23 +4,45 @@
 #
 # `needs.<job>.result` is a single value for a whole matrix job, and it can be `success` when
 # one leg was cancelled. So the gate also reads every job of the run from the GitHub API, and
-# anything other than `success` (failure, cancelled, skipped, timed out, still running) fails it.
+# anything other than `success` (failure, cancelled, skipped, timed out, still running after the
+# re-reads described below) fails it.
 #
-# Usage: ci-gate.sh <needs-json> [<jobs-json>]
+# The jobs API can lag behind the `needs` context: right after a job finishes, the API may still
+# list it as running (#198). Every job the gate needs is done by the time it runs, so a job listed
+# as not completed is usually a stale read. The gate then reads the jobs again, a few times with a
+# short wait, and only fails if a job is still not completed after the last read.
+#
+# Usage: ci-gate.sh <needs-json> [<jobs-json>...]
 #   <needs-json>  the `needs` context as JSON (`toJSON(needs)` in the workflow)
-#   <jobs-json>   optional: a file with the run's jobs, as `{"jobs": [...]}` from the API. Without
-#                 it the jobs are fetched with `gh api`, which needs GH_TOKEN, GITHUB_REPOSITORY
-#                 and GITHUB_RUN_ID (all set in GitHub Actions).
+#   <jobs-json>   optional: files with the run's jobs, as `{"jobs": [...]}` from the API. Read N
+#                 uses the Nth file, or the last one when there are fewer files than reads, so a
+#                 test can show how the listing changes between reads. Without them the jobs are
+#                 fetched with `gh api`, which needs GH_TOKEN, GITHUB_REPOSITORY and GITHUB_RUN_ID
+#                 (all set in GitHub Actions).
+#
+# Environment:
+#   CI_GATE_READS       how often the jobs are read at most while a job is not completed (default 6)
+#   CI_GATE_READ_DELAY  seconds to wait between two reads (default 5)
 set -euo pipefail
 
 gate_name="CI passed"
 
-if [ $# -lt 1 ] || [ $# -gt 2 ]; then
-  echo "usage: $0 <needs-json> [<jobs-json>]" >&2
+if [ $# -lt 1 ]; then
+  echo "usage: $0 <needs-json> [<jobs-json>...]" >&2
+  exit 2
+fi
+
+reads=${CI_GATE_READS:-6}
+read_delay=${CI_GATE_READ_DELAY:-5}
+if ! [[ $reads =~ ^[1-9][0-9]*$ ]] || ! [[ $read_delay =~ ^[0-9]+$ ]]; then
+  echo "CI_GATE_READS must be a positive integer and CI_GATE_READ_DELAY a whole number of" \
+    "seconds" >&2
   exit 2
 fi
 
 needs_json=$1
+shift
+jobs_files=("$@")
 failed=0
 
 # 1. Every job the gate needs reported success (catches jobs that never started).
@@ -39,15 +61,40 @@ fi
 
 # 2. Every job of the run, each matrix leg separately, succeeded. `filter=latest` reads the
 #    latest attempt of each job, so a re-run of a failed leg counts with its new result.
-if [ $# -eq 2 ]; then
-  jobs=$(jq -c '.jobs' "$2")
-else
-  jobs=$(gh api --paginate \
-    "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?filter=latest&per_page=100" \
-    --jq '.jobs[]' | jq -cs '.')
-fi
 
-others=$(jq -c --arg gate "$gate_name" '[.[] | select(.name != $gate)]' <<<"$jobs")
+# Prints the jobs of the run besides the gate, as a JSON array. $1 is the number of the read.
+read_jobs() {
+  local jobs
+  if [ ${#jobs_files[@]} -gt 0 ]; then
+    local index=$(($1 - 1))
+    if [ "$index" -ge ${#jobs_files[@]} ]; then
+      index=$((${#jobs_files[@]} - 1))
+    fi
+    jobs=$(jq -c '.jobs' "${jobs_files[$index]}")
+  else
+    jobs=$(gh api --paginate \
+      "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?filter=latest&per_page=100" \
+      --jq '.jobs[]' | jq -cs '.')
+  fi
+  jq -c --arg gate "$gate_name" '[.[] | select(.name != $gate)]' <<<"$jobs"
+}
+
+read_number=1
+others=$(read_jobs "$read_number")
+while :; do
+  unfinished=$(jq -r '[.[] | select(.status != "completed") | "\(.name): \(.status)"]
+    | join(", ")' <<<"$others")
+  if [ -z "$unfinished" ] || [ "$read_number" -ge "$reads" ]; then
+    break
+  fi
+  echo "The jobs API still lists jobs as not completed ($unfinished), although every job the" \
+    "gate needs is done. Reading the jobs again in ${read_delay}s (read $((read_number + 1)) of" \
+    "$reads)."
+  sleep "$read_delay"
+  read_number=$((read_number + 1))
+  others=$(read_jobs "$read_number")
+done
+
 if [ "$(jq 'length' <<<"$others")" -eq 0 ]; then
   echo "::error::found no jobs in this run besides the gate"
   failed=1
