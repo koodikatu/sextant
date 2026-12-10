@@ -198,6 +198,19 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn a_weak_sslmode_with_system_roots_shows_how_to_fix_it() {
+        use sextant_core::connection::SslMode;
+        use sextant_pg::TlsError;
+        let failure = ConnectionFailure::from_error(&ConnectError::Tls(TlsError::WeakSslMode(
+            SslMode::Prefer,
+        )));
+        assert_eq!(failure.problem, ConnectProblem::InvalidSettings);
+        let detail = failure.detail.unwrap_or_default();
+        assert!(detail.contains("`prefer`"), "{detail}");
+        assert!(detail.contains("`verify-full`"), "{detail}");
+    }
+
     #[gpui_kit::test]
     fn every_problem_has_its_own_title_and_says_what_to_do(cx: &mut TestAppContext) {
         cx.update(crate::init);

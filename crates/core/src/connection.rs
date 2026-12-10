@@ -127,6 +127,11 @@ impl FromStr for SslMode {
     }
 }
 
+/// The root certificate value that means "trust the operating system's certificate
+/// authorities", as in libpq 16 and later. Only `sslmode` [`SslMode::VerifyFull`] may be used
+/// with it, and it is libpq's default `sslmode` when none is given.
+pub const SYSTEM_ROOT_CERT: &str = "system";
+
 /// TLS settings: the `sslmode` and the certificate files libpq reads.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TlsSettings {
@@ -140,6 +145,16 @@ pub struct TlsSettings {
     pub client_key: Option<PathBuf>,
     /// Certificate revocation list (`sslcrl`).
     pub crl: Option<PathBuf>,
+}
+
+impl TlsSettings {
+    /// Whether the root certificate is [`SYSTEM_ROOT_CERT`], the operating system's
+    /// certificate authorities, rather than a file. Only the exact value counts, as in libpq.
+    pub fn uses_system_roots(&self) -> bool {
+        self.root_cert
+            .as_deref()
+            .is_some_and(|path| path.as_os_str() == SYSTEM_ROOT_CERT)
+    }
 }
 
 /// Which kind of environment a connection points at. Shown in color wherever the connection
@@ -449,6 +464,23 @@ mod tests {
             plaintext,
             [SslMode::Disable, SslMode::Allow, SslMode::Prefer]
         );
+    }
+
+    #[test]
+    fn only_the_exact_value_system_means_the_systems_roots() {
+        let with_root = |root: Option<&str>| TlsSettings {
+            root_cert: root.map(PathBuf::from),
+            ..TlsSettings::default()
+        };
+        assert!(with_root(Some(SYSTEM_ROOT_CERT)).uses_system_roots());
+        for root in [
+            None,
+            Some("System"),
+            Some("./system"),
+            Some("/certs/system"),
+        ] {
+            assert!(!with_root(root).uses_system_roots(), "{root:?}");
+        }
     }
 
     #[test]
