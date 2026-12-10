@@ -1637,14 +1637,10 @@ async fn go_to_lists_the_objects_in_the_order_they_load_page_by_page(cx: &mut Te
     assert_eq!(dialog.read_with(cx, |d, _| d.target_count()), 9);
 
     // Loaded again, each list is replaced by its first page: the objects are listed as they
-    // are now loaded, not as they were. (That the search doesn't go on to load the next pages
-    // again is #147.)
+    // are now loaded, not as they were, while the next pages load again.
     let before = dialog.read_with(cx, |d, _| d.targets().clone());
-    let browser = h.browser.clone();
-    cx.update(|cx| {
-        let model = browser.read(cx).model().clone();
-        model.update(cx, |model, cx| model.refresh_all(cx));
-    });
+    h.model.update(cx, |model, cx| model.refresh_all(cx));
+    h.render(cx);
     for _ in 0..20 {
         if h.fake.pending().is_empty() {
             break;
@@ -1654,13 +1650,117 @@ async fn go_to_lists_the_objects_in_the_order_they_load_page_by_page(cx: &mut Te
     }
     assert!(h.fake.pending().is_empty());
     let after = dialog.read_with(cx, |d, _| d.targets().clone());
-    assert!(!after.is_empty());
-    assert!(after.len() < before.len(), "only first pages are loaded");
+    assert_eq!(after.len(), before.len());
     assert!(
         after
             .iter()
             .all(|target| before.iter().all(|old| !Arc::ptr_eq(target, old))),
         "every list loaded again is read again"
+    );
+}
+
+/// Releases held loads until none is left, drawing a frame after each round.
+fn release_all(h: &Harness, cx: &mut TestAppContext) {
+    for _ in 0..30 {
+        if h.fake.pending().is_empty() {
+            return;
+        }
+        h.release(cx);
+    }
+    panic!("loads keep coming: {:?}", h.fake.pending());
+}
+
+/// Whether every page of every user schema's folders and of the schemas is loaded.
+fn everything_loaded(h: &Harness, cx: &mut TestAppContext) -> bool {
+    h.model.read_with(cx, |model, _| {
+        let catalog = model.catalog();
+        catalog.is_complete(Container::Root)
+            && [PUBLIC, SHOP].into_iter().all(|schema| {
+                crate::schema_model::KINDS
+                    .into_iter()
+                    .all(|kind| catalog.is_complete(Container::Folder(schema, kind)))
+            })
+    })
+}
+
+#[gpui_kit::test]
+async fn a_refresh_while_go_to_is_open_loads_every_page_again(cx: &mut TestAppContext) {
+    // Pages of 2: the schemas and the tables of shop take several pages.
+    let h = Harness::open(cx, 2, false).await;
+    h.fake.hold(true);
+    let (dialog, _) = h.open_go_to(cx);
+    release_all(&h, cx);
+    assert!(everything_loaded(&h, cx));
+    assert_eq!(dialog.read_with(cx, |d, _| d.target_count()), 9);
+    let calls = h.fake.calls().len();
+
+    // The whole schema loads again, as the refresh command or the connection opening again
+    // does: each list starts again from its first page, and the next pages load again too.
+    h.model.update(cx, |model, cx| model.refresh_all(cx));
+    h.render(cx);
+    release_all(&h, cx);
+    let again = &h.fake.calls()[calls..];
+    assert!(
+        again.iter().any(|call| matches!(
+            call,
+            Call::Objects(SHOP, SchemaObjectKind::Table, page) if page.after.is_some()
+        )),
+        "the next pages of shop's tables load again: {again:?}"
+    );
+    assert!(everything_loaded(&h, cx));
+    assert_eq!(dialog.read_with(cx, |d, _| d.target_count()), 9);
+    assert_eq!(listed(&dialog, cx), every_object(&h, cx));
+    assert!(h.has_label(cx, "9 objects"));
+
+    // So does one folder the browser loads again.
+    let tables = Container::Folder(SHOP, SchemaObjectKind::Table);
+    h.model.update(cx, |model, cx| model.refresh(&[tables], cx));
+    h.render(cx);
+    release_all(&h, cx);
+    assert!(everything_loaded(&h, cx));
+    assert_eq!(dialog.read_with(cx, |d, _| d.target_count()), 9);
+}
+
+#[gpui_kit::test]
+async fn closing_go_to_leaves_a_refresh_that_replaced_its_load_running(cx: &mut TestAppContext) {
+    let h = Harness::open(cx, 100, false).await;
+    h.fake.hold(true);
+    let (dialog, _) = h.open_go_to(cx);
+    drop(dialog);
+    let searching = h.fake.pending();
+    let tables = Container::Folder(SHOP, SchemaObjectKind::Table);
+    assert!(
+        searching
+            .iter()
+            .any(Call::folder(SHOP, SchemaObjectKind::Table))
+    );
+
+    // The browser loads shop's tables again, in place of the search's load.
+    h.model.update(cx, |model, cx| model.refresh(&[tables], cx));
+    h.render(cx);
+    let refresh = h
+        .fake
+        .pending()
+        .into_iter()
+        .filter(Call::folder(SHOP, SchemaObjectKind::Table))
+        .collect::<Vec<_>>();
+    assert_eq!(refresh.len(), 1);
+
+    // Closing the dialog cancels what the search started, and only that: the refresh goes on.
+    h.press(cx, "escape");
+    let mut cancelled = h.fake.cancelled();
+    let mut searching = searching;
+    cancelled.sort_by_key(|c| format!("{c:?}"));
+    searching.sort_by_key(|c| format!("{c:?}"));
+    assert_eq!(cancelled, searching);
+    assert_eq!(h.fake.pending(), refresh);
+    assert_eq!(h.browser.read_with(cx, |b, cx| b.loading(cx)), [tables]);
+
+    h.release(cx);
+    assert!(h.browser.read_with(cx, |b, cx| b.loading(cx).is_empty()));
+    assert!(
+        h.model
+            .read_with(cx, |model, _| model.catalog().is_complete(tables))
     );
 }
 

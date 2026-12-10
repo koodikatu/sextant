@@ -94,7 +94,7 @@ pub struct SchemaBrowser {
     source: Rc<dyn SchemaSource>,
     tree: SchemaTree,
     keywords: Keywords,
-    /// The lists loading to load everything for "go to object".
+    /// The lists this browser started loading to load everything for "go to object".
     search_loads: HashSet<Container>,
     searching: bool,
     next_load: u64,
@@ -139,7 +139,10 @@ impl SchemaBrowser {
         });
         let finished = cx.subscribe(&model, |this: &mut Self, _, event, cx| {
             let SchemaModelEvent::Finished(container) = event;
-            if this.search_loads.remove(container) && this.searching {
+            this.search_loads.remove(container);
+            // Whoever loaded it, a list the search covers may have more pages now: a refresh
+            // loads each list from its first page again.
+            if this.searching && *container != Container::Databases {
                 this.continue_search(cx);
             }
         });
@@ -242,13 +245,14 @@ impl SchemaBrowser {
         self.continue_search(cx);
     }
 
-    /// Stops loading for "go to object": what is still loading only for it is cancelled.
+    /// Stops loading for "go to object": the loads it started that only the browser wants are
+    /// cancelled. A load something else started in their place, like a refresh, keeps running.
     pub fn stop_search(&mut self, cx: &mut Context<Self>) {
         self.searching = false;
         let loads = std::mem::take(&mut self.search_loads);
         self.model.update(cx, |model, cx| {
             for container in loads {
-                model.cancel(container, cx);
+                model.cancel_search(container, cx);
             }
         });
         cx.notify();
