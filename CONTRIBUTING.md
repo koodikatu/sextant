@@ -169,10 +169,17 @@ PRs merge through a [merge queue](https://docs.github.com/en/repositories/config
 so nobody has to merge `main` into a green PR and wait for CI again each time another PR merges.
 
 1. **Queue it.** When the PR's checks are green and it has no conflicts with `main`, a maintainer
-   adds it to the queue: **Merge when ready** on the PR page, or
-   `gh pr merge <number> --squash`. If checks are still running, the same button or command
-   turns on auto-merge, and the PR joins the queue once they pass. The PR doesn't need to be up
-   to date with `main` for this.
+   adds it to the queue with **Merge when ready** on the PR page, or from a terminal:
+
+   ```sh
+   gh api graphql -f id="$(gh pr view <number> --json id --jq .id)" \
+     -f query='mutation($id: ID!) { enqueuePullRequest(input: {pullRequestId: $id}) { mergeQueueEntry { position } } }'
+   ```
+
+   `gh pr merge` doesn't work for this here: with a merge queue it asks GitHub for auto-merge,
+   which this repository doesn't allow, so it fails with "Auto merge is not allowed for this
+   repository". For the same reason, a PR can only be queued once its checks are green. The PR
+   doesn't need to be up to date with `main`.
 2. **The queue tests it.** The queue puts the PR on top of the latest `main` and of the PRs
    queued ahead of it, in a temporary `gh-readonly-queue/main/…` branch, and runs CI there (the
    `merge_group` event). Several queued PRs are tested at once, each together with the ones ahead
