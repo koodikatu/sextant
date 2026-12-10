@@ -41,8 +41,8 @@ workspace-discard-detail = Your changes will be lost. To keep them, cancel and s
 workspace-discard-close-window = Close without saving
 # The answer that quits and loses the changes.
 workspace-discard-quit = Quit without saving
-# Asked before new results replace results whose row changes were not applied: running a
-# query, or opening a table's data.
+# Asked before new results replace results whose row changes were not applied (running a
+# query, or opening a table's data), and before closing the window or quitting loses them.
 # Variables:
 #   $count (Number) - how many rows have changes that were not applied.
 workspace-replace-results-prompt = { $count ->
@@ -53,6 +53,12 @@ workspace-replace-results-detail = New results replace the ones shown, and these
 # The answers to that question: open the review of the changes, or replace the results and lose them.
 workspace-replace-results-review = Review changes
 workspace-replace-results-discard = Discard changes
+# The detail of that question, and the answer that loses the changes, when closing the window.
+workspace-staged-close-window-detail = Closing the window discards these changes. To keep them, review and apply them first.
+workspace-staged-close-window = Close without applying
+# The same, when quitting. The changes may be in several windows.
+workspace-staged-quit-detail = Quitting discards these changes. To keep them, review and apply them first.
+workspace-staged-quit = Quit without applying
 
 # The heading of the empty editor area, shown when no tab is open.
 # Variables:

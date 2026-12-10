@@ -65,4 +65,5 @@ type round-trips, how the changes join the user's transaction, and where the cod
 - Running a new query, or opening a table's data, replaces the results. When they have changes
   that were not applied, the workspace asks first: review them, discard them, or keep the
   results and run nothing (#114). Closing the editor tab that ran the query keeps the results
-  and their changes.
+  and their changes. Closing the window or quitting asks the same, after the question about
+  unsaved editors and before the one about open transactions (#120).

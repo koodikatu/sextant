@@ -25,6 +25,8 @@ use crate::results::tests::editing::{FakeEdits, table_columns, table_people};
 use crate::sql_editor::SqlEditor;
 use crate::workspace::Workspace;
 
+mod closing;
+
 /// A keychain that keeps nothing: the test connections have no password.
 struct NoKeychain;
 
@@ -146,7 +148,7 @@ struct Harness {
     executor: Rc<Scripted>,
     dev: ProfileId,
     prod: ProfileId,
-    _dir: tempfile::TempDir,
+    _dir: Rc<tempfile::TempDir>,
 }
 
 impl Harness {
@@ -174,7 +176,7 @@ impl Harness {
             executor: Scripted::new(),
             dev,
             prod,
-            _dir: dir,
+            _dir: Rc::new(dir),
         };
         harness.render(cx);
         harness
