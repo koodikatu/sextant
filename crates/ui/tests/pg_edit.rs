@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::test::TestWindowExt as _;
-use gpui_kit::{AnyWindowHandle, App, AppContext as _, ElementId, Entity, TestAppContext};
+use gpui_kit::{AnyWindowHandle, App, AppContext as _, Entity, TestAppContext};
 use sextant_core::connection::{ConnectionProfile, ProfileId, SslMode};
 use sextant_core::secret::Secret;
 use sextant_core::transaction::TransactionState;
@@ -611,8 +611,8 @@ async fn closing_the_window_asks_about_changes_not_applied_then_the_open_transac
     app.edit(cx, "uno");
     assert_eq!(app.pending(cx), 1);
     let is_open = |cx: &mut TestAppContext| cx.update(|cx| cx.windows().contains(&app.window));
-    let warning =
-        |cx: &mut TestAppContext| app.has_dialog(cx).then(|| app.label(cx, "ok")).flatten();
+    // The harness leaves questions to the platform's own dialog, as on macOS.
+    let warning = |cx: &mut TestAppContext| cx.pending_prompt().map(|(message, _)| message);
 
     // The change is asked about first, then the transaction. Canceling the second keeps the
     // window, the change and the transaction.
@@ -623,9 +623,12 @@ async fn closing_the_window_asks_about_changes_not_applied_then_the_open_transac
     );
     cx.simulate_prompt_answer("Close without applying");
     app.render(cx);
-    assert_eq!(warning(cx).as_deref(), Some("Roll back and close"));
-    app.press(cx, "escape");
-    assert!(!app.has_dialog(cx));
+    assert_eq!(
+        warning(cx).as_deref(),
+        Some("\"Shop\" has an open transaction")
+    );
+    cx.simulate_prompt_answer("Cancel");
+    app.render(cx);
     assert!(!cx.has_pending_prompt(), "nothing else is asked");
     assert!(is_open(cx));
     assert_eq!(app.pending(cx), 1);
@@ -638,10 +641,7 @@ async fn closing_the_window_asks_about_changes_not_applied_then_the_open_transac
     app.press(cx, "secondary-shift-w");
     cx.simulate_prompt_answer("Close without applying");
     app.render(cx);
-    cx.update_window(app.window, |_, window, cx| {
-        window.click(ElementId::Name("ok".into()), cx)
-    })
-    .unwrap();
+    cx.simulate_prompt_answer("Roll back and close");
     let manager = cx.update(|cx| manager(cx));
     let (changed, mut changes) = tokio::sync::mpsc::unbounded_channel();
     let _observing = cx.update(|cx| {
@@ -731,8 +731,8 @@ async fn quitting_asks_about_changes_not_applied_then_the_open_transaction(
         cx.update(|cx| sextant_ui::confirm_quit(cx, move |_| quitting.set(true)));
         app.render(cx);
     };
-    let warning =
-        |cx: &mut TestAppContext| app.has_dialog(cx).then(|| app.label(cx, "ok")).flatten();
+    // The harness leaves questions to the platform's own dialog, as on macOS.
+    let warning = |cx: &mut TestAppContext| cx.pending_prompt().map(|(message, _)| message);
 
     // The change is asked about first, then the transaction. Canceling the second keeps the
     // app, the change and the transaction.
@@ -747,9 +747,12 @@ async fn quitting_asks_about_changes_not_applied_then_the_open_transaction(
     );
     cx.simulate_prompt_answer("Quit without applying");
     app.render(cx);
-    assert_eq!(warning(cx).as_deref(), Some("Roll back and quit"));
-    app.press(cx, "escape");
-    assert!(!app.has_dialog(cx));
+    assert_eq!(
+        warning(cx).as_deref(),
+        Some("\"Shop\" has an open transaction")
+    );
+    cx.simulate_prompt_answer("Cancel");
+    app.render(cx);
     assert!(!cx.has_pending_prompt(), "nothing else is asked");
     assert!(!quit.get());
     assert_eq!(app.pending(cx), 1);
@@ -762,10 +765,7 @@ async fn quitting_asks_about_changes_not_applied_then_the_open_transaction(
     ask(cx);
     cx.simulate_prompt_answer("Quit without applying");
     app.render(cx);
-    cx.update_window(app.window, |_, window, cx| {
-        window.click(ElementId::Name("ok".into()), cx)
-    })
-    .unwrap();
+    cx.simulate_prompt_answer("Roll back and quit");
     let manager = cx.update(|cx| manager(cx));
     let (changed, mut changes) = tokio::sync::mpsc::unbounded_channel();
     let _observing = cx.update(|cx| {
