@@ -1,17 +1,24 @@
 //! What the app remembers between runs that isn't a setting: the commands recently run from the
-//! command palette.
+//! command palette, and whether the product tour was finished or dismissed.
 //!
 //! The file lives in the state directory ([`crate::fs::state_dir`]) as [`STATE_FILE`]. The app
 //! owns it and rewrites it as it goes; it isn't meant to be edited by hand:
 //!
 //! ```toml
-//! version = 1
+//! version = 2
 //!
 //! [palette]
 //! recent = ["workspace::ToggleSidebar", "sextant::OpenSettings"]
+//!
+//! [tour]
+//! status = "finished"
 //! ```
 //!
-//! Only the names of actions are stored: never query text, connection data or anything else.
+//! Only the names of actions and how the tour ended are stored: never query text, connection
+//! data or anything else.
+//!
+//! Version 1 had no `tour` table. A file of that version is upgraded as it is read: its recent
+//! commands are kept, the tour counts as not seen yet, and the next write saves version 2.
 //!
 //! Nothing in this file is worth stopping or warning the user for. A file that is missing, can't
 //! be read or isn't understood gives an empty state, and the problem is returned for the log.
@@ -29,7 +36,7 @@ pub const STATE_FILE: &str = "state.toml";
 
 /// The version of the file format this build writes. A file with a newer version is read as an
 /// empty state and never overwritten.
-pub const FORMAT_VERSION: u32 = 1;
+pub const FORMAT_VERSION: u32 = 2;
 
 /// How many recently run commands are remembered.
 pub const RECENT_COMMANDS_LIMIT: usize = 20;
@@ -38,11 +45,53 @@ pub const RECENT_COMMANDS_LIMIT: usize = 20;
 const PALETTE_TABLE: &str = "palette";
 /// The key of the recently run commands in [`PALETTE_TABLE`].
 const RECENT_KEY: &str = "recent";
+/// The table that holds what is remembered about the product tour.
+const TOUR_TABLE: &str = "tour";
+/// The key of how the tour ended in [`TOUR_TABLE`].
+const TOUR_STATUS_KEY: &str = "status";
+
+/// Whether the product tour was seen, and how it ended.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum TourStatus {
+    /// The tour was never finished or dismissed: the app still offers it.
+    #[default]
+    NotSeen,
+    /// The user went through every step.
+    Finished,
+    /// The user ended the tour before its last step.
+    Dismissed,
+}
+
+impl TourStatus {
+    /// Whether the tour was finished or dismissed, so the app no longer offers it.
+    pub fn is_seen(self) -> bool {
+        self != Self::NotSeen
+    }
+
+    /// The value in the file, or `None` when nothing is written.
+    fn as_str(self) -> Option<&'static str> {
+        match self {
+            Self::NotSeen => None,
+            Self::Finished => Some("finished"),
+            Self::Dismissed => Some("dismissed"),
+        }
+    }
+
+    /// The status a value in the file stands for.
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "finished" => Some(Self::Finished),
+            "dismissed" => Some(Self::Dismissed),
+            _ => None,
+        }
+    }
+}
 
 /// What the app remembers between runs.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AppState {
     recent_commands: Vec<String>,
+    tour: TourStatus,
 }
 
 impl AppState {
@@ -61,7 +110,17 @@ impl AppState {
                 recent_commands.push(name);
             }
         }
-        Self { recent_commands }
+        Self {
+            recent_commands,
+            tour: TourStatus::NotSeen,
+        }
+    }
+
+    /// This state, with the product tour remembered as `tour`.
+    #[must_use]
+    pub fn with_tour(mut self, tour: TourStatus) -> Self {
+        self.tour = tour;
+        self
     }
 
     /// The names of the actions recently run from the command palette, most recent first, such
@@ -69,6 +128,11 @@ impl AppState {
     /// drops those.
     pub fn recent_commands(&self) -> &[String] {
         &self.recent_commands
+    }
+
+    /// Whether the product tour was finished or dismissed.
+    pub fn tour(&self) -> TourStatus {
+        self.tour
     }
 }
 
@@ -101,6 +165,9 @@ pub enum StateProblem {
     /// `palette.recent`, or the `palette` table, isn't what this build writes. The recently run
     /// commands are forgotten.
     InvalidRecentCommands,
+    /// `tour.status`, or the `tour` table, isn't what this build writes. The tour counts as not
+    /// seen, so it is offered again.
+    InvalidTour,
 }
 
 impl StateProblem {
@@ -127,6 +194,7 @@ impl fmt::Display for StateProblem {
             Self::InvalidRecentCommands => {
                 f.write_str("the state file's recent commands are not a list of names")
             }
+            Self::InvalidTour => f.write_str("the state file's tour status is not one it writes"),
         }
     }
 }
@@ -138,6 +206,9 @@ pub struct LoadedState {
     pub state: AppState,
     /// What was wrong. Empty when the file was missing or fully understood.
     pub problems: Vec<StateProblem>,
+    /// The version of the file when it was written by an older build and upgraded as it was
+    /// read; the next write saves it in the current format.
+    pub upgraded_from: Option<i64>,
 }
 
 impl LoadedState {
@@ -154,8 +225,8 @@ pub fn load(read: FileRead) -> LoadedState {
         Ok(None) => LoadedState::default(),
         Ok(Some(text)) => parse(&text),
         Err(detail) => LoadedState {
-            state: AppState::default(),
             problems: vec![StateProblem::Unreadable { detail }],
+            ..LoadedState::default()
         },
     }
 }
@@ -196,7 +267,39 @@ pub fn parse(text: &str) -> LoadedState {
         Some(names) => loaded.state = AppState::with_recent_commands(names),
         None => loaded.problems.push(StateProblem::InvalidRecentCommands),
     }
+    if version == 1 {
+        upgrade_from_v1(&mut loaded);
+        return loaded;
+    }
+    match tour_status(table.get(TOUR_TABLE)) {
+        Some(tour) => loaded.state.tour = tour,
+        None => loaded.problems.push(StateProblem::InvalidTour),
+    }
     loaded
+}
+
+/// Upgrades what was read from a version 1 file: it had no tour, which counts as not seen, so
+/// a user who updates is offered the tour once too. Anything else in the file is ignored, as
+/// version 1 ignored it.
+fn upgrade_from_v1(loaded: &mut LoadedState) {
+    loaded.state.tour = TourStatus::NotSeen;
+    loaded.upgraded_from = Some(1);
+}
+
+/// How the tour ended, from the `tour` table: not seen when it is missing, `None` when it is
+/// malformed.
+fn tour_status(tour: Option<&Value>) -> Option<TourStatus> {
+    let Some(tour) = tour else {
+        return Some(TourStatus::NotSeen);
+    };
+    let Value::Table(tour) = tour else {
+        return None;
+    };
+    match tour.get(TOUR_STATUS_KEY) {
+        None => Some(TourStatus::NotSeen),
+        Some(Value::String(status)) => TourStatus::parse(status),
+        Some(_) => None,
+    }
 }
 
 /// The names in the `palette` table: none when it is missing, `None` when it is malformed.
@@ -244,6 +347,13 @@ pub fn to_toml(state: &AppState, header: &str) -> String {
         }
         text.push_str("]\n");
     }
+    if let Some(status) = state.tour.as_str() {
+        let _infallible = writeln!(
+            text,
+            "\n[{TOUR_TABLE}]\n{TOUR_STATUS_KEY} = {}",
+            Value::from(status)
+        );
+    }
     text
 }
 
@@ -267,7 +377,7 @@ mod tests {
         let text = to_toml(&state, "Sextant's state.\n\nDon't edit.");
         assert_eq!(
             text,
-            "# Sextant's state.\n#\n# Don't edit.\n\nversion = 1\n\n[palette]\nrecent = [\n    \
+            "# Sextant's state.\n#\n# Don't edit.\n\nversion = 2\n\n[palette]\nrecent = [\n    \
              \"workspace::ToggleSidebar\",\n    \"sextant::Quit\",\n]\n"
         );
         let loaded = parse(&text);
@@ -279,7 +389,7 @@ mod tests {
     #[test]
     fn an_empty_state_writes_an_empty_list() {
         let text = to_toml(&AppState::default(), "");
-        assert_eq!(text, "version = 1\n\n[palette]\nrecent = []\n");
+        assert_eq!(text, "version = 2\n\n[palette]\nrecent = []\n");
         assert_eq!(parse(&text), LoadedState::default());
     }
 
@@ -289,8 +399,9 @@ mod tests {
         assert_eq!(loaded, LoadedState::default());
         assert!(loaded.can_save());
         // A file without a palette table, or without its list, remembers nothing either.
-        assert_eq!(parse("version = 1\n"), LoadedState::default());
-        assert_eq!(parse("version = 1\n[palette]\n"), LoadedState::default());
+        assert_eq!(parse("version = 2\n"), LoadedState::default());
+        assert_eq!(parse("version = 2\n[palette]\n"), LoadedState::default());
+        assert_eq!(parse("version = 2\n[tour]\n"), LoadedState::default());
     }
 
     #[test]
@@ -363,9 +474,10 @@ mod tests {
 
     #[test]
     fn a_file_from_a_newer_build_is_kept() {
-        let loaded = parse("version = 2\n[palette]\nrecent = [\"a::B\"]\n");
+        let loaded =
+            parse("version = 3\n[palette]\nrecent = [\"a::B\"]\n[tour]\nstatus = \"finished\"\n");
         assert_eq!(loaded.state, AppState::default());
-        assert_eq!(loaded.problems, [StateProblem::NewerVersion { found: 2 }]);
+        assert_eq!(loaded.problems, [StateProblem::NewerVersion { found: 3 }]);
         assert!(!loaded.can_save());
         assert!(loaded.problems[0].to_string().contains("kept"));
     }
@@ -392,10 +504,77 @@ mod tests {
     #[test]
     fn unknown_keys_are_ignored() {
         let loaded = parse(
-            "version = 1\nwindow = { width = 3 }\n[palette]\nrecent = [\"a::B\"]\nother = 1\n",
+            "version = 2\nwindow = { width = 3 }\n[palette]\nrecent = [\"a::B\"]\nother = 1\n\
+             [tour]\nstatus = \"dismissed\"\nstep = 4\n",
         );
         assert_eq!(loaded.problems, []);
         assert_eq!(names(&loaded), ["a::B"]);
+        assert_eq!(loaded.state.tour(), TourStatus::Dismissed);
+    }
+
+    #[test]
+    fn how_the_tour_ended_round_trips_through_the_file() {
+        for tour in [TourStatus::Finished, TourStatus::Dismissed] {
+            let state = AppState::with_recent_commands(["a::B"]).with_tour(tour);
+            let text = to_toml(&state, "");
+            assert!(text.contains("\n\n[tour]\nstatus = \""), "{text}");
+            let loaded = parse(&text);
+            assert_eq!(loaded.problems, []);
+            assert_eq!(loaded.upgraded_from, None);
+            assert_eq!(loaded.state, state);
+            assert!(loaded.state.tour().is_seen());
+        }
+        // A tour not seen yet writes nothing, and reads back as not seen.
+        let text = to_toml(&AppState::default(), "");
+        assert!(!text.contains("[tour]"), "{text}");
+        assert_eq!(parse(&text).state.tour(), TourStatus::NotSeen);
+        assert!(!TourStatus::NotSeen.is_seen());
+    }
+
+    #[test]
+    fn a_version_1_file_is_upgraded_with_the_tour_not_seen() {
+        let loaded = parse("version = 1\n[palette]\nrecent = [\"a::B\", \"a::C\"]\n");
+        assert_eq!(loaded.problems, []);
+        assert_eq!(loaded.upgraded_from, Some(1));
+        assert_eq!(names(&loaded), ["a::B", "a::C"]);
+        assert_eq!(loaded.state.tour(), TourStatus::NotSeen);
+        assert!(loaded.can_save());
+
+        // Version 1 had no tour: a table added by hand is ignored, as version 1 ignored it.
+        let loaded = parse("version = 1\n[tour]\nstatus = \"finished\"\n");
+        assert_eq!(loaded.problems, []);
+        assert_eq!(loaded.state.tour(), TourStatus::NotSeen);
+
+        // Its malformed recent commands are still reported, and it is still upgraded.
+        let loaded = parse("version = 1\n[palette]\nrecent = 3\n");
+        assert_eq!(loaded.problems, [StateProblem::InvalidRecentCommands]);
+        assert_eq!(loaded.upgraded_from, Some(1));
+
+        // The next write saves the current version, which reads back without an upgrade.
+        let upgraded = to_toml(
+            &parse("version = 1\n[palette]\nrecent = [\"a::B\"]\n").state,
+            "",
+        );
+        assert!(upgraded.starts_with("version = 2\n"), "{upgraded}");
+        let reread = parse(&upgraded);
+        assert_eq!(reread.upgraded_from, None);
+        assert_eq!(names(&reread), ["a::B"]);
+    }
+
+    #[test]
+    fn a_malformed_tour_is_offered_again_and_the_rest_is_kept() {
+        for text in [
+            "version = 2\ntour = \"finished\"\n[palette]\nrecent = [\"a::B\"]\n",
+            "version = 2\n[palette]\nrecent = [\"a::B\"]\n[tour]\nstatus = true\n",
+            "version = 2\n[palette]\nrecent = [\"a::B\"]\n[tour]\nstatus = \"skipped\"\n",
+        ] {
+            let loaded = parse(text);
+            assert_eq!(loaded.problems, [StateProblem::InvalidTour], "{text:?}");
+            assert_eq!(loaded.state.tour(), TourStatus::NotSeen, "{text:?}");
+            assert_eq!(names(&loaded), ["a::B"], "{text:?}");
+            assert!(loaded.can_save());
+            assert!(!loaded.problems[0].to_string().is_empty());
+        }
     }
 
     #[test]
@@ -420,12 +599,17 @@ mod tests {
     }
 
     proptest! {
-        /// Whatever names are remembered, the file gives them back in the same order.
+        /// Whatever names and tour status are remembered, the file gives them back.
         #[test]
         fn written_state_reads_back(
-            names in proptest::collection::vec("\\PC{1,40}", 0..30)
+            names in proptest::collection::vec("\\PC{1,40}", 0..30),
+            tour in prop_oneof![
+                Just(TourStatus::NotSeen),
+                Just(TourStatus::Finished),
+                Just(TourStatus::Dismissed),
+            ],
         ) {
-            let state = AppState::with_recent_commands(names);
+            let state = AppState::with_recent_commands(names).with_tour(tour);
             let loaded = parse(&to_toml(&state, "header\nsecond line"));
             prop_assert_eq!(loaded.problems, vec![]);
             prop_assert_eq!(loaded.state, state);
