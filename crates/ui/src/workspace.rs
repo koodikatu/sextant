@@ -17,6 +17,7 @@
 
 mod area;
 mod closing;
+mod gap;
 mod resize_mode;
 mod tabs;
 mod touring;
@@ -1512,6 +1513,7 @@ impl Render for Workspace {
 
         let editor_and_results = v_resizable("workspace-results-split")
             .with_state(&self.results_split)
+            .with_handle_appearance(gap::pane_gap_handle())
             .child(
                 resizable_panel()
                     .p(scale::SPACE_XXS)
@@ -1683,6 +1685,7 @@ impl Render for Workspace {
                 div().flex_1().min_h_0().child(
                     h_resizable("workspace-sidebar-split")
                         .with_state(&self.sidebar_split)
+                        .with_handle_appearance(gap::pane_gap_handle())
                         .child(
                             resizable_panel()
                                 .size(self.initial_sidebar_width)
@@ -2254,7 +2257,10 @@ pub(crate) fn main_window_title(cx: &App) -> SharedString {
 #[cfg(test)]
 mod tests {
     use gpui_kit::test::TestWindowExt as _;
-    use gpui_kit::{AnyWindowHandle, KeyBinding, TestAppContext, px};
+    use gpui_kit::{
+        AnyWindowHandle, KeyBinding, Modifiers, MouseButton, Point, TestAppContext,
+        VisualTestContext, point, px,
+    };
 
     use super::*;
 
@@ -2670,6 +2676,35 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    async fn dragging_the_gap_between_panes_resizes_them(cx: &mut TestAppContext) {
+        let ws = Harness::open(cx).await;
+        let bounds = |cx: &mut TestAppContext, id: &'static str| {
+            ws.read(cx, |_, window, _| window.find(id).bounds())
+        };
+
+        // The gap between the sidebar and the editor: no line is drawn in it, and it still takes
+        // the pointer.
+        let sidebar = bounds(cx, "workspace-sidebar");
+        let editor = bounds(cx, "workspace-editor");
+        assert!(sidebar.right() < editor.left());
+        let from = point((sidebar.right() + editor.left()) / 2., editor.center().y);
+        ws.drag(cx, from, from + point(px(60.), px(0.)));
+        let wider = scale::SIZE_SIDEBAR + px(60.);
+        assert!((ws.sidebar_width(cx) - wider).abs() < px(4.));
+        assert!((bounds(cx, "workspace-sidebar").size.width - wider).abs() < px(8.));
+
+        // The gap between the editor and the results panel.
+        let editor = bounds(cx, "workspace-editor");
+        let results = bounds(cx, "workspace-results");
+        assert!(editor.bottom() < results.top());
+        let from = point(results.center().x, (editor.bottom() + results.top()) / 2.);
+        ws.drag(cx, from, from - point(px(0.), px(50.)));
+        let taller = scale::SIZE_RESULTS + px(50.);
+        assert!((ws.results_height(cx) - taller).abs() < px(4.));
+        assert!((bounds(cx, "workspace-results").size.height - taller).abs() < px(8.));
+    }
+
+    #[gpui_kit::test]
     async fn panel_sizes_are_kept_while_panels_are_hidden(cx: &mut TestAppContext) {
         let ws = Harness::open(cx).await;
         assert_eq!(
@@ -2791,6 +2826,18 @@ mod tests {
                 let size = window.find(id).bounds().size;
                 if width { size.width } else { size.height }
             })
+        }
+
+        /// Drags the mouse from `from` to `to` with the left button, hovering `from` first.
+        fn drag(&self, cx: &mut TestAppContext, from: Point<Pixels>, to: Point<Pixels>) {
+            let mut vcx = VisualTestContext::from_window(self.window, cx);
+            let none = Modifiers::default();
+            vcx.simulate_mouse_move(from, None, none);
+            vcx.simulate_mouse_down(from, MouseButton::Left, none);
+            vcx.simulate_mouse_move((from + to) / 2., Some(MouseButton::Left), none);
+            vcx.simulate_mouse_move(to, Some(MouseButton::Left), none);
+            vcx.simulate_mouse_up(to, MouseButton::Left, none);
+            self.render(cx);
         }
 
         /// Presses `keys` `times` times.
