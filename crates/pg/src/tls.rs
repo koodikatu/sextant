@@ -1,23 +1,30 @@
 //! TLS for PostgreSQL connections, with libpq's `sslmode` semantics, on rustls.
 //!
-//! | `sslmode` | Attempts, in order | Server certificate |
-//! |---|---|---|
-//! | `disable` | without TLS | – |
-//! | `allow` | without TLS; with TLS if the server refuses that | checked as `verify-ca` when a root certificate is available, but never refused (see below) |
-//! | `prefer` | TLS if the server offers it; without TLS if the TLS handshake fails or the server refuses the TLS session | checked as `verify-ca` when a root certificate is available, but never refused (see below) |
-//! | `require` | TLS | not checked, unless a root certificate is available (then as `verify-ca`) |
-//! | `verify-ca` | TLS | signed by a trusted authority |
-//! | `verify-full` | TLS | signed by a trusted authority and issued for the host name |
+//! | `sslmode` | Attempts, in order | Server certificate | With `sslrootcert=system` |
+//! |---|---|---|---|
+//! | `disable` | without TLS | – | refused |
+//! | `allow` | without TLS; with TLS if the server refuses that | checked as `verify-ca` when a root certificate is available, but never refused (see below) | refused |
+//! | `prefer` | TLS if the server offers it; without TLS if the TLS handshake fails or the server refuses the TLS session | checked as `verify-ca` when a root certificate is available, but never refused (see below) | refused |
+//! | `require` | TLS | not checked, unless a root certificate is available (then as `verify-ca`) | refused |
+//! | `verify-ca` | TLS | signed by a trusted authority | refused |
+//! | `verify-full` | TLS | signed by a trusted authority and issued for the host name | the system's authorities |
 //!
 //! Certificate files follow libpq too. The root certificate defaults to
 //! `~/.postgresql/root.crt`, the revocation list to `~/.postgresql/root.crl`, and the client
 //! certificate and key to `~/.postgresql/postgresql.crt` and `postgresql.key` (see
 //! [`ConnectParams::default_cert_dir`](crate::ConnectParams::default_cert_dir)); each default
-//! is used when the file exists. A root certificate of `system` trusts the operating system's
-//! certificate authorities. A file named explicitly must exist. Unix-socket connections never
-//! use TLS, as in libpq.
+//! is used when the file exists. A file named explicitly must exist. Unix-socket connections
+//! never use TLS, as in libpq.
 //!
-//! With `allow` and `prefer`, a root certificate (named, `system`, or the default file) makes
+//! A root certificate of `system` trusts the operating system's certificate authorities. As in
+//! libpq 16 and later, it may only be used with `verify-full`: every other `sslmode`, from
+//! `disable` to `verify-ca`, is refused before connecting ([`TlsError::WeakSslMode`]). Those
+//! authorities sign certificates for any public host name, so a check that doesn't compare the
+//! host name proves next to nothing. ADR 0009 records why Sextant refuses rather than accepts
+//! it. (Profiles always store an `sslmode`; importing a connection string with
+//! `sslrootcert=system` and no `sslmode` gives `verify-full`, libpq's default for it.)
+//!
+//! With `allow` and `prefer`, a root certificate (named, or the default file) makes
 //! Sextant check the server's certificate like `verify-ca`, as libpq does, and a session whose
 //! certificate passes reports [`Verification::Ca`]. Where libpq then refuses a certificate the
 //! root certificate doesn't trust (`prefer` goes on without TLS, `allow` fails), Sextant keeps
@@ -58,9 +65,7 @@ use tokio_postgres::tls::{ChannelBinding, TlsConnect};
 use crate::socket::Socket;
 use crate::wire::Observer;
 
-/// The root certificate value that means "trust the operating system's certificate
-/// authorities", as in libpq.
-pub const SYSTEM_ROOT_CERT: &str = "system";
+pub use sextant_core::connection::SYSTEM_ROOT_CERT;
 
 /// Whether a session is encrypted, and how much of the server's identity was checked. The UI
 /// shows it next to the connection.
@@ -217,6 +222,14 @@ pub enum TlsError {
     /// The server's certificate was rejected.
     #[error("the server's certificate was rejected: {0}")]
     ServerCertificate(CertificateProblem),
+    /// The root certificate is [`SYSTEM_ROOT_CERT`], and the `sslmode` is weaker than
+    /// `verify-full`. The system's authorities sign certificates for any public host name, so
+    /// only checking the host name proves anything; libpq 16 and later refuse this too.
+    #[error(
+        "sslmode `{0}` can't be used with sslrootcert={SYSTEM_ROOT_CERT}: use `verify-full`, as the \
+         system's certificate authorities vouch for any public host name"
+    )]
+    WeakSslMode(SslMode),
     /// The TLS handshake failed for another reason.
     #[error("the TLS handshake failed: {0}")]
     Handshake(String),
@@ -290,11 +303,17 @@ impl Attempt {
 /// certificate files.
 ///
 /// `defaults` is the directory of libpq's default certificate files.
+///
+/// A root certificate of [`SYSTEM_ROOT_CERT`] with any `sslmode` but `verify-full` is refused
+/// before anything else, even for a Unix socket, as libpq refuses it when it reads the settings.
 pub(crate) fn plan(
     settings: &TlsSettings,
     host: &str,
     defaults: Option<&Path>,
 ) -> Result<Vec<Attempt>, TlsError> {
+    if settings.uses_system_roots() && settings.mode != SslMode::VerifyFull {
+        return Err(TlsError::WeakSslMode(settings.mode));
+    }
     if settings.mode == SslMode::Disable || host.starts_with('/') {
         return Ok(vec![Attempt::plain()]);
     }
@@ -369,7 +388,7 @@ fn root_certificates(
     required: bool,
 ) -> Result<Option<RootCertStore>, TlsError> {
     let path = match &settings.root_cert {
-        Some(path) if path.as_os_str() == SYSTEM_ROOT_CERT => return system_roots().map(Some),
+        Some(_) if settings.uses_system_roots() => return system_roots().map(Some),
         Some(path) => path.clone(),
         None => match defaults.map(|dir| dir.join("root.crt")) {
             Some(path) if path.is_file() => path,
@@ -1291,6 +1310,65 @@ mod tests {
             Ok(attempts) => assert_eq!(attempts[0].verification, Verification::Full),
             // A machine without any system certificates.
             Err(err) => assert!(matches!(err, TlsError::NoRootCertificate), "{err}"),
+        }
+    }
+
+    #[test]
+    fn system_roots_refuse_every_sslmode_but_verify_full_as_libpq_does() {
+        for mode in SslMode::ALL {
+            let mut settings = settings(mode);
+            settings.root_cert = Some(PathBuf::from(SYSTEM_ROOT_CERT));
+            // libpq checks the settings before it connects, so Unix sockets, which never use
+            // TLS, are no exception.
+            for host in ["db.test", "/run/postgresql"] {
+                let result = plan(&settings, host, None);
+                if mode == SslMode::VerifyFull {
+                    match result {
+                        Ok(attempts) if host.starts_with('/') => {
+                            assert_eq!(
+                                shape(&attempts),
+                                [(PgSslMode::Disable, Verification::None, false)]
+                            );
+                        }
+                        Ok(attempts) => assert_eq!(
+                            shape(&attempts),
+                            [(PgSslMode::Require, Verification::Full, true)]
+                        ),
+                        // A machine without any system certificates.
+                        Err(err) => assert!(matches!(err, TlsError::NoRootCertificate), "{err}"),
+                    }
+                    continue;
+                }
+                match result {
+                    Err(TlsError::WeakSslMode(weak)) => assert_eq!(weak, mode, "{host}"),
+                    Err(err) => panic!("{mode} {host}: unexpected error {err}"),
+                    Ok(attempts) => panic!("{mode} {host}: planned {:?}", shape(&attempts)),
+                }
+            }
+        }
+        let message = TlsError::WeakSslMode(SslMode::VerifyCa).to_string();
+        assert!(message.contains("`verify-ca`"), "{message}");
+        assert!(message.contains("`verify-full`"), "{message}");
+        assert!(message.contains(SYSTEM_ROOT_CERT), "{message}");
+    }
+
+    #[test]
+    fn only_the_exact_value_system_means_the_systems_authorities() {
+        // `System` or `./system` name a file, as in libpq, so the sslmode is not restricted.
+        for name in ["System", "./system"] {
+            let mut settings = settings(SslMode::Require);
+            settings.root_cert = Some(PathBuf::from(name));
+            let err = plan_err(&settings, None);
+            assert!(
+                matches!(
+                    err,
+                    TlsError::ReadFile {
+                        file: CertFile::RootCertificate,
+                        ..
+                    }
+                ),
+                "{name}: {err}"
+            );
         }
     }
 

@@ -101,7 +101,8 @@ pub enum ImportError {
 /// kept as profile options, except secrets such as `sslpassword`, which are dropped.
 ///
 /// The profile is named `name`, or after its user, host, port and database. A missing host
-/// becomes `localhost`.
+/// becomes `localhost`. Without an `sslmode`, an `sslrootcert` of `system` means `verify-full`,
+/// as in libpq 16 and later.
 fn build_profile(
     name: Option<String>,
     params: impl IntoIterator<Item = (String, String)>,
@@ -109,6 +110,7 @@ fn build_profile(
     let mut profile = ConnectionProfile::new(String::new(), String::new());
     let mut password = None;
     let mut port = None;
+    let mut sslmode = None;
     let mut options = BTreeMap::new();
     for (key, value) in params {
         if value.is_empty() {
@@ -120,7 +122,7 @@ fn build_profile(
             "dbname" => profile.database = value,
             "user" => profile.user = value,
             "password" => password = Some(Secret::new(value)),
-            "sslmode" => profile.tls.mode = value.parse::<SslMode>()?,
+            "sslmode" => sslmode = Some(value.parse::<SslMode>()?),
             "sslrootcert" => profile.tls.root_cert = Some(PathBuf::from(value)),
             "sslcert" => profile.tls.client_cert = Some(PathBuf::from(value)),
             "sslkey" => profile.tls.client_key = Some(PathBuf::from(value)),
@@ -149,6 +151,11 @@ fn build_profile(
             _ => return Err(ImportError::InvalidPort(port)),
         };
     }
+    profile.tls.mode = match sslmode {
+        Some(mode) => mode,
+        None if profile.tls.uses_system_roots() => SslMode::VerifyFull,
+        None => SslMode::default(),
+    };
     profile.options = options;
     profile.name = name.unwrap_or_else(|| default_name(&profile));
     profile.validate()?;
@@ -261,6 +268,43 @@ mod tests {
 
         let named = build_profile(Some("Mine".into()), params(&[])).unwrap();
         assert_eq!(named.profile.name, "Mine");
+    }
+
+    #[test]
+    fn system_root_certificates_default_to_verify_full_as_in_libpq() {
+        let sslmode = |pairs: &[(&str, &str)]| build(pairs).unwrap().profile.tls.mode;
+        // Without an sslmode, libpq 16+ asks for full verification, wherever the sslrootcert
+        // comes in the parameters, and also when the sslmode is given empty.
+        assert_eq!(sslmode(&[("sslrootcert", "system")]), SslMode::VerifyFull);
+        assert_eq!(
+            sslmode(&[("sslmode", ""), ("sslrootcert", "system")]),
+            SslMode::VerifyFull
+        );
+        // An explicit sslmode is kept, even a weak one: connecting reports it, so the profile
+        // can still be imported and fixed.
+        for mode in SslMode::ALL {
+            assert_eq!(
+                sslmode(&[("sslrootcert", "system"), ("sslmode", mode.as_str())]),
+                mode
+            );
+            assert_eq!(
+                sslmode(&[("sslmode", mode.as_str()), ("sslrootcert", "system")]),
+                mode
+            );
+        }
+        // Only `system` itself: a root certificate file leaves libpq's usual default.
+        assert_eq!(
+            sslmode(&[("sslrootcert", "/certs/root.crt")]),
+            SslMode::default()
+        );
+        // A later sslrootcert replaces `system`, and with it the stricter default.
+        assert_eq!(
+            sslmode(&[
+                ("sslrootcert", "system"),
+                ("sslrootcert", "/certs/root.crt")
+            ]),
+            SslMode::default()
+        );
     }
 
     #[test]

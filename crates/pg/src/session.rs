@@ -1219,6 +1219,26 @@ mod tests {
     }
 
     #[test]
+    fn a_weak_sslmode_with_system_roots_fails_before_connecting() {
+        let runtime = crate::Runtime::new().unwrap();
+        let mut params = params();
+        params.tls.mode = SslMode::Prefer;
+        params.tls.root_cert = Some(tls::SYSTEM_ROOT_CERT.into());
+        let outer = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let err = outer.block_on(runtime.connect(params)).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ConnectError::Tls(crate::TlsError::WeakSslMode(SslMode::Prefer))
+            ),
+            "{err:?}"
+        );
+        assert_eq!(err.problem(), crate::ConnectProblem::InvalidSettings);
+    }
+
+    #[test]
     fn required_channel_binding_only_tries_tls() {
         use sextant_core::connection::TlsSettings;
         let plan = |mode, host| {

@@ -33,10 +33,30 @@ could stop the next statement instead of the one the user meant.
   server like `verify-ca`, as libpq does, but never refuse it (see below). Root certificate,
   revocation list and client certificate default to libpq's files in `~/.postgresql` when
   they exist; `sslrootcert=system` trusts the operating system's
-  authorities. Files named explicitly must exist. Unix sockets never use TLS.
+  authorities (see below for the `sslmode` it needs). Files named explicitly must exist. Unix
+  sockets never use TLS.
+- **`sslrootcert=system` needs `verify-full`, as in libpq 16 and later.** Every weaker
+  `sslmode` (`disable`, `allow`, `prefer`, `require`, `verify-ca`) is refused before
+  connecting, with an error that says to use `verify-full`; this holds for Unix sockets too,
+  since libpq checks it when it reads the settings. Importing a connection string or service
+  entry with `sslrootcert=system` and no `sslmode` gives `verify-full`, libpq's default for
+  it; saved profiles always store an `sslmode`. We considered accepting the weak modes and
+  documenting the difference, and chose to refuse:
+  - The operating system trusts authorities that sign certificates for any public host name,
+    so checking only the chain (`verify-ca`, or `require` with a root certificate) proves next
+    to nothing: anyone can buy a certificate those authorities sign. A user who picks
+    `system` with such a mode most likely expects real verification and would silently get
+    almost none.
+  - Under `allow` and `prefer`, accepting it would also contradict this ADR's rule that a root
+    certificate only ever raises the verification a session reports: it would report CA
+    verification that means little.
+  - Matching libpq keeps a setting that works in `psql` working here, and a setting `psql`
+    refuses refused here, with the same fix.
+  - The cost is small: the error names the fix, and `system` has no other use than verifying
+    public servers, which is what `verify-full` does.
 - **A root certificate never weakens `allow` or `prefer`.** libpq decides whether to check the
-  server from the root certificate, not from the `sslmode`: when one is available (named,
-  `system`, or `~/.postgresql/root.crt`), it checks the server like `verify-ca` in every mode,
+  server from the root certificate, not from the `sslmode`: when one is available (named, or
+  `~/.postgresql/root.crt`), it checks the server like `verify-ca` in every mode,
   and refuses a certificate the root certificate doesn't trust. Under `prefer` the refused
   handshake then leads to a session *without* TLS; under `allow` the connection fails. Sextant
   checks the certificate the same way, and a session whose certificate passes reports CA

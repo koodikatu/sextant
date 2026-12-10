@@ -253,7 +253,9 @@ impl ConnectError {
     /// What the user has to fix.
     pub fn problem(&self) -> ConnectProblem {
         match self {
-            Self::Config(_) => ConnectProblem::InvalidSettings,
+            Self::Config(_) | Self::Tls(TlsError::WeakSslMode(_)) => {
+                ConnectProblem::InvalidSettings
+            }
             Self::PasswordRequired => ConnectProblem::PasswordRequired,
             Self::Auth(err) if err.code == "28P01" => ConnectProblem::WrongPassword,
             Self::Auth(_) => ConnectProblem::LoginRejected,
@@ -579,6 +581,12 @@ mod tests {
                 source: io::Error::from(io::ErrorKind::NotFound),
             }),
             ConnectProblem::TlsFile
+        );
+        assert_eq!(
+            tls(TlsError::WeakSslMode(
+                sextant_core::connection::SslMode::Require
+            )),
+            ConnectProblem::InvalidSettings
         );
         assert_eq!(
             tls(TlsError::Handshake("odd".into())),
