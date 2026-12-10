@@ -96,6 +96,8 @@ struct InFlight {
     cancel: Arc<dyn Fn() + Send + Sync>,
     /// Whether only the browser wants it: then the browser may cancel it.
     browsing: bool,
+    /// Whether [`SchemaModel::load_everything`] started it, for "go to object".
+    search: bool,
     _task: Task<()>,
 }
 
@@ -370,8 +372,24 @@ impl SchemaModel {
     /// Cancels the load of `container` if only the browser wants it, as a folder collapses.
     /// Returns whether it did.
     pub fn cancel(&mut self, container: Container, cx: &mut Context<Self>) -> bool {
+        self.cancel_if(container, |load| load.browsing, cx)
+    }
+
+    /// Cancels the load of `container` if [`SchemaModel::load_everything`] started it and only
+    /// the browser wants it, as "go to object" closes. A load that replaced it, like a
+    /// refresh's, keeps running. Returns whether it cancelled.
+    pub fn cancel_search(&mut self, container: Container, cx: &mut Context<Self>) -> bool {
+        self.cancel_if(container, |load| load.browsing && load.search, cx)
+    }
+
+    fn cancel_if(
+        &mut self,
+        container: Container,
+        cancelable: impl Fn(&InFlight) -> bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let key = LoadKey::List(container);
-        if !self.loads.get(&key).is_some_and(|load| load.browsing) {
+        if !self.loads.get(&key).is_some_and(cancelable) {
             return false;
         }
         if let Some(load) = self.loads.remove(&key) {
@@ -409,7 +427,7 @@ impl SchemaModel {
         let requests = self.catalog.load_everything(self.page_size);
         let containers = requests.iter().map(|request| request.container).collect();
         for request in requests {
-            self.run_list(&source, request, true, cx);
+            self.run_list(&source, request, true, true, cx);
         }
         cx.notify();
         containers
@@ -615,16 +633,18 @@ impl SchemaModel {
         let Some(request) = request else {
             return false;
         };
-        self.run_list(&source, request, browsing, cx);
+        self.run_list(&source, request, browsing, false, cx);
         true
     }
 
-    /// Runs `request`, in place of a load of the same list still running.
+    /// Runs `request`, in place of a load of the same list still running. `search` says
+    /// [`SchemaModel::load_everything`] asks for it.
     fn run_list(
         &mut self,
         source: &Rc<dyn SchemaSource>,
         request: LoadRequest,
         browsing: bool,
+        search: bool,
         cx: &mut Context<Self>,
     ) {
         let LoadRequest { container, page } = request;
@@ -653,6 +673,7 @@ impl SchemaModel {
                 id,
                 cancel: load.cancel,
                 browsing,
+                search,
                 _task: task,
             },
         );
@@ -850,6 +871,7 @@ impl SchemaModel {
                 id,
                 cancel: load.cancel,
                 browsing: false,
+                search: false,
                 _task: task,
             },
         );
@@ -895,6 +917,7 @@ impl SchemaModel {
                 id,
                 cancel: load.cancel,
                 browsing: false,
+                search: false,
                 _task: task,
             },
         );
