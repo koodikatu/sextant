@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::test::TestWindowExt as _;
-use gpui_kit::{AnyWindowHandle, App, AppContext as _, Entity, TestAppContext};
+use gpui_kit::{AnyWindowHandle, App, AppContext as _, ElementId, Entity, TestAppContext};
 use sextant_core::connection::{ConnectionProfile, ProfileId, SslMode};
 use sextant_core::secret::Secret;
 use sextant_core::transaction::TransactionState;
@@ -592,6 +592,78 @@ async fn opening_a_tables_data_asks_before_discarding_changes_not_applied(cx: &m
 }
 
 #[gpui_kit::test]
+async fn closing_the_window_asks_about_changes_not_applied_then_the_open_transaction(
+    cx: &mut TestAppContext,
+) {
+    let db = Database::create();
+    let app = Harness::open(cx).await;
+    let (id, connection) = app.connect(cx, &db, db.profile("Shop")).await;
+    app.run(cx, &id, &connection, SETUP).await;
+    app.run(cx, &id, &connection, "BEGIN").await;
+    app.show(
+        cx,
+        &id,
+        &connection,
+        "SELECT id, name FROM items ORDER BY id",
+    )
+    .await;
+    app.press(cx, "right");
+    app.edit(cx, "uno");
+    assert_eq!(app.pending(cx), 1);
+    let is_open = |cx: &mut TestAppContext| cx.update(|cx| cx.windows().contains(&app.window));
+    let warning =
+        |cx: &mut TestAppContext| app.has_dialog(cx).then(|| app.label(cx, "ok")).flatten();
+
+    // The change is asked about first, then the transaction. Canceling the second keeps the
+    // window, the change and the transaction.
+    app.press(cx, "secondary-shift-w");
+    assert_eq!(
+        cx.pending_prompt().map(|(message, _)| message).as_deref(),
+        Some("A row in the results has a change that was not applied.")
+    );
+    cx.simulate_prompt_answer("Close without applying");
+    app.render(cx);
+    assert_eq!(warning(cx).as_deref(), Some("Roll back and close"));
+    app.press(cx, "escape");
+    assert!(!app.has_dialog(cx));
+    assert!(!cx.has_pending_prompt(), "nothing else is asked");
+    assert!(is_open(cx));
+    assert_eq!(app.pending(cx), 1);
+    assert_eq!(
+        app.transaction(cx, &id),
+        Some(TransactionState::InTransaction)
+    );
+
+    // Agreeing to both rolls the transaction back and closes the window.
+    app.press(cx, "secondary-shift-w");
+    cx.simulate_prompt_answer("Close without applying");
+    app.render(cx);
+    cx.update_window(app.window, |_, window, cx| {
+        window.click(ElementId::Name("ok".into()), cx)
+    })
+    .unwrap();
+    let manager = cx.update(|cx| manager(cx));
+    let (changed, mut changes) = tokio::sync::mpsc::unbounded_channel();
+    let _observing = cx.update(|cx| {
+        cx.observe(&manager, move |_, _| {
+            changed.send(()).ok();
+        })
+    });
+    while is_open(cx) {
+        cx.run_until_parked();
+        if is_open(cx) {
+            changes.recv().await;
+        }
+    }
+    assert_eq!(app.transaction(cx, &id), Some(TransactionState::Idle));
+    assert_eq!(
+        db.rows(ITEMS)[0],
+        text(&["1", "one", "{a}", r#"{"n": 1}"#]),
+        "the change was never applied"
+    );
+}
+
+#[gpui_kit::test]
 async fn data_opened_from_the_schema_browser_can_be_edited(cx: &mut TestAppContext) {
     let db = Database::create();
     db.execute(&format!(
@@ -631,5 +703,86 @@ async fn data_opened_from_the_schema_browser_can_be_edited(cx: &mut TestAppConte
     assert_eq!(
         db.rows("SELECT id::text, name FROM item_names ORDER BY id"),
         [text(&["1", "uno"]), text(&["2", "two"])]
+    );
+}
+
+#[gpui_kit::test]
+async fn quitting_asks_about_changes_not_applied_then_the_open_transaction(
+    cx: &mut TestAppContext,
+) {
+    let db = Database::create();
+    let app = Harness::open(cx).await;
+    let (id, connection) = app.connect(cx, &db, db.profile("Shop")).await;
+    app.run(cx, &id, &connection, SETUP).await;
+    app.run(cx, &id, &connection, "BEGIN").await;
+    app.show(
+        cx,
+        &id,
+        &connection,
+        "SELECT id, name FROM items ORDER BY id",
+    )
+    .await;
+    app.press(cx, "right");
+    app.edit(cx, "uno");
+    assert_eq!(app.pending(cx), 1);
+    let quit = std::rc::Rc::new(std::cell::Cell::new(false));
+    let ask = |cx: &mut TestAppContext| {
+        let quitting = quit.clone();
+        cx.update(|cx| sextant_ui::confirm_quit(cx, move |_| quitting.set(true)));
+        app.render(cx);
+    };
+    let warning =
+        |cx: &mut TestAppContext| app.has_dialog(cx).then(|| app.label(cx, "ok")).flatten();
+
+    // The change is asked about first, then the transaction. Canceling the second keeps the
+    // app, the change and the transaction.
+    ask(cx);
+    assert_eq!(
+        cx.pending_prompt(),
+        Some((
+            "A row in the results has a change that was not applied.".to_owned(),
+            "Quitting discards these changes. To keep them, review and apply them first."
+                .to_owned()
+        ))
+    );
+    cx.simulate_prompt_answer("Quit without applying");
+    app.render(cx);
+    assert_eq!(warning(cx).as_deref(), Some("Roll back and quit"));
+    app.press(cx, "escape");
+    assert!(!app.has_dialog(cx));
+    assert!(!cx.has_pending_prompt(), "nothing else is asked");
+    assert!(!quit.get());
+    assert_eq!(app.pending(cx), 1);
+    assert_eq!(
+        app.transaction(cx, &id),
+        Some(TransactionState::InTransaction)
+    );
+
+    // Agreeing to both rolls the transaction back, then quits.
+    ask(cx);
+    cx.simulate_prompt_answer("Quit without applying");
+    app.render(cx);
+    cx.update_window(app.window, |_, window, cx| {
+        window.click(ElementId::Name("ok".into()), cx)
+    })
+    .unwrap();
+    let manager = cx.update(|cx| manager(cx));
+    let (changed, mut changes) = tokio::sync::mpsc::unbounded_channel();
+    let _observing = cx.update(|cx| {
+        cx.observe(&manager, move |_, _| {
+            changed.send(()).ok();
+        })
+    });
+    while !quit.get() {
+        cx.run_until_parked();
+        if !quit.get() {
+            changes.recv().await;
+        }
+    }
+    assert_eq!(app.transaction(cx, &id), Some(TransactionState::Idle));
+    assert_eq!(
+        db.rows(ITEMS)[0],
+        text(&["1", "one", "{a}", r#"{"n": 1}"#]),
+        "the change was never applied"
     );
 }

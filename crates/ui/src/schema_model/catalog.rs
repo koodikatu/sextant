@@ -1,5 +1,6 @@
-//! What a connection's schema model has loaded: the schemas, and the objects of each kind in a
-//! schema, each list loaded a page at a time.
+//! What a connection's schema model has loaded: the server's databases, the schemas, and the
+//! objects of each kind in a schema. The databases load at once; every other list loads a page
+//! at a time.
 //!
 //! [`Catalog`] does no I/O. Methods that start a load mark the list as loading and return the
 //! [`LoadRequest`] to run; the result goes back through [`Catalog::finish`]. A list keeps what
@@ -8,7 +9,7 @@
 use std::collections::{HashMap, HashSet};
 
 use sextant_core::schema::{
-    Oid, Page, PageCursor, PageRequest, Schema, SchemaObject, SchemaObjectKind,
+    Database, Oid, Page, PageCursor, PageRequest, Schema, SchemaObject, SchemaObjectKind,
 };
 
 /// The kinds of object, in the order their folders appear under a schema.
@@ -21,10 +22,13 @@ pub const KINDS: [SchemaObjectKind; 6] = [
     SchemaObjectKind::Type,
 ];
 
-/// A list that loads a page at a time: the schemas of the database, or the objects of one kind
-/// in a schema (a folder in the schema browser).
+/// A list the model loads: the server's databases, all at once, or, a page at a time, the
+/// schemas of the database or the objects of one kind in a schema (a folder in the schema
+/// browser).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Container {
+    /// The databases of the server that the user can open.
+    Databases,
     /// The schemas of the database.
     Root,
     /// The objects of one kind in a schema.
@@ -57,6 +61,8 @@ pub struct LoadRequest {
 /// A loaded page, for [`Catalog::finish`].
 #[derive(Clone, Debug, PartialEq)]
 pub enum Loaded {
+    /// The server's databases.
+    Databases(Vec<Database>),
     /// A page of schemas.
     Schemas(Page<Schema>),
     /// A page of the objects in a folder.
@@ -143,11 +149,25 @@ impl<T> Paged<T> {
 /// The loaded part of a database's schema. See the [module documentation](self).
 #[derive(Clone, Debug, Default)]
 pub struct Catalog {
+    databases: Paged<Database>,
     schemas: Paged<Schema>,
     folders: HashMap<(Oid, SchemaObjectKind), Paged<SchemaObject>>,
 }
 
 impl Catalog {
+    /// The database `oid`, if it is loaded.
+    pub fn database(&self, oid: Oid) -> Option<&Database> {
+        self.databases
+            .items
+            .iter()
+            .find(|database| database.id.oid == oid)
+    }
+
+    /// The loaded databases the user can open, in order.
+    pub fn databases(&self) -> &[Database] {
+        &self.databases.items
+    }
+
     /// The schema `oid`, if it is loaded.
     pub fn schema(&self, oid: Oid) -> Option<&Schema> {
         self.schemas
@@ -204,6 +224,7 @@ impl Catalog {
     /// Where a list's loading stands.
     pub fn state(&self, container: Container) -> &LoadState {
         match container {
+            Container::Databases => &self.databases.state,
             Container::Root => &self.schemas.state,
             Container::Folder(schema, kind) => self
                 .folders
@@ -215,6 +236,7 @@ impl Catalog {
     /// Whether a list has more objects than it loaded.
     pub fn has_more(&self, container: Container) -> bool {
         match container {
+            Container::Databases => self.databases.has_more(),
             Container::Root => self.schemas.has_more(),
             Container::Folder(schema, kind) => self
                 .folders
@@ -226,6 +248,7 @@ impl Catalog {
     /// Whether every page of a list is loaded, and the last load didn't fail.
     pub fn is_complete(&self, container: Container) -> bool {
         match container {
+            Container::Databases => self.databases.is_complete(),
             Container::Root => self.schemas.is_complete(),
             Container::Folder(schema, kind) => self
                 .folders
@@ -237,6 +260,7 @@ impl Catalog {
     /// Starts loading a list's first page, which replaces what it holds once it arrives.
     pub fn start_first(&mut self, container: Container, limit: u32) -> LoadRequest {
         let page = match container {
+            Container::Databases => self.databases.start_first(limit),
             Container::Root => self.schemas.start_first(limit),
             Container::Folder(schema, kind) => self
                 .folders
@@ -250,6 +274,7 @@ impl Catalog {
     /// Starts loading a list's next page, if it has one and nothing is loading.
     pub fn start_next(&mut self, container: Container, limit: u32) -> Option<LoadRequest> {
         let page = match container {
+            Container::Databases => self.databases.start_next(limit),
             Container::Root => self.schemas.start_next(limit),
             Container::Folder(schema, kind) => {
                 self.folders.get_mut(&(schema, kind))?.start_next(limit)
@@ -263,13 +288,31 @@ impl Catalog {
     /// taken.
     pub fn finish(&mut self, container: Container, result: Result<Loaded, String>) -> bool {
         match container {
+            Container::Databases => {
+                if self.databases.state != LoadState::Loading {
+                    return false;
+                }
+                let page = match result {
+                    // Only the databases the user can open are worth listing.
+                    Ok(Loaded::Databases(databases)) => Ok(Page {
+                        items: databases
+                            .into_iter()
+                            .filter(Database::can_be_opened)
+                            .collect(),
+                        next: None,
+                    }),
+                    Ok(_) => return false,
+                    Err(message) => Err(message),
+                };
+                self.databases.finish(page);
+            }
             Container::Root => {
                 if self.schemas.state != LoadState::Loading {
                     return false;
                 }
                 let page = match result {
                     Ok(Loaded::Schemas(page)) => Ok(page),
-                    Ok(Loaded::Objects(_)) => return false,
+                    Ok(_) => return false,
                     Err(message) => Err(message),
                 };
                 self.schemas.finish(page);
@@ -290,7 +333,7 @@ impl Catalog {
                 }
                 let page = match result {
                     Ok(Loaded::Objects(page)) => Ok(page),
-                    Ok(Loaded::Schemas(_)) => return false,
+                    Ok(_) => return false,
                     Err(message) => Err(message),
                 };
                 paged.finish(page);
@@ -309,6 +352,7 @@ impl Catalog {
             true
         }
         match container {
+            Container::Databases => cancel(&mut self.databases),
             Container::Root => cancel(&mut self.schemas),
             Container::Folder(schema, kind) => {
                 self.folders.get_mut(&(schema, kind)).is_some_and(cancel)

@@ -405,6 +405,44 @@ async fn loads_every_object_kind() {
 }
 
 #[tokio::test]
+async fn tells_which_databases_the_user_may_connect_to() -> TestResult<()> {
+    let fixture = Fixture::new("").await?;
+    let other = fixture.db.create_another().await?;
+    // Roles belong to the whole server: name it after this test's own database. Database
+    // names are digits and underscores, so they need no quoting.
+    let role = format!("{}_reader", fixture.db.name());
+    let password = "synthetic-test-password";
+    fixture
+        .admin
+        .batch_execute(&format!(
+            "CREATE ROLE {role} LOGIN PASSWORD '{password}';
+             REVOKE CONNECT ON DATABASE {other} FROM PUBLIC;",
+            other = other.name()
+        ))
+        .await?;
+    let runtime = Runtime::new()?;
+    let mut params = fixture.db.connect_params();
+    params.user = role.clone();
+    params.password = Some(sextant_core::secret::Secret::new(password));
+    let connection = runtime.connect(params).await?;
+
+    let databases = connection.introspector().databases().await?;
+    drop(connection);
+    fixture
+        .admin
+        .batch_execute(&format!("DROP ROLE {role}"))
+        .await?;
+    let find = |name: &str| databases.iter().find(|d| d.id.name == name);
+    let own = find(fixture.db.name()).ok_or("the current database is listed")?;
+    assert!(own.is_current && own.can_connect && own.can_be_opened());
+    let other = find(other.name()).ok_or("the other database is listed")?;
+    assert!(other.allows_connections && !other.is_current);
+    assert!(!other.can_connect, "CONNECT was revoked from everyone");
+    assert!(!other.can_be_opened());
+    Ok(())
+}
+
+#[tokio::test]
 async fn lists_the_databases_and_schemas() {
     let fixture = Fixture::new(SHOP).await.unwrap();
     let introspector = fixture.introspector();
@@ -415,8 +453,11 @@ async fn lists_the_databases_and_schemas() {
     assert_eq!(current[0].id.name, fixture.db.name());
     assert_eq!(current[0].encoding, "UTF8");
     assert!(current[0].allows_connections && !current[0].is_template);
+    assert!(current[0].can_connect && current[0].can_be_opened());
     let template = databases.iter().find(|d| d.id.name == "template1");
-    assert!(template.is_some_and(|t| t.is_template && !t.is_current));
+    assert!(template.is_some_and(|t| t.is_template && !t.is_current && !t.can_be_opened()));
+    let template0 = databases.iter().find(|d| d.id.name == "template0");
+    assert!(template0.is_some_and(|t| !t.allows_connections && !t.can_be_opened()));
     let names: Vec<_> = databases.iter().map(|d| d.id.name.as_str()).collect();
     let mut sorted = names.clone();
     sorted.sort_unstable();

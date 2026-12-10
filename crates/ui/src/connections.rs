@@ -7,8 +7,9 @@
 //! - [`ConnectionTab`] is the tab an opened connection gets.
 //!
 //! The environment's color and name mark a connection wherever it appears: in the list, on its
-//! tab, in the status bar and in the form. Production is drawn on a filled red band, so it is
-//! never mistaken for anything else.
+//! tab, in the status bar and in the form. A color the user chooses replaces the environment's
+//! color in the markers, and is named wherever it shows. Production is drawn on a filled red
+//! band whatever the color, so it is never mistaken for anything else.
 
 mod editor;
 pub mod form;
@@ -19,7 +20,7 @@ mod prompt;
 mod tab;
 
 use gpui_kit::{App, Div, Role, SharedString, TestSupportExt as _, actions, div, prelude::*};
-use sextant_core::connection::{ConnectionProfile, Environment};
+use sextant_core::connection::{ConnectionProfile, Environment, ProfileColor};
 
 pub use editor::{ConnectionEditor, TestStatus, encryption_message, field_id, open_editor};
 pub use form::ConnectionForm;
@@ -114,6 +115,44 @@ pub fn marker_color(profile: &ConnectionProfile, tokens: &Tokens) -> Color {
     }
 }
 
+/// A swatch in a connection's marker color, made from `shape`, which gives its size and form.
+///
+/// When the marker shows a color the user chose, it is an image named after that color, so the
+/// color is never the only cue. The environment's own color needs no name: the environment's
+/// tag says it.
+pub fn marker(
+    id: impl Into<SharedString>,
+    shape: Div,
+    color: Color,
+    chosen: Option<ProfileColor>,
+    cx: &App,
+) -> impl IntoElement {
+    let id: SharedString = id.into();
+    let name = chosen.map(|color| color_name(color, cx));
+    shape
+        .flex_none()
+        .bg(color)
+        .id(id)
+        .when_some(name, |marker, name| {
+            marker.role(Role::Image).aria_label(name)
+        })
+        .test_support()
+}
+
+/// The name of a connection color, such as "Teal".
+pub fn color_name(color: ProfileColor, cx: &App) -> SharedString {
+    match color {
+        ProfileColor::Blue => t!(cx, "connection-color-blue"),
+        ProfileColor::Teal => t!(cx, "connection-color-teal"),
+        ProfileColor::Green => t!(cx, "connection-color-green"),
+        ProfileColor::Amber => t!(cx, "connection-color-amber"),
+        ProfileColor::Orange => t!(cx, "connection-color-orange"),
+        ProfileColor::Red => t!(cx, "connection-color-red"),
+        ProfileColor::Violet => t!(cx, "connection-color-violet"),
+        ProfileColor::Cyan => t!(cx, "connection-color-cyan"),
+    }
+}
+
 /// The color of an environment.
 pub fn environment_color(environment: Environment, tokens: &Tokens) -> Color {
     match environment {
@@ -201,6 +240,40 @@ pub fn connection_tags(
 /// Whether a profile is a production connection, drawn on a filled band wherever it appears.
 pub fn is_production(profile: &ConnectionProfile) -> bool {
     profile.environment == Some(Environment::Production)
+}
+
+/// The colors the status bar draws the active connection in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StatusBarColors {
+    /// The bar's background.
+    pub ground: Color,
+    /// Text, and the tags that aren't the environment's.
+    pub text: Color,
+    /// The swatch before the connection's name.
+    pub marker: Color,
+    /// The color the user chose, when the swatch shows it, so the swatch is named after it.
+    pub chosen: Option<ProfileColor>,
+}
+
+/// The colors the status bar draws `profile` in. Production fills the bar with the production
+/// band whatever color the user chose; any other connection sits on the chrome with its marker
+/// color.
+pub fn status_bar_colors(profile: &ConnectionProfile, tokens: &Tokens) -> StatusBarColors {
+    if is_production(profile) {
+        StatusBarColors {
+            ground: tokens.env_prod,
+            text: tokens.status_danger_contrast,
+            marker: tokens.status_danger_contrast,
+            chosen: None,
+        }
+    } else {
+        StatusBarColors {
+            ground: tokens.surface_chrome,
+            text: tokens.text_muted,
+            marker: marker_color(profile, tokens),
+            chosen: profile.color,
+        }
+    }
 }
 
 /// Starts the element of a production band: filled with the production color, with text that

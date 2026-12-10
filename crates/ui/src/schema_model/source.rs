@@ -6,7 +6,8 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use sextant_core::schema::{
-    Column, Constraint, Index, Oid, Page, PageRequest, Schema, SchemaObject, SchemaObjectKind,
+    Column, Constraint, Database, Index, Oid, Page, PageRequest, Schema, SchemaObject,
+    SchemaObjectKind,
 };
 use sextant_pg::ddl::{Ddl, Keywords};
 use sextant_pg::{Introspector, Operation, QueryError};
@@ -56,6 +57,8 @@ pub trait SchemaSource: 'static {
     fn keywords(&self) -> Load<Keywords>;
     /// The schemas of the session's default search path, in order.
     fn search_path(&self) -> Load<Vec<String>>;
+    /// The databases of the server.
+    fn databases(&self) -> Load<Vec<Database>>;
     /// A page of the schemas.
     fn schemas(&self, page: PageRequest) -> Load<Page<Schema>>;
     /// A page of the objects of `kind` in `schema`.
@@ -92,6 +95,10 @@ impl SchemaSource for Introspector {
 
     fn search_path(&self) -> Load<Vec<String>> {
         Load::from_operation(Introspector::search_path(self), |path| path)
+    }
+
+    fn databases(&self) -> Load<Vec<Database>> {
+        Load::from_operation(Introspector::databases(self), |databases| databases)
     }
 
     fn schemas(&self, page: PageRequest) -> Load<Page<Schema>> {

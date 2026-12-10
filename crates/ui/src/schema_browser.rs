@@ -9,7 +9,9 @@
 //!   connections, which loads the objects of every schema while it is open.
 //!
 //! The tree loads one level at a time: the schemas when the connection opens, the objects of a
-//! folder when it is expanded, a page of objects at a time. Collapsing a folder that is still
+//! folder when it is expanded, a page of objects at a time. Above the schemas, the server's
+//! databases load when their folder is expanded; opening one opens the same saved connection
+//! on that database, in a tab of its own. Collapsing a folder that is still
 //! loading cancels its load with a real cancel request. Typing filters the tree to the loaded
 //! objects whose name contains what was typed.
 
@@ -57,7 +59,8 @@ actions!(
         Expand,
         /// Collapse the selected item, or move to its parent.
         Collapse,
-        /// Open the selected object's data, expand or collapse the selected folder, or load more.
+        /// Open the selected object's data or database, expand or collapse the selected folder,
+        /// or load more.
         Activate,
         /// Show the first rows of the selected table or view in the results panel.
         OpenData,
@@ -83,6 +86,8 @@ actions!(
         ScrollDetailsUp,
         /// Find any loaded object of the open connections by name, and show it.
         GoToObject,
+        /// Show the databases of the active connection's server in its schema browser.
+        ShowDatabases,
     ]
 );
 
@@ -180,6 +185,9 @@ pub(crate) fn init(cx: &mut App) {
             CommandSpec::new(GoToObject, |cx| t!(cx, "command-go-to-object"))
                 .context(crate::workspace::KEY_CONTEXT)
                 .default_keys(&["secondary-p"]),
+            CommandSpec::new(ShowDatabases, |cx| t!(cx, "command-show-databases"))
+                .context(crate::workspace::KEY_CONTEXT)
+                .default_keys(&["secondary-shift-d"]),
         ],
     );
 }

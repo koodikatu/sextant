@@ -9,8 +9,10 @@
 //!
 //! Words are told apart by where they stand, as PostgreSQL would read them: a key word right
 //! before or after a `.` is a name (`t.name`), and the name after `::` is a type. The body of a
-//! function or `DO` block in dollar quotes (`AS $$ ... $$`) is highlighted as SQL, unless its
-//! `LANGUAGE` is neither `sql` nor `plpgsql`; any other dollar-quoted text is a string.
+//! function or `DO` block in dollar quotes (`AS $$ ... $$`) is highlighted as code, unless its
+//! `LANGUAGE` is neither `sql` nor `plpgsql`; any other dollar-quoted text is a string. In a
+//! PL/pgSQL body (`LANGUAGE plpgsql`, or a `DO` block that names no language) PL/pgSQL's key
+//! words (`RAISE`, `PERFORM`, `ELSIF`) are key words too.
 
 use std::ops::Range;
 
@@ -70,9 +72,20 @@ enum Tag {
     Language,
     /// `sql` or `plpgsql` in any case or quoting: a language the body is highlighted in.
     /// `keyword` tells whether it is also a key word: the bare word `sql` is one.
-    SqlLanguage {
+    CodeLanguage {
+        language: Language,
         keyword: bool,
     },
+    /// A key word of PL/pgSQL that isn't one of SQL, such as `raise`: a key word only in
+    /// PL/pgSQL code.
+    PlPgSqlKeyword,
+}
+
+/// A language whose code the highlighter knows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Language {
+    Sql,
+    PlPgSql,
 }
 
 /// One token that isn't white space. Offsets are relative to the text it was lexed from.
@@ -104,14 +117,18 @@ impl Lexeme {
             TokenKind::Word if text.eq_ignore_ascii_case("as") => Tag::As,
             TokenKind::Word if text.eq_ignore_ascii_case("do") => Tag::Do,
             TokenKind::Word if text.eq_ignore_ascii_case("language") => Tag::Language,
-            TokenKind::Word | TokenKind::String | TokenKind::QuotedIdentifier
-                if is_sql_language(text) =>
-            {
-                Tag::SqlLanguage {
-                    keyword: kind == TokenKind::Word && lexer::is_keyword(text),
+            TokenKind::Word | TokenKind::String | TokenKind::QuotedIdentifier => {
+                match code_language(text) {
+                    Some(language) => Tag::CodeLanguage {
+                        language,
+                        keyword: kind == TokenKind::Word && lexer::is_keyword(text),
+                    },
+                    None if kind != TokenKind::Word => Tag::None,
+                    None if lexer::is_keyword(text) => Tag::Keyword,
+                    None if lexer::is_plpgsql_keyword(text) => Tag::PlPgSqlKeyword,
+                    None => Tag::None,
                 }
             }
-            TokenKind::Word if lexer::is_keyword(text) => Tag::Keyword,
             _ => Tag::None,
         };
         let body = (kind == TokenKind::DollarString)
@@ -138,10 +155,17 @@ impl Lexeme {
     }
 }
 
-/// Whether `text`, a word, string or quoted identifier, names `sql` or `plpgsql`.
-fn is_sql_language(text: &str) -> bool {
+/// The language `text`, a word, string or quoted identifier, names, if it is `sql` or
+/// `plpgsql`.
+fn code_language(text: &str) -> Option<Language> {
     let name = text.trim_matches(|c| c == '\'' || c == '"');
-    name.eq_ignore_ascii_case("sql") || name.eq_ignore_ascii_case("plpgsql")
+    if name.eq_ignore_ascii_case("sql") {
+        Some(Language::Sql)
+    } else if name.eq_ignore_ascii_case("plpgsql") {
+        Some(Language::PlPgSql)
+    } else {
+        None
+    }
 }
 
 /// The tokens of `text` that aren't white space, at `offset` plus their place in `text`.
@@ -256,15 +280,17 @@ impl SqlHighlighter {
     /// not listed has no highlight: names, punctuation and white space.
     pub fn highlights(&self, range: &Range<usize>) -> Vec<(Range<usize>, Highlight)> {
         let mut out = Vec::new();
-        collect(&self.tokens, 0, range, &mut out);
+        collect(&self.tokens, 0, Language::Sql, range, &mut out);
         out
     }
 }
 
-/// Adds the highlights of `tokens`, which start at `base`, that overlap `range` to `out`.
+/// Adds the highlights of `tokens`, code in `language` that starts at `base`, that overlap
+/// `range` to `out`.
 fn collect(
     tokens: &[Lexeme],
     base: usize,
+    language: Language,
     range: &Range<usize>,
     out: &mut Vec<(Range<usize>, Highlight)>,
 ) {
@@ -276,16 +302,16 @@ fn collect(
             break;
         }
         let end = base + token.end;
-        match &token.body {
-            Some(body) if is_code_body(tokens, index) => {
+        match (&token.body, body_language(tokens, index)) {
+            (Some(body), Some(body_language)) => {
                 let body_start = start + body.range.start;
                 let body_end = start + body.range.end;
                 push(out, range, start..body_start, Highlight::String);
-                collect(&body.tokens, body_start, range, out);
+                collect(&body.tokens, body_start, body_language, range, out);
                 push(out, range, body_end..end, Highlight::String);
             }
             _ => {
-                if let Some(highlight) = classify(tokens, index) {
+                if let Some(highlight) = classify(tokens, index, language) {
                     push(out, range, start..end, highlight);
                 }
             }
@@ -321,8 +347,8 @@ fn next(tokens: &[Lexeme], index: usize) -> Option<usize> {
         .map(|offset| index + 1 + offset)
 }
 
-/// How the token at `index` is highlighted, if at all.
-fn classify(tokens: &[Lexeme], index: usize) -> Option<Highlight> {
+/// How the token at `index`, in code in `language`, is highlighted, if at all.
+fn classify(tokens: &[Lexeme], index: usize, language: Language) -> Option<Highlight> {
     let token = &tokens[index];
     match token.kind {
         TokenKind::Word | TokenKind::QuotedIdentifier => {
@@ -331,7 +357,8 @@ fn classify(tokens: &[Lexeme], index: usize) -> Option<Highlight> {
             }
             let keyword = match token.tag {
                 Tag::None => false,
-                Tag::SqlLanguage { keyword } => keyword,
+                Tag::CodeLanguage { keyword, .. } => keyword,
+                Tag::PlPgSqlKeyword => language == Language::PlPgSql,
                 Tag::Keyword | Tag::As | Tag::Do | Tag::Language => true,
             };
             let qualified = |other: Option<usize>| {
@@ -377,25 +404,33 @@ fn is_type_name(tokens: &[Lexeme], mut index: usize) -> bool {
     }
 }
 
-/// Whether the dollar-quoted string at `index` is a body of SQL or PL/pgSQL code: it follows
-/// `AS` or `DO` (possibly `DO LANGUAGE x`), and its statement names no other language.
-fn is_code_body(tokens: &[Lexeme], index: usize) -> bool {
+/// The language of the dollar-quoted string at `index`, if it is the body of SQL or PL/pgSQL
+/// code: it follows `AS` or `DO` (possibly `DO LANGUAGE x`), and its statement names no other
+/// language. A routine that names no language is highlighted as SQL; a `DO` block's language is
+/// PL/pgSQL unless it names another.
+fn body_language(tokens: &[Lexeme], index: usize) -> Option<Language> {
     let tag = |index: Option<usize>| index.map(|index| tokens[index].tag);
     let before = previous(tokens, index);
-    let follows = match tag(before) {
-        Some(Tag::As | Tag::Do) => true,
+    let default = match tag(before) {
+        Some(Tag::As) => Language::Sql,
+        Some(Tag::Do) => Language::PlPgSql,
         // `DO LANGUAGE plpgsql $$ ... $$`
         _ => {
             let language = before.and_then(|name| previous(tokens, name));
-            tag(language) == Some(Tag::Language)
-                && tag(language.and_then(|language| previous(tokens, language))) == Some(Tag::Do)
+            let follows_do = tag(language) == Some(Tag::Language)
+                && tag(language.and_then(|language| previous(tokens, language))) == Some(Tag::Do);
+            if !follows_do {
+                return None;
+            }
+            Language::PlPgSql
         }
     };
-    follows && statement_language_is_sql(tokens, index)
+    statement_language(tokens, index).map(|named| named.unwrap_or(default))
 }
 
-/// Whether the statement around `index` names no language, or `sql` or `plpgsql`.
-fn statement_language_is_sql(tokens: &[Lexeme], index: usize) -> bool {
+/// The language the statement around `index` names: `Some(None)` when it names none, `None`
+/// when it names one other than `sql` or `plpgsql`. When it names several, the last counts.
+fn statement_language(tokens: &[Lexeme], index: usize) -> Option<Option<Language>> {
     let start = tokens[..index]
         .iter()
         .rposition(|token| token.kind == TokenKind::Semicolon)
@@ -404,11 +439,18 @@ fn statement_language_is_sql(tokens: &[Lexeme], index: usize) -> bool {
         .iter()
         .position(|token| token.kind == TokenKind::Semicolon)
         .map_or(tokens.len(), |offset| index + offset);
-    (start..end)
-        .filter(|&at| tokens[at].tag == Tag::Language)
-        .all(|at| {
-            next(tokens, at).is_none_or(|name| matches!(tokens[name].tag, Tag::SqlLanguage { .. }))
-        })
+    let mut named = None;
+    for at in (start..end).filter(|&at| tokens[at].tag == Tag::Language) {
+        // `LANGUAGE` at the end of the text names nothing yet.
+        let Some(name) = next(tokens, at) else {
+            continue;
+        };
+        match tokens[name].tag {
+            Tag::CodeLanguage { language, .. } => named = Some(language),
+            _ => return None,
+        }
+    }
+    Some(named)
 }
 
 impl InputHighlighter for SqlHighlighter {

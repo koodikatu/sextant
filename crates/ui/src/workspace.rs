@@ -16,6 +16,7 @@
 //! only draws that state. Features plug their views in as tabs ([`TabItem`]).
 
 mod area;
+mod closing;
 mod resize_mode;
 mod tabs;
 
@@ -42,6 +43,8 @@ use sextant_core::connection::ProfileId;
 use sextant_core::transaction::TransactionState;
 
 pub use area::Area;
+pub use closing::Discarding;
+pub(crate) use closing::quit_after_asking;
 pub use resize_mode::{RESIZE_MODE_TIMEOUT, ResizeModeKey};
 pub use tabs::TabSet;
 
@@ -60,7 +63,7 @@ use crate::queries::{
 use crate::results::editing::{EditBackend, ManagerBackend};
 use crate::results::{CancelExport, ExportResults, ResultsPanel, ScriptEvents};
 use crate::schema_browser::go_to::{self, GoToObject as GoToObjectDialog, Target};
-use crate::schema_browser::{GoToObject, SchemaBrowser};
+use crate::schema_browser::{GoToObject, SchemaBrowser, ShowDatabases};
 use crate::settings::{self, OpenSettings, SettingsView};
 use crate::sql_editor::{NewSqlEditor, OpenSqlFile, SqlEditor};
 use crate::theme::{ActiveTokens as _, scale};
@@ -268,15 +271,6 @@ struct OpenTab {
     connection: ConnectionOf,
 }
 
-/// What the user is about to do that loses unsaved changes: it names the answer that does it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Discarding {
-    /// Close the window.
-    CloseWindow,
-    /// Quit the application.
-    Quit,
-}
-
 /// What to do with results whose row changes were not applied, when new results would replace
 /// them ([`Workspace::ask_before_replacing_results`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -371,12 +365,10 @@ impl Workspace {
                 cx.stop_propagation();
             }
         });
-        // The window's close button asks before unsaved changes are lost, like `CloseWindow`.
+        // The window's close button asks before anything is lost, like `CloseWindow`.
         let closing = cx.weak_entity();
         window.on_window_should_close(cx, move |window, cx| {
-            closing
-                .update(cx, |this, cx| this.may_close_window(window, cx))
-                .unwrap_or(true)
+            closing::should_close(&closing, window, cx)
         });
         let sidebar_split = cx.new(|_| ResizableState::default());
         let results_split = cx.new(|_| ResizableState::default());
@@ -517,7 +509,7 @@ impl Workspace {
         cx: &mut Context<Self>,
         then: impl FnOnce(ReplaceResults, &mut Window, &mut App) + 'static,
     ) {
-        let staged = self.results.read(cx).staged_changes(cx);
+        let staged = self.staged_changes(cx);
         if staged == 0 {
             window.defer(cx, move |window, cx| {
                 then(ReplaceResults::Replace, window, cx)
@@ -544,9 +536,7 @@ impl Workspace {
             };
             if answer == ReplaceResults::Review {
                 this.update_in(cx, |this, window, cx| {
-                    this.focus_area(Area::Results, window, cx);
-                    this.results
-                        .update(cx, |panel, cx| panel.review_staged_changes(window, cx));
+                    this.review_staged_changes(window, cx)
                 })
                 .ok();
             }
@@ -1031,20 +1021,23 @@ impl Workspace {
         });
     }
 
+    /// A connection shown in a tab of this window whose transaction is open, if any.
+    fn open_transaction(&self, cx: &App) -> Option<ProfileId> {
+        let manager = connections::manager(cx).read(cx);
+        self.tabs.iter().find_map(|tab| {
+            let id = (tab.connection)(cx)?;
+            manager
+                .transaction(&id)
+                .is_some_and(connections::TransactionStatus::is_open)
+                .then_some(id)
+        })
+    }
+
     /// Closes the window as the user asked: while a connection shown in it has an open
     /// transaction, a warning asks first, and confirming rolls it back. Returns whether the
     /// window may close now.
     pub fn request_close_window(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let manager = connections::manager(cx);
-        let open = self.tabs.iter().find_map(|tab| {
-            let id = (tab.connection)(cx)?;
-            manager
-                .read(cx)
-                .transaction(&id)
-                .is_some_and(connections::TransactionStatus::is_open)
-                .then_some(id)
-        });
-        let Some(id) = open else {
+        let Some(id) = self.open_transaction(cx) else {
             return true;
         };
         let this = cx.weak_entity();
@@ -1083,73 +1076,6 @@ impl Workspace {
     fn toggle_auto_commit(&mut self, cx: &mut Context<Self>) {
         if let Some(id) = self.active_connection(cx) {
             transactions::toggle_auto_commit(&id, cx);
-        }
-    }
-
-    /// Asks before `unsaved` tabs, in this window or others, lose their changes, and runs
-    /// `then` if the user agrees. Returns whether it asked: with nothing unsaved it asks nothing
-    /// and doesn't run `then`, and the caller goes on.
-    pub fn confirm_discard(
-        &mut self,
-        unsaved: usize,
-        discarding: Discarding,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-        then: impl FnOnce(&mut Window, &mut App) + 'static,
-    ) -> bool {
-        if unsaved == 0 {
-            return false;
-        }
-        let discard = match discarding {
-            Discarding::CloseWindow => crate::t!(cx, "workspace-discard-close-window"),
-            Discarding::Quit => crate::t!(cx, "workspace-discard-quit"),
-        };
-        let answers = [
-            PromptButton::new(discard),
-            PromptButton::cancel(crate::t!(cx, "workspace-prompt-cancel")),
-        ];
-        let answer = window.prompt(
-            PromptLevel::Warning,
-            &crate::t!(cx, "workspace-discard-prompt", count = unsaved),
-            Some(&crate::t!(cx, "workspace-discard-detail")),
-            &answers,
-            cx,
-        );
-        cx.spawn_in(window, async move |_, cx| {
-            if answer.await == Ok(0) {
-                cx.update(then).ok();
-            }
-        })
-        .detach();
-        true
-    }
-
-    /// Whether the window may close now. If tabs have unsaved changes, or a connection shown
-    /// here has an open transaction, it asks first, and closes the window once the user agrees.
-    fn may_close_window(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let unsaved = self.dirty_tab_count(cx);
-        let this = cx.weak_entity();
-        let asked = self.confirm_discard(
-            unsaved,
-            Discarding::CloseWindow,
-            window,
-            cx,
-            move |window, cx| {
-                let close = this
-                    .update(cx, |this, cx| this.request_close_window(window, cx))
-                    .unwrap_or(true);
-                if close {
-                    window.remove_window();
-                }
-            },
-        );
-        !asked && self.request_close_window(window, cx)
-    }
-
-    /// Closes the window, asking first if tabs have unsaved changes.
-    pub fn close_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.may_close_window(window, cx) {
-            window.remove_window();
         }
     }
 }
@@ -1269,6 +1195,49 @@ impl Workspace {
             ConnectionTabEvent::OpenData { profile, sql, .. } => {
                 self.open_data(profile, sql, window, cx)
             }
+            ConnectionTabEvent::OpenDatabase { profile, database } => {
+                self.open_database(profile, database, window, cx)
+            }
+        }
+    }
+
+    /// Opens the saved connection behind `profile` on `database`, in a tab of its own, without
+    /// changing the saved profile. A connection already open on it has its tab activated.
+    pub fn open_database(
+        &mut self,
+        profile: &ProfileId,
+        database: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let manager = connections::manager(cx);
+        let Some(id) = manager.update(cx, |manager, cx| manager.on_database(profile, database, cx))
+        else {
+            return;
+        };
+        let origin = Some(window.window_handle());
+        manager
+            .update(cx, |manager, cx| manager.open(id, None, origin, cx))
+            .detach();
+    }
+
+    /// Shows the databases of the active connection's server in its tab's schema browser,
+    /// opening the tab if needed, and focuses them. Does nothing when the active tab has no
+    /// open connection.
+    pub fn show_databases(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.end_resize_mode(cx);
+        let Some(id) = self.active_connection(cx) else {
+            return;
+        };
+        if connections::manager(cx).read(cx).connection(&id).is_none() {
+            return;
+        }
+        self.open_connection_tab(id.clone(), window, cx);
+        let browser = self
+            .connection_tab(&id)
+            .and_then(|tab| tab.read(cx).browser().cloned());
+        if let Some(browser) = browser {
+            browser.update(cx, |browser, cx| browser.show_databases(window, cx));
         }
     }
 
@@ -1324,13 +1293,14 @@ impl Workspace {
     }
 
     /// The schema browsers of the open connections, with each connection's name, in the order
-    /// of the saved connections.
+    /// of the saved connections, then of those opened on other databases.
     pub fn schema_browsers(&self, cx: &App) -> Vec<(SharedString, Entity<SchemaBrowser>)> {
         let manager = connections::manager(cx);
         let manager = manager.read(cx);
         manager
             .profiles()
             .iter()
+            .chain(manager.on_databases())
             .filter_map(|saved| {
                 let tab = self.connection_tab(&saved.id)?;
                 let browser = tab.read(cx).browser()?.clone();
@@ -1605,6 +1575,9 @@ impl Render for Workspace {
             )
             .on_action(cx.listener(|this, _: &GoToObject, window, cx| this.open_go_to(window, cx)))
             .on_action(
+                cx.listener(|this, _: &ShowDatabases, window, cx| this.show_databases(window, cx)),
+            )
+            .on_action(
                 cx.listener(|this, _: &SearchQueries, window, cx| {
                     this.open_query_search(window, cx)
                 }),
@@ -1739,12 +1712,13 @@ impl Workspace {
                 let scope = format!("workspace-tab-{}", id.as_u64());
                 h_flex()
                     .gap(scale::SPACE_XS)
-                    .child(
-                        div()
-                            .size(scale::SPACE_SM)
-                            .rounded(scale::RADIUS_SM)
-                            .bg(connections::marker_color(&profile, &tokens)),
-                    )
+                    .child(connections::marker(
+                        format!("{scope}-color"),
+                        div().size(scale::SPACE_SM).rounded(scale::RADIUS_SM),
+                        connections::marker_color(&profile, &tokens),
+                        profile.color,
+                        cx,
+                    ))
                     .children(connections::connection_tags(&scope, &profile, &tokens, cx))
             });
             // A dot marks unsaved changes: a shape, not only a color, with a name for assistive
@@ -1930,29 +1904,17 @@ impl Workspace {
             words.push(text.to_string());
         }
         let label = words.join(", ");
-        let bar = if production {
-            bar.bg(tokens.env_prod)
-                .text_color(tokens.status_danger_contrast)
-        } else {
-            bar.bg(tokens.surface_chrome).text_color(tokens.text_muted)
-        };
-        let marker = if production {
-            tokens.status_danger_contrast
-        } else {
-            connections::marker_color(&profile, &tokens)
-        };
-        let tag_color = if production {
-            tokens.status_danger_contrast
-        } else {
-            tokens.text_muted
-        };
+        let colors = connections::status_bar_colors(&profile, &tokens);
         bar.aria_label(label)
-            .child(
-                div()
-                    .size(scale::SPACE_SM)
-                    .rounded(scale::RADIUS_SM)
-                    .bg(marker),
-            )
+            .bg(colors.ground)
+            .text_color(colors.text)
+            .child(connections::marker(
+                "workspace-status-color",
+                div().size(scale::SPACE_SM).rounded(scale::RADIUS_SM),
+                colors.marker,
+                colors.chosen,
+                cx,
+            ))
             .child(div().truncate().child(profile.name.clone()))
             .children(profile.environment.map(|environment| {
                 connections::tag(
@@ -1969,7 +1931,7 @@ impl Workspace {
                 bar.child(connections::tag(
                     "workspace-status-read-only",
                     crate::t!(cx, "connection-tag-read-only"),
-                    tag_color,
+                    colors.text,
                 ))
             })
             .when(protected, |bar| {

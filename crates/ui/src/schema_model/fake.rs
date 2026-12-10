@@ -8,8 +8,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use sextant_core::schema::{
-    Column, Constraint, Index, ObjectId, Oid, Page, PageCursor, PageRequest, Schema, SchemaObject,
-    SchemaObjectKind,
+    Column, Constraint, Database, Index, ObjectId, Oid, Page, PageCursor, PageRequest, Schema,
+    SchemaObject, SchemaObjectKind,
 };
 use sextant_pg::QueryError;
 use sextant_pg::ddl::{Ddl, Keywords};
@@ -22,6 +22,7 @@ use super::{Load, SchemaSource};
 pub(crate) enum Call {
     Keywords,
     SearchPath,
+    Databases,
     Schemas(PageRequest),
     Objects(Oid, SchemaObjectKind, PageRequest),
     Columns(Oid),
@@ -40,6 +41,7 @@ impl Call {
 #[derive(Default)]
 pub(crate) struct Served {
     pub(crate) search_path: Vec<String>,
+    pub(crate) databases: Vec<Database>,
     pub(crate) schemas: Vec<Schema>,
     pub(crate) objects: HashMap<(Oid, SchemaObjectKind), Vec<SchemaObject>>,
     pub(crate) columns: HashMap<Oid, Vec<Column>>,
@@ -197,6 +199,10 @@ impl SchemaSource for Fake {
 
     fn search_path(&self) -> Load<Vec<String>> {
         self.load(Call::SearchPath, |served| served.search_path.clone())
+    }
+
+    fn databases(&self) -> Load<Vec<Database>> {
+        self.load(Call::Databases, |served| served.databases.clone())
     }
 
     fn schemas(&self, page: PageRequest) -> Load<Page<Schema>> {

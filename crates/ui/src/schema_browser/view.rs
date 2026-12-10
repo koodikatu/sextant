@@ -27,7 +27,7 @@ use sextant_core::schema::{
     ConstraintKind, DataType, FunctionKind, SchemaObject, SchemaObjectKind, TableKind, TypeKind,
 };
 use sextant_pg::QueryError;
-use sextant_pg::ddl::{Ddl, Keywords, Unsupported};
+use sextant_pg::ddl::{Ddl, Keywords};
 
 use super::details::{self, Details, DetailsState};
 use super::tree::{NodeId, RowKey, SchemaTree};
@@ -62,9 +62,14 @@ pub enum BrowserEvent {
     /// Show the rows of `object` by running `sql`.
     OpenData {
         /// The table or view.
-        object: SchemaObject,
+        object: Box<SchemaObject>,
         /// The query that reads it.
         sql: String,
+    },
+    /// Open the same saved connection on another database of the server, in a tab of its own.
+    OpenDatabase {
+        /// The database's name.
+        database: String,
     },
 }
 
@@ -376,14 +381,16 @@ impl SchemaBrowser {
         self.after_change(cx);
     }
 
-    /// Does what Enter does on the selected row: opens an object's data, expands or collapses
-    /// a schema or folder, loads the next page, or tries a failed load again.
+    /// Does what Enter does on the selected row: opens an object's data or a database,
+    /// expands or collapses a schema or folder, loads the next page, or tries a failed load
+    /// again.
     pub fn activate(&mut self, cx: &mut Context<Self>) {
         let Some(selected) = self.tree.selected() else {
             return;
         };
         match selected {
             RowKey::Node(NodeId::Object(..)) => self.open_data(cx),
+            RowKey::Node(NodeId::Database(_)) => self.open_database(cx),
             RowKey::Node(node) => self.toggle(node, cx),
             RowKey::LoadMore(container) | RowKey::Loading(container) => {
                 self.model
@@ -420,11 +427,41 @@ impl SchemaBrowser {
             .map(|schema| schema.id.name.clone())
             .unwrap_or_default();
         let sql = data_preview_sql(&schema, &object.id().name, &self.keywords);
-        cx.emit(BrowserEvent::OpenData { object, sql });
+        cx.emit(BrowserEvent::OpenData {
+            object: Box::new(object),
+            sql,
+        });
     }
 
-    /// Loads the selected item again: an object's folder (and its details), a folder, or a
-    /// schema's folders and the list of schemas. Without a selection, the schemas. The
+    /// Asks the owner to open the selected database in a tab of its own. The database the
+    /// connection is open on is here already: nothing happens.
+    pub fn open_database(&mut self, cx: &mut Context<Self>) {
+        let Some(database) = self
+            .tree
+            .selected_database(self.model.read(cx).catalog())
+            .filter(|database| !database.is_current)
+        else {
+            return;
+        };
+        let database = database.id.name.clone();
+        cx.emit(BrowserEvent::OpenDatabase { database });
+    }
+
+    /// Shows the server's databases: expands their folder, loading it if needed, selects it
+    /// and focuses the tree, so the arrows and Enter open one.
+    pub fn show_databases(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let catalog = self.model.read(cx).catalog();
+        self.tree.set_filter("", catalog);
+        let load = self.tree.expand(NodeId::Databases, catalog);
+        self.load(load, cx);
+        self.tree.select(Some(RowKey::Node(NodeId::Databases)));
+        self.focus.focus(window, cx);
+        self.after_change(cx);
+    }
+
+    /// Loads the selected item again: an object's folder (and its details), a folder, the
+    /// databases, or a schema's folders and the list of schemas. Without a selection, the
+    /// schemas. The
     /// connection's schema model loads them, so completion sees what changed too.
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         let catalog = self.model.read(cx).catalog();
@@ -450,6 +487,11 @@ impl SchemaBrowser {
     pub fn selected_name(&self, qualified: bool, cx: &App) -> Option<String> {
         let catalog = self.catalog(cx);
         match self.tree.selected()? {
+            RowKey::Node(NodeId::Database(oid)) => Some(
+                self.keywords
+                    .quote(&catalog.database(oid)?.id.name)
+                    .into_owned(),
+            ),
             RowKey::Node(NodeId::Schema(oid)) => Some(
                 self.keywords
                     .quote(&catalog.schema(oid)?.id.name)
@@ -608,6 +650,20 @@ impl SchemaBrowser {
     fn row_text(&self, key: RowKey, cx: &App) -> (SharedString, Option<SharedString>) {
         let catalog = self.catalog(cx);
         match key {
+            RowKey::Node(NodeId::Databases) => {
+                let count = (catalog.state(Container::Databases) == &LoadState::Loaded)
+                    .then(|| t!(cx, "schema-folder-count", count = catalog.databases().len()));
+                (t!(cx, "schema-kind-databases"), count)
+            }
+            RowKey::Node(NodeId::Database(oid)) => {
+                let Some(database) = catalog.database(oid) else {
+                    return (SharedString::default(), None);
+                };
+                let note = database
+                    .is_current
+                    .then(|| t!(cx, "schema-database-current"));
+                (SharedString::from(database.id.name.clone()), note)
+            }
             RowKey::Node(NodeId::Schema(oid)) => (
                 catalog
                     .schema(oid)
@@ -675,7 +731,7 @@ impl SchemaBrowser {
         let selected = self.tree.selected_index() == Some(index);
         let (text, note) = self.row_text(row.key, cx);
         let chevron = match row.key {
-            RowKey::Node(node @ (NodeId::Schema(_) | NodeId::Folder(..))) => {
+            RowKey::Node(node @ (NodeId::Databases | NodeId::Schema(_) | NodeId::Folder(..))) => {
                 Some(if self.tree.is_expanded(node) {
                     IconName::ChevronDown
                 } else {
@@ -704,7 +760,9 @@ impl SchemaBrowser {
             ..HighlightStyle::default()
         };
         let highlights = match row.key {
-            RowKey::Node(NodeId::Object(..)) => filter_ranges(&text, self.tree.filter()),
+            RowKey::Node(NodeId::Object(..) | NodeId::Database(_)) => {
+                filter_ranges(&text, self.tree.filter())
+            }
             _ => Vec::new(),
         };
         let label = StyledText::new(text.clone())
@@ -757,8 +815,9 @@ impl SchemaBrowser {
                     this.select_row(index, cx);
                     let toggles = matches!(
                         this.tree.rows().get(index).map(|row| row.key),
-                        Some(RowKey::Node(NodeId::Schema(_) | NodeId::Folder(..)))
-                            | Some(RowKey::LoadMore(_) | RowKey::Failed(_))
+                        Some(RowKey::Node(
+                            NodeId::Databases | NodeId::Schema(_) | NodeId::Folder(..)
+                        )) | Some(RowKey::LoadMore(_) | RowKey::Failed(_))
                     );
                     if event.click_count() > 1 || toggles {
                         this.activate(cx);
@@ -1138,8 +1197,8 @@ impl SchemaBrowser {
                     }))
                     .into_any_element(),
             ),
-            Some(Ddl::Unsupported(reason)) => {
-                Some(muted(unsupported_ddl(*reason, cx), &tokens).into_any_element())
+            Some(Ddl::Unsupported(_)) => {
+                Some(muted(t!(cx, "schema-ddl-not-for-kind"), &tokens).into_any_element())
             }
             None if matches!(
                 details.object,
@@ -1225,17 +1284,6 @@ fn object_summary(object: &SchemaObject, cx: &App) -> Option<Vec<gpui_kit::AnyEl
         SchemaObject::View(_) | SchemaObject::MaterializedView(_) => return None,
     };
     Some(lines)
-}
-
-fn unsupported_ddl(reason: Unsupported, cx: &App) -> SharedString {
-    match reason {
-        Unsupported::PartitionedTable => t!(cx, "schema-ddl-unsupported-partitioned"),
-        Unsupported::Partition => t!(cx, "schema-ddl-unsupported-partition"),
-        Unsupported::ForeignTable => t!(cx, "schema-ddl-unsupported-foreign"),
-        Unsupported::InheritingTable => t!(cx, "schema-ddl-unsupported-inheriting"),
-        Unsupported::TypedTable => t!(cx, "schema-ddl-unsupported-typed"),
-        _ => t!(cx, "schema-ddl-not-for-kind"),
-    }
 }
 
 fn muted(text: SharedString, tokens: &crate::theme::Tokens) -> gpui_kit::Div {

@@ -7,13 +7,14 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AnyWindowHandle, App, Context, ElementId, Entity, TestAppContext, Window};
-use sextant_core::connection::{ConnectionProfile, Environment, ProfileId, SslMode};
+use sextant_core::connection::{ConnectionProfile, Environment, ProfileColor, ProfileId, SslMode};
 use sextant_core::secret::Secret;
 use sextant_store::keychain::{Keychain, KeychainError};
-use sextant_store::profiles::PROFILES_FILE;
+use sextant_store::profiles::{PROFILES_FILE, PasswordChange};
 use tempfile::TempDir;
 
 use super::*;
+use crate::theme::Palette;
 use crate::workspace::{Area, Workspace};
 
 /// An in-memory keychain. Clones share their entries, so a test can look inside after handing
@@ -546,6 +547,202 @@ async fn any_connection_can_be_marked_protected_and_is_tagged(cx: &mut TestAppCo
     );
 }
 
+impl Harness {
+    /// Moves the focus forward with Tab until it reaches `id`, as a keyboard user would. Fails
+    /// when the focus goes round without reaching it.
+    fn tab_to(&self, cx: &mut TestAppContext, id: &str) {
+        for _ in 0..40 {
+            if self.focused(cx, id) {
+                return;
+            }
+            self.press(cx, "tab");
+        }
+        panic!("tab never reaches {id}");
+    }
+
+    fn checked(&self, cx: &mut TestAppContext, id: &str) -> Option<bool> {
+        self.window(cx, |window, _| window.find(element(id)).checked())
+    }
+}
+
+#[gpui_kit::test]
+async fn a_color_is_chosen_changed_and_cleared_from_the_keyboard(cx: &mut TestAppContext) {
+    let app = Harness::open(cx).await;
+    app.press(cx, "secondary-shift-n");
+    app.type_text(cx, "postgresql://app@orders.example.test/shop");
+    app.click(cx, "connection-environment-staging");
+
+    // A new connection follows its environment's color.
+    app.tab_to(cx, "connection-color-environment");
+    assert_eq!(app.checked(cx, "connection-color-environment"), Some(true));
+    assert_eq!(
+        app.label(cx, "connection-color-environment").as_deref(),
+        Some("Environment color")
+    );
+
+    // The arrow keys move through the colors, each named, and choose the one they reach.
+    app.press(cx, "right");
+    assert_eq!(app.checked(cx, "connection-color-blue"), Some(true));
+    assert_eq!(app.checked(cx, "connection-color-environment"), Some(false));
+    assert_eq!(
+        app.label(cx, "connection-color-blue").as_deref(),
+        Some("Blue")
+    );
+    app.press(cx, "right");
+    assert!(app.focused(cx, "connection-color-teal"));
+    assert_eq!(app.checked(cx, "connection-color-teal"), Some(true));
+    assert_eq!(
+        app.label(cx, "connection-color-teal").as_deref(),
+        Some("Teal")
+    );
+    for color in ProfileColor::ALL {
+        let id = format!("connection-color-{}", color.key());
+        assert!(
+            app.label(cx, &id).is_some_and(|name| !name.is_empty()),
+            "{id} has a name"
+        );
+    }
+    app.press(cx, "secondary-s");
+
+    let profiles = app.profiles(cx);
+    let [(id, saved)] = profiles.as_slice() else {
+        panic!("one profile saved: {profiles:?}")
+    };
+    assert_eq!(saved.color, Some(ProfileColor::Teal));
+    assert_eq!(saved.environment, Some(Environment::Staging));
+
+    // The list, the tab and the status bar show the color, named.
+    let id = id.clone();
+    let row_marker = format!("connection-{id}-color");
+    assert_eq!(app.label(cx, &row_marker).as_deref(), Some("Teal"));
+    app.workspace(cx, |workspace, window, cx| {
+        workspace.open_connection_tab(id.clone(), window, cx)
+    });
+    let tab = app
+        .workspace(cx, |workspace, _, _| workspace.connection_tab(&id))
+        .unwrap();
+    let tab_marker = format!("workspace-tab-{}-color", tab.entity_id().as_u64());
+    assert_eq!(app.label(cx, &tab_marker).as_deref(), Some("Teal"));
+    assert_eq!(
+        app.label(cx, "workspace-status-color").as_deref(),
+        Some("Teal")
+    );
+
+    // Edited from the list, the form starts at the saved color; moving back past the first
+    // color clears it.
+    app.focus_list(cx);
+    app.press(cx, "f2");
+    assert!(app.shows(cx, "connection-editor"));
+    assert_eq!(app.checked(cx, "connection-color-teal"), Some(true));
+    app.tab_to(cx, "connection-color-teal");
+    app.press(cx, "left");
+    assert_eq!(app.checked(cx, "connection-color-blue"), Some(true));
+    app.press(cx, "left");
+    assert_eq!(app.checked(cx, "connection-color-environment"), Some(true));
+    app.press(cx, "secondary-s");
+    assert!(!app.shows(cx, "connection-editor"));
+    assert_eq!(app.profiles(cx)[0].1.color, None);
+
+    // Cleared, the markers fall back to the environment's color, which the environment's tag
+    // names.
+    for marker in [
+        &row_marker,
+        &tab_marker,
+        &"workspace-status-color".to_owned(),
+    ] {
+        assert!(app.shows(cx, marker), "{marker} is still drawn");
+        assert_eq!(
+            app.label(cx, marker),
+            None,
+            "{marker} has no color of its own"
+        );
+    }
+    assert_eq!(
+        app.label(cx, "workspace-status-environment").as_deref(),
+        Some("STAGING")
+    );
+}
+
+#[gpui_kit::test]
+async fn production_keeps_its_band_whatever_the_color(cx: &mut TestAppContext) {
+    let app = Harness::open(cx).await;
+    let mut orders = profile("Orders", "orders.example.test");
+    orders.environment = Some(Environment::Production);
+    orders.color = Some(ProfileColor::Green);
+    let id = app.create(cx, orders, None).await;
+
+    app.workspace(cx, |workspace, window, cx| {
+        workspace.open_connection_tab(id.clone(), window, cx)
+    });
+    assert_eq!(
+        app.label(cx, "connection-tab-banner").as_deref(),
+        Some("Orders: production"),
+        "the tab keeps the production band"
+    );
+    assert_eq!(
+        app.label(cx, "workspace-status-environment").as_deref(),
+        Some("PROD")
+    );
+    assert_eq!(
+        app.label(cx, "workspace-status-color"),
+        None,
+        "the status bar keeps the production band, not the chosen color"
+    );
+    // The list still shows the chosen color next to the PROD tag.
+    assert_eq!(
+        app.label(cx, &format!("connection-{id}-color")).as_deref(),
+        Some("Green")
+    );
+
+    // The form keeps warning about production with a color chosen.
+    app.window(cx, |window, cx| open_editor(Some(id.clone()), window, cx));
+    app.render(cx);
+    assert_eq!(app.checked(cx, "connection-color-green"), Some(true));
+    assert!(app.shows(cx, "connection-production-warning"));
+}
+
+#[test]
+fn the_status_bar_shows_the_chosen_color_except_on_production() {
+    for palette in [Palette::NIGHT, Palette::DAY] {
+        let tokens = Tokens::derive(&palette);
+        let mut profile = profile("Orders", "orders.example.test");
+        profile.environment = Some(Environment::Staging);
+        assert_eq!(
+            status_bar_colors(&profile, &tokens),
+            StatusBarColors {
+                ground: tokens.surface_chrome,
+                text: tokens.text_muted,
+                marker: tokens.env_staging,
+                chosen: None,
+            }
+        );
+        let band = StatusBarColors {
+            ground: tokens.env_prod,
+            text: tokens.status_danger_contrast,
+            marker: tokens.status_danger_contrast,
+            chosen: None,
+        };
+        for color in ProfileColor::ALL {
+            profile.environment = Some(Environment::Staging);
+            profile.color = Some(color);
+            let colors = status_bar_colors(&profile, &tokens);
+            assert_eq!(colors.marker, tokens.connection_color(color));
+            assert_eq!(colors.chosen, Some(color));
+            assert_eq!(
+                marker_color(&profile, &tokens),
+                tokens.connection_color(color)
+            );
+
+            profile.environment = Some(Environment::Production);
+            assert_eq!(status_bar_colors(&profile, &tokens), band, "{color:?}");
+        }
+        profile.environment = None;
+        profile.color = None;
+        assert_eq!(marker_color(&profile, &tokens), tokens.env_none);
+        assert_eq!(status_bar_colors(&profile, &tokens).marker, tokens.env_none);
+    }
+}
+
 #[gpui_kit::test]
 async fn the_list_searches_edits_duplicates_and_deletes_from_the_keyboard(cx: &mut TestAppContext) {
     let app = Harness::open(cx).await;
@@ -641,6 +838,93 @@ async fn deleting_an_open_tabs_connection_closes_its_tab(cx: &mut TestAppContext
         0
     );
     assert!(app.workspace(cx, |w, _, _| w.connection_tab(&id)).is_none());
+}
+
+#[gpui_kit::test]
+async fn a_saved_connection_opens_on_another_database_without_changing_it(cx: &mut TestAppContext) {
+    let app = Harness::open(cx).await;
+    let id = app
+        .create(cx, profile("Orders", "orders.example.test"), Some("secret"))
+        .await;
+    let manager = cx.update(|cx| manager(cx));
+    let on_database = |cx: &mut TestAppContext, from: &ProfileId, database: &str| {
+        cx.update(|cx| manager.update(cx, |m, cx| m.on_database(from, database, cx)))
+    };
+
+    let archive = on_database(cx, &id, "archive").unwrap();
+    assert_ne!(archive, id, "a connection of its own");
+    assert_eq!(
+        on_database(cx, &archive, "archive").as_ref(),
+        Some(&archive),
+        "asked again, from the saved profile or from itself, it is the same one"
+    );
+    assert_eq!(on_database(cx, &id, "archive").as_ref(), Some(&archive));
+    assert_eq!(
+        on_database(cx, &archive, "shop").as_ref(),
+        Some(&id),
+        "the saved profile's own database is the saved profile"
+    );
+    assert_eq!(on_database(cx, &ProfileId::new("missing"), "shop"), None);
+
+    let (opened, saved_id, listed) = cx.update(|cx| {
+        let manager = manager.read(cx);
+        (
+            manager.profile(&archive).cloned().unwrap(),
+            manager.saved_id(&archive).clone(),
+            manager
+                .on_databases()
+                .map(|saved| saved.id.clone())
+                .collect::<Vec<_>>(),
+        )
+    });
+    assert_eq!(opened.name, "Orders · archive");
+    assert_eq!(opened.database, "archive");
+    assert_eq!(opened.host, "orders.example.test");
+    assert_eq!(saved_id, id);
+    assert_eq!(listed, std::slice::from_ref(&archive));
+    let saved = app.profiles(cx);
+    assert_eq!(saved.len(), 1, "nothing new is saved");
+    assert_eq!(
+        saved[0].1.database, "shop",
+        "the saved profile is unchanged"
+    );
+
+    // It connects with the saved profile's password.
+    let password = cx.update(|cx| manager.update(cx, |m, cx| m.password(archive.clone(), cx)));
+    let password = password.await.unwrap().unwrap();
+    assert_eq!(password.expose(), "secret");
+
+    // Its tab is named after both.
+    app.workspace(cx, |workspace, window, cx| {
+        workspace.open_connection_tab(archive.clone(), window, cx)
+    });
+    assert_eq!(
+        app.workspace(cx, |workspace, _, cx| workspace.tab_titles(cx)),
+        ["Orders · archive"]
+    );
+
+    // It follows edits of the saved profile.
+    let mut renamed = profile("Billing", "orders.example.test");
+    renamed.database = "shop".into();
+    let updating = cx.update(|cx| {
+        manager.update(cx, |m, cx| {
+            m.update(id.clone(), renamed, PasswordChange::Keep, cx)
+        })
+    });
+    updating.await.unwrap();
+    app.render(cx);
+    assert_eq!(
+        app.workspace(cx, |workspace, _, cx| workspace.tab_titles(cx)),
+        ["Billing · archive"]
+    );
+
+    // Deleting the saved profile closes it and its tab.
+    let deleting = cx.update(|cx| manager.update(cx, |m, cx| m.delete(id.clone(), cx)));
+    deleting.await.unwrap();
+    app.render(cx);
+    assert_eq!(app.workspace(cx, |w, _, _| w.tab_count()), 0);
+    assert!(cx.update(|cx| manager.read(cx).profile(&archive).is_none()));
+    assert!(cx.update(|cx| manager.read(cx).on_databases().next().is_none()));
 }
 
 #[gpui_kit::test]

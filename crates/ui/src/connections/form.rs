@@ -133,7 +133,7 @@ pub struct ConnectionForm {
     protected: Option<bool>,
     keep_history: bool,
     save_password: bool,
-    /// Kept as the profile had it: the form doesn't change it.
+    /// The color the user chose; `None` follows the environment.
     color: Option<ProfileColor>,
     /// Whether the form edits a saved profile, whose password stays as it is unless the
     /// password field is changed.
@@ -241,6 +241,18 @@ impl ConnectionForm {
         self.read_only = read_only;
     }
 
+    /// The color the user chose for the connection, if any. `None` marks the connection with its
+    /// environment's color.
+    pub fn color(&self) -> Option<ProfileColor> {
+        self.color
+    }
+
+    /// Chooses the connection's color, or clears it with `None` so the environment's color
+    /// marks the connection again.
+    pub fn set_color(&mut self, color: Option<ProfileColor>) {
+        self.color = color;
+    }
+
     /// Whether the connection is protected: what the user set, or else whether the chosen
     /// environment is production.
     pub fn protected(&self) -> bool {
@@ -293,7 +305,7 @@ impl ConnectionForm {
     /// Server, database, user, TLS settings and other parameters are replaced; the password
     /// too when the string has one. The name is filled in while it is empty or was filled in by
     /// an earlier paste. The
-    /// environment and the read-only switch stay as they are. Returns `true` when the string
+    /// environment, the color and the read-only switch stay as they are. Returns `true` when the string
     /// held a password. On error nothing changes.
     pub fn paste(&mut self, text: &str) -> Result<bool, ImportError> {
         let imported = from_connection_string(text)?;
@@ -552,6 +564,7 @@ mod tests {
         assert!(!form.protected());
         assert_eq!(form.protection(), Protection::Off);
         assert_eq!(form.environment(), None);
+        assert_eq!(form.color(), None, "the environment's color marks it");
         assert!(!form.has_advanced_settings());
 
         let profile = form.profile().unwrap();
@@ -561,6 +574,35 @@ mod tests {
         assert_eq!(profile.options, BTreeMap::new());
         assert_eq!(form.password(), None);
         assert_eq!(form.password_change(), PasswordChange::Keep);
+    }
+
+    #[test]
+    fn a_color_can_be_chosen_changed_and_cleared() {
+        let mut form = ConnectionForm::new();
+        form.set_environment(Some(Environment::Staging));
+        form.set_color(Some(ProfileColor::Teal));
+        assert_eq!(form.color(), Some(ProfileColor::Teal));
+        assert_eq!(form.profile().unwrap().color, Some(ProfileColor::Teal));
+
+        form.set_color(Some(ProfileColor::Amber));
+        assert_eq!(form.profile().unwrap().color, Some(ProfileColor::Amber));
+
+        // The environment is independent of the color.
+        form.set_environment(Some(Environment::Production));
+        assert_eq!(form.color(), Some(ProfileColor::Amber));
+
+        form.set_color(None);
+        let profile = form.profile().unwrap();
+        assert_eq!(profile.color, None);
+        assert_eq!(profile.environment, Some(Environment::Production));
+
+        // An edited profile starts with its color and can lose it.
+        let mut saved = ConnectionProfile::new("Shop", "db.test");
+        saved.color = Some(ProfileColor::Violet);
+        let mut form = ConnectionForm::edit(&saved);
+        assert_eq!(form.color(), Some(ProfileColor::Violet));
+        form.set_color(None);
+        assert_eq!(form.profile().unwrap().color, None);
     }
 
     #[test]
@@ -706,6 +748,7 @@ mod tests {
     fn a_pasted_uri_fills_in_the_fields() {
         let mut form = ConnectionForm::new();
         form.set_environment(Some(Environment::Staging));
+        form.set_color(Some(ProfileColor::Cyan));
         let had_password = form
             .paste(
                 "postgresql://app:s%40cret@db.test:6543/shop\
@@ -724,6 +767,7 @@ mod tests {
         assert_eq!(form.text(Field::Name), "app@db.test:6543/shop");
         // What the URI doesn't say stays as it was.
         assert_eq!(form.environment(), Some(Environment::Staging));
+        assert_eq!(form.color(), Some(ProfileColor::Cyan));
         assert_eq!(
             form.password_change(),
             PasswordChange::Set(Secret::new("s@cret"))

@@ -318,8 +318,9 @@ fn a_simple_query_names_the_table_it_reads() {
 fn padded(sql: &str, pads: &[u8]) -> String {
     let mut out = String::new();
     let mut last = 0;
-    for (index, lexeme) in super::super::tokens(sql).enumerate() {
-        out.push_str(&sql[last..lexeme.start]);
+    let tokens = crate::lexer::tokenize(sql).filter(|token| !token.kind().is_trivia());
+    for (index, token) in tokens.enumerate() {
+        out.push_str(&sql[last..token.start()]);
         out.push_str(
             match pads.get(index % pads.len().max(1)).copied().unwrap_or(0) % 4 {
                 0 => " ",
@@ -328,8 +329,8 @@ fn padded(sql: &str, pads: &[u8]) -> String {
                 _ => "\t",
             },
         );
-        out.push_str(&sql[lexeme.start..lexeme.end]);
-        last = lexeme.end;
+        out.push_str(&sql[token.range()]);
+        last = token.end();
     }
     out.push_str(&sql[last..]);
     out

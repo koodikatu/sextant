@@ -1,7 +1,7 @@
 //! The connection form: one compact dialog for creating and editing a connection.
 //!
 //! The common case fits on one screen: a field to paste a connection URI into, then name,
-//! server, database, user, password, TLS mode, environment and read-only. Certificate files and
+//! server, database, user, password, TLS mode, environment, color and read-only. Certificate files and
 //! other libpq parameters are folded away under "Advanced". "Test connection" connects without
 //! saving and says in plain words what failed.
 
@@ -20,7 +20,7 @@ use gpui_kit::{
     App, AppContext as _, Context, Entity, FocusHandle, Focusable, Role, SharedString,
     Subscription, Task, TestSupportExt as _, Window, div, prelude::*,
 };
-use sextant_core::connection::{ConnectionProfile, Environment, ProfileId, SslMode};
+use sextant_core::connection::{ConnectionProfile, Environment, ProfileColor, ProfileId, SslMode};
 use sextant_core::secret::Secret;
 use sextant_pg::{CancelHandle, ConnectError, ConnectParams, Encryption, Verification};
 use sextant_store::import::ImportError;
@@ -31,7 +31,7 @@ use super::manager::{StoreFailure, manager};
 use super::problem::ConnectionFailure;
 use super::tab::{offer_reconnect, reconnect};
 use super::{
-    EDITOR_CONTEXT, SaveAndConnect, SaveConnection, TestConnection, environment_color,
+    EDITOR_CONTEXT, SaveAndConnect, SaveConnection, TestConnection, color_name, environment_color,
     environment_name, is_production, production_band,
 };
 use crate::t;
@@ -252,6 +252,14 @@ impl ConnectionEditor {
     pub fn set_environment(&mut self, environment: Option<Environment>, cx: &mut Context<Self>) {
         self.form.set_environment(environment);
         self.settings_changed(cx);
+    }
+
+    /// Chooses the connection's color, or clears it with `None` so the environment's color marks
+    /// the connection. A test result stays: the color doesn't change how it connects.
+    pub fn set_color(&mut self, color: Option<ProfileColor>, cx: &mut Context<Self>) {
+        self.form.set_color(color);
+        self.save_failure = None;
+        cx.notify();
     }
 
     /// Marks the connection read-only, or not.
@@ -686,6 +694,64 @@ impl ConnectionEditor {
             }))
     }
 
+    /// The color choice: "Environment color", then a swatch for each named color. Each choice is
+    /// a radio named after its color, so the arrow keys move through them and a screen reader
+    /// reads the color out.
+    fn render_color(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let tokens = *cx.tokens();
+        let swatch = |color| {
+            div()
+                .flex_none()
+                .size(scale::SIZE_ICON)
+                .rounded(scale::RADIUS_SM)
+                .bg(color)
+        };
+        let environment = self
+            .form
+            .environment()
+            .map_or(tokens.env_none, |environment| {
+                environment_color(environment, &tokens)
+            });
+        let follow = Radio::new("connection-color-environment").child(
+            h_flex()
+                .gap(scale::SPACE_XS)
+                .child(swatch(environment))
+                .child(t!(cx, "connection-color-environment")),
+        );
+        let follow = follow.accessibility_label(t!(cx, "connection-color-environment"));
+        let colors = ProfileColor::ALL.map(|color| {
+            let name = color_name(color, cx);
+            Radio::new(SharedString::from(format!(
+                "connection-color-{}",
+                color.key()
+            )))
+            .accessibility_label(name.clone())
+            .tooltip(name)
+            .child(swatch(tokens.connection_color(color)))
+        });
+        let selected = match self.form.color() {
+            None => Some(0),
+            Some(chosen) => ProfileColor::ALL
+                .iter()
+                .position(|color| *color == chosen)
+                .map(|index| index + 1),
+        };
+        RadioGroup::horizontal("connection-color")
+            .child(follow)
+            .children(colors)
+            .selected_index(selected)
+            .on_change(cx.listener(|this, index: &usize, _, cx| {
+                let color = match index.checked_sub(1) {
+                    None => None,
+                    Some(index) => match ProfileColor::ALL.get(index) {
+                        Some(color) => Some(*color),
+                        None => return,
+                    },
+                };
+                this.set_color(color, cx);
+            }))
+    }
+
     fn render_ssl_mode(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let selected = SslMode::ALL
             .iter()
@@ -903,6 +969,16 @@ impl Render for ConnectionEditor {
                     .rounded(scale::RADIUS_MD)
                     .child(warning)
             }))
+            .child(
+                v_flex()
+                    .gap(scale::SPACE_XS)
+                    .child(
+                        div()
+                            .text_color(tokens.text_muted)
+                            .child(t!(cx, "connection-field-color")),
+                    )
+                    .child(self.render_color(cx)),
+            )
             .child(
                 v_flex()
                     .gap(scale::SPACE_XS)

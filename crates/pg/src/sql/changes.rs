@@ -3,7 +3,7 @@
 //!
 //! After the user's session runs one of these, the views that show the schema model load the
 //! parts it touched again, without a manual refresh. [`schema_change`] reads a statement's
-//! words with the splitter's lexical rules ([`super`]), so strings, quoted identifiers, dollar
+//! words with PostgreSQL's lexical rules ([`crate::lexer`]), so strings, quoted identifiers, dollar
 //! quotes and comments never count. It knows the statements' first words, not their whole
 //! grammar, and errs on the side of loading more:
 //!
@@ -21,7 +21,6 @@
 
 use sextant_core::schema::SchemaObjectKind;
 
-use super::Token;
 use super::words::{Word, qualified_name, words};
 use crate::complete::ident::identifier_name;
 use crate::lexer::TokenKind;
@@ -181,7 +180,7 @@ pub fn schema_change(sql: &str) -> Option<SchemaChange> {
             .all(|(i, part)| words.get(at + i).is_some_and(|word| word.is(part)))
             .then_some((spelled.len(), *kinds, *relations))
     }) else {
-        if commenting || kind.is_any(UNSHOWN) || kind.kind != Token::Word {
+        if commenting || kind.is_any(UNSHOWN) || kind.kind != TokenKind::Word {
             return None;
         }
         // Extensions, `DROP OWNED`, and kinds this doesn't know.
@@ -265,11 +264,7 @@ fn name_parts(words: &[Word<'_>], at: usize) -> Vec<String> {
 
 /// The name a word or quoted identifier stands for.
 fn fold(word: &Word<'_>) -> Option<String> {
-    let kind = match word.kind {
-        Token::Word => TokenKind::Word,
-        _ => TokenKind::QuotedIdentifier,
-    };
-    identifier_name(word.text, kind)
+    identifier_name(word.text, word.kind)
 }
 
 /// The position after the parenthesized list at `words[at]`, or `at` if there is none.

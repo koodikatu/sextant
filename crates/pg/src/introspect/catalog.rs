@@ -157,7 +157,14 @@ impl Catalog {
                 } else {
                     "NULL::text"
                 };
-                DDL_COLUMNS.replace("{not_null_name}", not_null_name)
+                let not_null_local = if self.has_not_null_constraints() {
+                    DDL_NOT_NULL_LOCAL
+                } else {
+                    "false"
+                };
+                DDL_COLUMNS
+                    .replace("{not_null_name}", not_null_name)
+                    .replace("{not_null_local}", not_null_local)
             }
             Query::DdlConstraints => DDL_CONSTRAINTS.to_owned(),
             Query::DdlIndexes => DDL_INDEXES.to_owned(),
@@ -179,6 +186,7 @@ WHERE name = 'search_path'";
 const DATABASES: &str = "\
 SELECT d.oid, d.datname::text, pg_get_userbyid(d.datdba)::text,
        pg_encoding_to_char(d.encoding)::text, d.datistemplate, d.datallowconn,
+       has_database_privilege(d.oid, 'CONNECT'),
        d.datname = current_database(), shobj_description(d.oid, 'pg_database')
 FROM pg_database d
 ORDER BY d.datname, d.oid";
@@ -375,18 +383,38 @@ const KEYWORDS: &str = "SELECT word FROM pg_get_keywords() WHERE catcode <> 'U' 
 // them. A view's check option is kept in its options, from which `pg_dump` takes it out.
 const DDL_RELATION: &str = "\
 SELECT n.nspname::text, c.relname::text, c.relkind::text, c.relpersistence::text,
-       c.relispartition, EXISTS (SELECT 1 FROM pg_inherits i WHERE i.inhrelid = c.oid),
-       c.reloftype <> 0,
+       c.relispartition,
        coalesce(array_remove(array_remove(c.reloptions, 'check_option=local'),
                              'check_option=cascaded'), '{}'),
        coalesce(t.reloptions, '{}'),
        CASE WHEN 'check_option=local' = ANY (c.reloptions) THEN 'LOCAL'
             WHEN 'check_option=cascaded' = ANY (c.reloptions) THEN 'CASCADED' END,
        CASE WHEN c.relkind IN ('v', 'm') THEN pg_get_viewdef(c.oid) END,
-       obj_description(c.oid, 'pg_class')
+       obj_description(c.oid, 'pg_class'),
+       CASE WHEN c.reloftype <> 0 THEN format_type(c.reloftype, NULL) END,
+       CASE WHEN c.relkind = 'p' THEN pg_get_partkeydef(c.oid) END,
+       CASE WHEN c.relispartition THEN pg_get_expr(c.relpartbound, c.oid) END,
+       ARRAY(SELECT pn.nspname::text
+             FROM pg_inherits i
+             JOIN pg_class p ON p.oid = i.inhparent
+             JOIN pg_namespace pn ON pn.oid = p.relnamespace
+             WHERE i.inhrelid = c.oid
+             ORDER BY i.inhseqno),
+       ARRAY(SELECT p.relname::text
+             FROM pg_inherits i
+             JOIN pg_class p ON p.oid = i.inhparent
+             WHERE i.inhrelid = c.oid
+             ORDER BY i.inhseqno),
+       fs.srvname::text,
+       array_to_string(ARRAY(
+           SELECT quote_ident(option_name) || ' ' || quote_literal(option_value)
+           FROM pg_options_to_table(ft.ftoptions)
+           ORDER BY option_name), E',\\n    ')
 FROM pg_class c
 JOIN pg_namespace n ON n.oid = c.relnamespace
 LEFT JOIN pg_class t ON t.oid = c.reltoastrelid
+LEFT JOIN pg_foreign_table ft ON ft.ftrelid = c.oid
+LEFT JOIN pg_foreign_server fs ON fs.oid = ft.ftserver
 WHERE c.oid = $1";
 
 // The name of a column's `NOT NULL` constraint, when it isn't the one PostgreSQL chooses.
@@ -397,7 +425,16 @@ const DDL_NOT_NULL_NAME: &str = "\
         WHERE nn.conrelid = a.attrelid AND nn.contype = 'n' AND nn.conkey[1] = a.attnum
           AND nn.conname::text <> r.relname::text || '_' || a.attname::text || '_not_null')";
 
-// A default that uses a sequence the table owns is set after the sequence is created.
+// Whether the column's `NOT NULL` constraint is the table's own, not only inherited.
+const DDL_NOT_NULL_LOCAL: &str = "\
+coalesce((SELECT nn.conislocal
+          FROM pg_constraint nn
+          WHERE nn.conrelid = a.attrelid AND nn.contype = 'n' AND nn.conkey[1] = a.attnum),
+         false)";
+
+// A default that uses a sequence the table owns is set after the sequence is created. What
+// the parents have for a column of the same name decides what a child leaves out, as
+// `pg_dump` decides it; generation expressions are compared as text, as it compares them.
 const DDL_COLUMNS: &str = "\
 SELECT a.attname::text, format_type(a.atttypid, a.atttypmod), a.attnotnull,
        {not_null_name},
@@ -412,12 +449,35 @@ SELECT a.attname::text, format_type(a.atttypid, a.atttypmod), a.attnotnull,
            WHERE uses.classid = 'pg_attrdef'::regclass AND uses.objid = d.oid
              AND uses.refclassid = 'pg_class'::regclass),
        a.attgenerated::text, coll_ns.nspname::text, coll.collname::text,
-       col_description(a.attrelid, a.attnum)
+       col_description(a.attrelid, a.attnum),
+       a.attislocal, {not_null_local},
+       coalesce(parent.not_null, false), coalesce(parent.has_default, false),
+       coalesce(parent.generated_same, false), coalesce(parent.generated_differs, false),
+       array_to_string(ARRAY(
+           SELECT quote_ident(option_name) || ' ' || quote_literal(option_value)
+           FROM pg_options_to_table(a.attfdwoptions)
+           ORDER BY option_name), E',\\n    ')
 FROM pg_attribute a
 JOIN pg_type t ON t.oid = a.atttypid
 LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
 LEFT JOIN pg_collation coll ON coll.oid = a.attcollation AND a.attcollation <> t.typcollation
 LEFT JOIN pg_namespace coll_ns ON coll_ns.oid = coll.collnamespace
+LEFT JOIN LATERAL (
+    SELECT bool_or(pa.attnotnull) AS not_null,
+           bool_or(pd.oid IS NOT NULL AND pa.attgenerated = '') AS has_default,
+           bool_or(pa.attgenerated <> ''
+                   AND pg_get_expr(pd.adbin, pd.adrelid) = pg_get_expr(d.adbin, d.adrelid))
+               AS generated_same,
+           bool_or(pa.attgenerated <> ''
+                   AND (pd.oid IS NULL OR d.oid IS NULL
+                        OR pg_get_expr(pd.adbin, pd.adrelid)
+                           <> pg_get_expr(d.adbin, d.adrelid)))
+               AS generated_differs
+    FROM pg_inherits inh
+    JOIN pg_attribute pa
+      ON pa.attrelid = inh.inhparent AND pa.attname = a.attname AND NOT pa.attisdropped
+    LEFT JOIN pg_attrdef pd ON pd.adrelid = pa.attrelid AND pd.adnum = pa.attnum
+    WHERE inh.inhrelid = a.attrelid) parent ON true
 WHERE a.attrelid = $1
   AND a.attnum > 0
   AND NOT a.attisdropped
@@ -425,22 +485,26 @@ ORDER BY a.attnum";
 
 const DDL_CONSTRAINTS: &str = "\
 SELECT con.conname::text, con.contype::text, pg_get_constraintdef(con.oid), con.convalidated,
-       obj_description(con.oid, 'pg_constraint')
+       obj_description(con.oid, 'pg_constraint'), con.conislocal, con.conparentid <> 0
 FROM pg_constraint con
 WHERE con.conrelid = $1
   AND con.contype IN ('p', 'u', 'f', 'c', 'x')
-  AND con.conislocal
 ORDER BY con.conname, con.oid";
 
+// An index of a partition is attached to its partitioned table's index, if any.
 const DDL_INDEXES: &str = "\
-SELECT ic.relname::text, pg_get_indexdef(i.indexrelid), obj_description(ic.oid, 'pg_class')
+SELECT ic.relname::text, pg_get_indexdef(i.indexrelid), obj_description(ic.oid, 'pg_class'),
+       EXISTS (
+           SELECT 1 FROM pg_constraint con
+           WHERE con.conrelid = i.indrelid AND con.conindid = i.indexrelid
+             AND con.contype IN ('p', 'u', 'x')),
+       pn.nspname::text, pc.relname::text
 FROM pg_index i
 JOIN pg_class ic ON ic.oid = i.indexrelid
+LEFT JOIN pg_inherits inh ON inh.inhrelid = i.indexrelid
+LEFT JOIN pg_class pc ON pc.oid = inh.inhparent
+LEFT JOIN pg_namespace pn ON pn.oid = pc.relnamespace
 WHERE i.indrelid = $1
-  AND NOT EXISTS (
-      SELECT 1 FROM pg_constraint con
-      WHERE con.conrelid = i.indrelid AND con.conindid = i.indexrelid
-        AND con.contype IN ('p', 'u', 'x'))
 ORDER BY ic.relname, ic.oid";
 
 const DDL_SEQUENCES: &str = "\

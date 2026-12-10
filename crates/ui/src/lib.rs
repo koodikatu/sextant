@@ -86,7 +86,10 @@ type Quitting = Box<dyn FnOnce(&mut App)>;
 ///
 /// 1. If editors in any window have unsaved changes, one question asks whether to lose them. It
 ///    shows in the first window that has some.
-/// 2. Then, for each connection with an open transaction, the warning before closing it, naming
+/// 2. If rows of the results in any window have changes that were not applied, one question
+///    asks whether to review them, lose them or stay. It shows in the first window that has
+///    some, and reviewing opens their review there.
+/// 3. Then, for each connection with an open transaction, the warning before closing it, naming
 ///    the connection. It shows in a window with a tab of that connection, or else in the active
 ///    window. Confirming rolls the transaction back.
 ///
@@ -94,57 +97,9 @@ type Quitting = Box<dyn FnOnce(&mut App)>;
 /// With nothing to ask, `quit` runs before this returns.
 pub fn confirm_quit(cx: &mut App, quit: impl FnOnce(&mut App) + 'static) {
     let quit: Quitting = Box::new(quit);
-    let mut unsaved = 0;
-    let mut ask_in = None;
-    for handle in cx.windows() {
-        let count = handle
-            .update(cx, |_, window, cx| {
-                workspace::of_window(window, cx)
-                    .map_or(0, |workspace| workspace.read(cx).dirty_tab_count(cx))
-            })
-            .unwrap_or(0);
-        if count > 0 {
-            unsaved += count;
-            ask_in.get_or_insert(handle);
-        }
-    }
-    let Some(handle) = ask_in else {
-        quit_after_transactions(quit, HashSet::new(), cx);
-        return;
-    };
-    // Taken by the answer, or below if the question couldn't be asked.
-    let pending = Rc::new(RefCell::new(Some(quit)));
-    let answer = pending.clone();
-    let asked = handle
-        .update(cx, |_, window, cx| {
-            window.activate_window();
-            workspace::of_window(window, cx).is_some_and(|workspace| {
-                workspace.update(cx, |workspace, cx| {
-                    workspace.confirm_discard(
-                        unsaved,
-                        workspace::Discarding::Quit,
-                        window,
-                        cx,
-                        move |_, cx| {
-                            if let Some(quit) = answer.borrow_mut().take() {
-                                // Deferred: the window that asked is still being updated.
-                                cx.defer(move |cx| {
-                                    quit_after_transactions(quit, HashSet::new(), cx)
-                                });
-                            }
-                        },
-                    )
-                })
-            })
-        })
-        .unwrap_or(false);
-    if asked {
-        return;
-    }
-    let quit = pending.borrow_mut().take();
-    if let Some(quit) = quit {
-        quit_after_transactions(quit, HashSet::new(), cx);
-    }
+    workspace::quit_after_asking(cx, move |cx| {
+        quit_after_transactions(quit, HashSet::new(), cx)
+    });
 }
 
 /// Runs `quit` once no connection has an open transaction the user hasn't let go yet: warns

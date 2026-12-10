@@ -402,6 +402,11 @@ impl SchemaSource for Counting {
         SchemaSource::search_path(&self.inner)
     }
 
+    fn databases(&self) -> Load<Vec<sextant_core::schema::Database>> {
+        self.count("databases".into());
+        SchemaSource::databases(&self.inner)
+    }
+
     fn schemas(&self, page: PageRequest) -> Load<Page<Schema>> {
         self.count(format!(
             "schemas after {:?}",

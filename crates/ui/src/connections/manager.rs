@@ -4,6 +4,12 @@
 //! blocking I/O (files, keychain), so every store call runs on the background executor and its
 //! result comes back as a [`Task`]. Opening a connection runs on the `sextant-pg` runtime. The
 //! manager tells the windows what happened through [`ManagerEvent`]s.
+//!
+//! A saved connection can also be opened on another database of its server, from the schema
+//! browser. That connection has a profile of its own, kept in memory only: the saved profile's
+//! settings with the other database, under an id made from the saved profile's. It opens,
+//! closes and keeps its transaction state like any other, and follows the saved profile when
+//! that is edited or deleted. The saved profile itself never changes.
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -164,6 +170,17 @@ impl std::fmt::Debug for DynKeychain {
 
 type SharedStore = Arc<Mutex<ProfileStore<DynKeychain>>>;
 
+/// A saved connection opened on another database of its server.
+#[derive(Clone, Debug)]
+struct OnDatabase {
+    /// The saved profile it is made from.
+    saved: ProfileId,
+    /// The database it opens on.
+    database: String,
+    /// Its own id, and the saved profile's settings with `database`.
+    profile: SavedProfile,
+}
+
 /// The saved profiles and the open connections.
 pub struct ConnectionManager {
     store: StoreState,
@@ -178,6 +195,9 @@ pub struct ConnectionManager {
     transaction_watchers: HashMap<ProfileId, Task<()>>,
     /// The connections whose auto-commit the user turned off, for as long as the app runs.
     manual_commit: HashSet<ProfileId>,
+    /// Saved connections opened on other databases of their server, in the order they were
+    /// opened.
+    on_databases: Vec<OnDatabase>,
     /// The settings each open connection was opened with.
     opened_with: HashMap<ProfileId, ConnectionProfile>,
     /// The connections, open or opening, whose password was changed since they started
@@ -204,10 +224,25 @@ pub(crate) fn init(cx: &mut App) {
         transactions: HashMap::new(),
         transaction_watchers: HashMap::new(),
         manual_commit: HashSet::new(),
+        on_databases: Vec::new(),
         opened_with: HashMap::new(),
         password_changed: HashSet::new(),
     });
     cx.set_global(GlobalManager(manager));
+}
+
+/// The saved profile `saved` with `database` as its database, named after both.
+fn on_database_profile(saved: &ConnectionProfile, database: &str, cx: &App) -> ConnectionProfile {
+    let mut profile = saved.clone();
+    profile.name = t!(
+        cx,
+        "connection-on-database",
+        name = saved.name.as_str(),
+        database = database
+    )
+    .to_string();
+    profile.database = database.to_owned();
+    profile
 }
 
 /// The app's connection manager. Call [`crate::init`] first.
@@ -265,12 +300,91 @@ impl ConnectionManager {
         &self.profiles
     }
 
-    /// The profile `id`.
+    /// The profile `id`: a saved one, or a saved one opened on another database.
     pub fn profile(&self, id: &ProfileId) -> Option<&ConnectionProfile> {
         self.profiles
             .iter()
+            .chain(self.on_databases.iter().map(|on| &on.profile))
             .find(|saved| &saved.id == id)
             .map(|saved| &saved.profile)
+    }
+
+    /// The saved connections opened on other databases of their server, in the order they
+    /// were opened. They are not saved: they last as long as the app runs.
+    pub fn on_databases(&self) -> impl Iterator<Item = &SavedProfile> {
+        self.on_databases.iter().map(|on| &on.profile)
+    }
+
+    /// The saved profile `id` is made from: itself for a saved profile, the saved profile for
+    /// one opened on another database.
+    pub fn saved_id<'a>(&'a self, id: &'a ProfileId) -> &'a ProfileId {
+        self.on_databases
+            .iter()
+            .find(|on| &on.profile.id == id)
+            .map_or(id, |on| &on.saved)
+    }
+
+    /// The profile that opens the saved connection behind `id` on `database`: the saved
+    /// profile itself when that is its database, else one kept in memory with the saved
+    /// profile's settings and `database`, made the first time it is asked for. `None` when
+    /// the saved profile doesn't exist.
+    pub fn on_database(
+        &mut self,
+        id: &ProfileId,
+        database: &str,
+        cx: &mut Context<Self>,
+    ) -> Option<ProfileId> {
+        let saved_id = self.saved_id(id).clone();
+        let saved = self
+            .profiles
+            .iter()
+            .find(|profile| profile.id == saved_id)?;
+        if saved.profile.database == database {
+            return Some(saved_id);
+        }
+        if let Some(on) = self
+            .on_databases
+            .iter()
+            .find(|on| on.saved == saved_id && on.database == database)
+        {
+            return Some(on.profile.id.clone());
+        }
+        // Saved profile ids are UUIDs: none contains a slash, so this id is no saved one's.
+        let profile = SavedProfile {
+            id: ProfileId::new(format!("{saved_id}/{database}")),
+            profile: on_database_profile(&saved.profile, database, cx),
+        };
+        let id = profile.id.clone();
+        self.on_databases.push(OnDatabase {
+            saved: saved_id,
+            database: database.to_owned(),
+            profile,
+        });
+        cx.notify();
+        Some(id)
+    }
+
+    /// Brings the profiles opened on other databases up to date with their saved profiles,
+    /// and closes and forgets those whose saved profile was deleted.
+    fn sync_on_databases(&mut self, cx: &mut Context<Self>) {
+        let mut gone = Vec::new();
+        let profiles = &self.profiles;
+        self.on_databases.retain_mut(|on| {
+            match profiles.iter().find(|saved| saved.id == on.saved) {
+                Some(saved) => {
+                    on.profile.profile = on_database_profile(&saved.profile, &on.database, cx);
+                    true
+                }
+                None => {
+                    gone.push(on.profile.id.clone());
+                    false
+                }
+            }
+        });
+        for id in gone {
+            self.disconnect(&id, cx);
+            cx.emit(ManagerEvent::Deleted(id));
+        }
     }
 
     /// Whether the profile file is still being read.
@@ -327,6 +441,7 @@ impl ConnectionManager {
             let (result, profiles) = running.await;
             this.update(cx, |this, cx| {
                 this.profiles = profiles;
+                this.sync_on_databases(cx);
                 cx.notify();
             })
             .ok();
@@ -370,14 +485,24 @@ impl ConnectionManager {
         })
     }
 
-    /// Records that `id`'s password changed: a connection that is open, or opening, logged
-    /// in with the previous one.
+    /// Records that the saved profile `id`'s password changed: its connections that are open,
+    /// or opening, logged in with the previous one. That includes the ones opened on other
+    /// databases of its server.
     fn password_saved(&mut self, id: ProfileId, cx: &mut Context<Self>) {
-        if matches!(
-            self.sessions.get(&id),
-            Some(SessionState::Open(_) | SessionState::Connecting)
-        ) && self.password_changed.insert(id)
-        {
+        let affected: Vec<ProfileId> = self
+            .sessions
+            .iter()
+            .filter(|(session, state)| {
+                matches!(state, SessionState::Open(_) | SessionState::Connecting)
+                    && self.saved_id(session) == &id
+            })
+            .map(|(session, _)| session.clone())
+            .collect();
+        let mut changed = false;
+        for session in affected {
+            changed |= self.password_changed.insert(session);
+        }
+        if changed {
             cx.notify();
         }
     }
@@ -437,12 +562,14 @@ impl ConnectionManager {
         })
     }
 
-    /// The password saved for `id`, from this session or the keychain.
+    /// The password saved for `id`, from this session or the keychain. A profile opened on
+    /// another database uses its saved profile's.
     pub fn password(
         &mut self,
         id: ProfileId,
         cx: &mut Context<Self>,
     ) -> Task<Result<Option<Secret>, StoreFailure>> {
+        let id = self.saved_id(&id).clone();
         self.with_store(cx, move |store| store.password(&id))
     }
 
@@ -602,8 +729,10 @@ impl ConnectionManager {
         cx.notify();
     }
 
-    /// Keeps a password the user typed for a connection that then opened.
+    /// Keeps a password the user typed for a connection that then opened: for its saved
+    /// profile, when it was opened on another database.
     fn keep_password(&mut self, id: ProfileId, password: Secret, cx: &mut Context<Self>) {
+        let id = self.saved_id(&id).clone();
         let keeping = self.with_store(cx, move |store| {
             let profile = store
                 .get(&id)

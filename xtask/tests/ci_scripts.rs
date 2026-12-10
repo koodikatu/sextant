@@ -258,3 +258,148 @@ fn does_not_retry_when_only_the_gate_failed() {
         "skip: no job besides \"CI passed\" failed"
     );
 }
+
+/// A job that never ran because its `if` was false or a job it needs did not succeed.
+fn skipped(name: &str) -> Value {
+    json!({
+        "id": 3,
+        "name": name,
+        "status": "completed",
+        "conclusion": "skipped",
+        "runner_name": "",
+        "steps": [],
+    })
+}
+
+/// The jobs of a Release run (#112) in which `install (macos-26)` never got a runner: the jobs
+/// that need it were skipped, and on a tag that includes the one that creates the draft release.
+fn starved_release_jobs() -> Vec<Value> {
+    vec![
+        ran("package (linux-x86_64)", "success"),
+        ran("package (linux-aarch64)", "success"),
+        ran("package (macos-arm64)", "success"),
+        ran("install (debian:13, x86_64)", "success"),
+        ran("install (fedora:45, aarch64)", "success"),
+        ran("install (macos-15)", "success"),
+        never_started("install (macos-26)"),
+        skipped("checksums and release notes"),
+        skipped("draft GitHub release"),
+    ]
+}
+
+/// A failed Release run for a `vX.Y.Z` tag.
+fn failed_tag_release() -> Value {
+    with(failed_run(), "event", json!("push"))
+}
+
+#[test]
+fn retries_a_release_run_whose_only_failure_is_a_macos_job_that_never_got_a_runner() {
+    let expected = "retry: never got a runner: install (macos-26)";
+    assert_eq!(
+        decide(&failed_run(), &starved_release_jobs(), RUN_ID),
+        expected,
+        "packaging dry run on a pull request"
+    );
+    assert_eq!(
+        decide(&failed_tag_release(), &starved_release_jobs(), RUN_ID),
+        expected,
+        "tag release"
+    );
+    let second = with(failed_tag_release(), "run_attempt", json!(2));
+    assert_eq!(decide(&second, &starved_release_jobs(), RUN_ID), expected);
+    let third = with(failed_tag_release(), "run_attempt", json!(3));
+    assert!(decide(&third, &starved_release_jobs(), RUN_ID).starts_with("skip: attempt 3"));
+}
+
+#[test]
+fn retries_a_release_run_when_the_macos_package_job_never_got_a_runner() {
+    // Everything after `package (macos-arm64)` was skipped; the re-run runs it all.
+    let jobs = [
+        ran("package (linux-x86_64)", "success"),
+        never_started("package (macos-arm64)"),
+        ran("install (debian:13, x86_64)", "success"),
+        skipped("install (macos-15)"),
+        skipped("install (macos-26)"),
+        skipped("checksums and release notes"),
+        skipped("draft GitHub release"),
+    ];
+    assert_eq!(
+        decide(&failed_tag_release(), &jobs, RUN_ID),
+        "retry: never got a runner: package (macos-arm64)"
+    );
+}
+
+#[test]
+fn does_not_retry_a_release_run_with_a_real_failure() {
+    let mut jobs = starved_release_jobs();
+    jobs[4] = ran("install (fedora:45, aarch64)", "failure");
+    assert_eq!(
+        decide(&failed_tag_release(), &jobs, RUN_ID),
+        "skip: other jobs failed too: install (fedora:45, aarch64) (failure)"
+    );
+}
+
+#[test]
+fn does_not_retry_a_tag_release_whose_draft_release_job_ran_and_failed() {
+    // The draft may exist already; a retry could create a second one.
+    let jobs = [
+        ran("package (macos-arm64)", "success"),
+        ran("checksums and release notes", "success"),
+        ran("draft GitHub release", "failure"),
+    ];
+    assert_eq!(
+        decide(&failed_tag_release(), &jobs, RUN_ID),
+        "skip: other jobs failed too: draft GitHub release (failure)"
+    );
+}
+
+#[test]
+fn does_not_retry_a_release_run_that_a_newer_run_of_the_tag_supersedes() {
+    assert!(
+        decide(&failed_tag_release(), &starved_release_jobs(), RUN_ID + 1)
+            .starts_with("skip: run 48351194614 is newer")
+    );
+}
+
+#[test]
+fn does_not_count_skipped_jobs_as_failures_but_needs_a_real_cause() {
+    let jobs = [
+        ran("package (macos-arm64)", "success"),
+        skipped("draft GitHub release"),
+    ];
+    assert_eq!(
+        decide(&failed_run(), &jobs, RUN_ID),
+        "skip: no job besides \"CI passed\" failed"
+    );
+}
+
+fn workflow(file: &str) -> String {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../.github/workflows")
+        .join(file);
+    std::fs::read_to_string(path).expect("reads the workflow")
+}
+
+#[test]
+fn the_retry_workflow_follows_both_ci_and_release_runs() {
+    // `workflow_run` matches workflows by their `name`, so a rename would silently stop retries.
+    let retry = workflow("ci-retry.yml");
+    assert!(retry.contains("workflows: [CI, Release]"), "{retry}");
+    assert!(workflow("ci.yml").starts_with("name: CI\n"));
+    assert!(workflow("release.yml").starts_with("name: Release\n"));
+}
+
+#[test]
+fn the_draft_release_job_refuses_a_tag_that_has_a_release_already() {
+    let release = workflow("release.yml");
+    let check = release
+        .find("Check that the tag has no release yet")
+        .expect("the publish job checks for an existing release");
+    let create = release
+        .find("gh release create")
+        .expect("the publish job creates the release");
+    assert!(
+        check < create,
+        "the check runs before the release is created"
+    );
+}

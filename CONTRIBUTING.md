@@ -209,12 +209,13 @@ and queue the PR again once its checks are green.
 
 ### When a job never gets a runner
 
-GitHub sometimes has no free macOS arm64 runner, mostly in the afternoon and evening (UTC). The
-`test (macos-arm64)` job then stays queued for about 15 minutes and is cancelled, with the
-annotation "The job was not acquired by Runner of type hosted even after multiple attempts".
-Nothing is wrong with your change, but nothing was built or tested on macOS either. So **CI
-passed** fails, with the error "job never got a runner": a missing macOS run never counts as a
-pass.
+GitHub sometimes has no free macOS arm64 runner, mostly in the afternoon and evening (UTC). A
+macOS job (`test (macos-arm64)` in CI; `package (macos-arm64)`, `install (macos-15)` or
+`install (macos-26)` in the Release workflow) then stays queued for about 15 minutes and is
+cancelled, with the annotation "The job was not acquired by Runner of type hosted even after
+multiple attempts". Nothing is wrong with your change, but nothing was built or tested on macOS
+either. So the run fails (in CI, **CI passed** fails with the error "job never got a runner"): a
+missing macOS run never counts as a pass.
 
 - **On a pull request or on `main`:** the **CI retry** workflow re-runs the failed jobs for you,
   at most twice, and only when no other job failed and no newer CI run of the branch exists.
@@ -224,9 +225,15 @@ pass.
   the latest attempt of each job. Pushing a new commit also starts a new run.
 - **In the merge queue:** a failed merge-group run removes the PR from the queue, and nothing
   is re-run automatically. Add the PR to the queue again; the branch does not need an update.
-
-The packaging dry run (the Release workflow on a PR) is not retried automatically. Use **Re-run
-failed jobs** there too.
+- **In the Release workflow** (the packaging dry run on a PR, a manual run, or a tag release):
+  the **CI retry** workflow re-runs the failed jobs in the same way, at most twice, and only when
+  every job that did not succeed either never got a runner or was skipped because of one. The
+  re-run also runs the jobs that were skipped, such as **checksums and release notes** and, for a
+  tag, **draft GitHub release**. That is safe for a tag release: the draft is created only by that
+  last job, which never runs while a job it needs has no result, so the re-run creates the one
+  draft. The job also refuses to run if the tag has a release already, so even **Re-run all
+  jobs** cannot create a second draft; delete the old draft first if you really want a new one.
+  After the third attempt, use **Re-run failed jobs** by hand, as in CI.
 
 ## Adding user-visible text
 

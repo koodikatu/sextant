@@ -11,9 +11,9 @@ use gpui_kit::{
 };
 use sextant_core::connection::ProfileId;
 use sextant_core::schema::{
-    Column, Constraint, ConstraintKind, Index, MaterializedView, ObjectId, Oid, PageCursor,
-    PageRequest, Persistence, Schema, SchemaObject, SchemaObjectKind, Sequence, Table, TableKind,
-    View,
+    Column, Constraint, ConstraintKind, Database, Index, MaterializedView, ObjectId, Oid,
+    PageCursor, PageRequest, Persistence, Schema, SchemaObject, SchemaObjectKind, Sequence, Table,
+    TableKind, View,
 };
 use sextant_pg::ddl::{Ddl, Unsupported};
 use std::rc::Rc;
@@ -23,6 +23,10 @@ use super::*;
 use crate::schema_model::SchemaModel;
 use crate::schema_model::fake::{Call, Fake, Served};
 
+const POSTGRES_DB: Oid = Oid(5);
+const TEMPLATE1: Oid = Oid(1);
+const LOCAL_DB: Oid = Oid(16_384);
+const ARCHIVE_DB: Oid = Oid(16_390);
 const CATALOG: Oid = Oid(11);
 const PUBLIC: Oid = Oid(2200);
 const SHOP: Oid = Oid(16_400);
@@ -38,6 +42,21 @@ const PG_CLASS: Oid = Oid(1259);
 const NOTES: Oid = Oid(16_600);
 
 const ORDERS_DDL: &str = "CREATE TABLE shop.orders (\n    id integer NOT NULL\n);\n";
+const EVENTS_DDL: &str =
+    "CREATE TABLE shop.events (\n    at date NOT NULL\n)\nPARTITION BY RANGE (at);\n";
+
+fn database(oid: Oid, name: &str) -> Database {
+    Database {
+        id: ObjectId::new(oid.0, name),
+        owner: "app".into(),
+        encoding: "UTF8".into(),
+        is_template: false,
+        allows_connections: true,
+        can_connect: true,
+        is_current: false,
+        comment: None,
+    }
+}
 
 fn schema(oid: Oid, name: &str) -> Schema {
     Schema {
@@ -101,7 +120,21 @@ fn constraint(
 /// `pg_catalog` with one table; `public` with a table; `shop` with tables (one named with a
 /// keyword, one partitioned), a view, a materialized view and a sequence.
 fn served() -> Served {
+    let template = Database {
+        is_template: true,
+        ..database(TEMPLATE1, "template1")
+    };
+    let current = Database {
+        is_current: true,
+        ..database(LOCAL_DB, "local")
+    };
     let mut catalog = Served {
+        databases: vec![
+            database(ARCHIVE_DB, "archive"),
+            current,
+            database(POSTGRES_DB, "postgres"),
+            template,
+        ],
         schemas: vec![
             schema(CATALOG, "pg_catalog"),
             schema(PUBLIC, "public"),
@@ -216,9 +249,11 @@ fn served() -> Served {
         }],
     );
     catalog.ddl.insert(ORDERS, Ddl::Sql(ORDERS_DDL.into()));
+    catalog.ddl.insert(PARTITIONED, Ddl::Sql(EVENTS_DDL.into()));
+    // As if the table had been replaced by another kind of relation since the list loaded.
     catalog
         .ddl
-        .insert(PARTITIONED, Ddl::Unsupported(Unsupported::PartitionedTable));
+        .insert(ITEMS, Ddl::Unsupported(Unsupported::OtherRelation));
     catalog
 }
 
@@ -390,7 +425,7 @@ impl Harness {
 
     /// Selects `shop`, expands it and its tables, and waits for them.
     fn open_shop_tables(&self, cx: &mut TestAppContext) {
-        self.press(cx, "home down down right right right");
+        self.press(cx, "home down down down right right right");
         self.release(cx);
     }
 
@@ -413,8 +448,8 @@ async fn schemas_load_when_the_browser_opens_and_folders_load_on_expand(cx: &mut
     let h = Harness::open(cx, 100, true).await;
     assert_eq!(
         h.rows(cx),
-        ["Loading…"],
-        "a spinner row while the schemas load"
+        ["Databases", "Loading…"],
+        "the databases folder, and a spinner row while the schemas load"
     );
     assert!(
         h.fake
@@ -423,16 +458,21 @@ async fn schemas_load_when_the_browser_opens_and_folders_load_on_expand(cx: &mut
     );
 
     h.release(cx);
-    assert_eq!(h.rows(cx), ["pg_catalog", "public", "shop"]);
+    assert_eq!(h.rows(cx), ["Databases", "pg_catalog", "public", "shop"]);
     assert_eq!(h.selected(cx), None);
+    assert!(
+        !h.fake.calls().contains(&Call::Databases),
+        "the databases load only when their folder is opened"
+    );
 
     // Down selects the first row; the arrows move through the schemas.
-    h.press(cx, "down down down");
+    h.press(cx, "down down down down");
     assert_eq!(h.selected(cx).as_deref(), Some("shop"));
     h.press(cx, "right");
     assert_eq!(
         h.rows(cx),
         [
+            "Databases",
             "pg_catalog",
             "public",
             "shop",
@@ -463,7 +503,7 @@ async fn schemas_load_when_the_browser_opens_and_folders_load_on_expand(cx: &mut
     h.release(cx);
     let rows = h.rows(cx);
     assert_eq!(
-        rows[3..9],
+        rows[4..10],
         [
             "  Tables, 5",
             "    customers",
@@ -477,15 +517,15 @@ async fn schemas_load_when_the_browser_opens_and_folders_load_on_expand(cx: &mut
 
     // Left collapses the folder, left again moves to the schema, and once more collapses it.
     h.press(cx, "left");
-    assert_eq!(h.rows(cx).len(), 9);
+    assert_eq!(h.rows(cx).len(), 10);
     h.press(cx, "left left");
-    assert_eq!(h.rows(cx), ["pg_catalog", "public", "shop"]);
+    assert_eq!(h.rows(cx), ["Databases", "pg_catalog", "public", "shop"]);
     assert_eq!(h.selected(cx).as_deref(), Some("shop"));
 
     // Opening it again shows what was loaded without loading it again.
     let calls = h.fake.calls().len();
     h.press(cx, "right right right");
-    assert_eq!(h.rows(cx).len(), 14);
+    assert_eq!(h.rows(cx).len(), 15);
     assert_eq!(h.fake.calls().len(), calls);
 }
 
@@ -493,7 +533,7 @@ async fn schemas_load_when_the_browser_opens_and_folders_load_on_expand(cx: &mut
 async fn collapsing_a_folder_while_it_loads_cancels_the_load(cx: &mut TestAppContext) {
     let h = Harness::open(cx, 100, true).await;
     h.release(cx);
-    h.press(cx, "home down down right right right");
+    h.press(cx, "home down down down right right right");
     let tables = Call::Objects(SHOP, SchemaObjectKind::Table, PageRequest::first(100));
     assert_eq!(h.fake.pending(), std::slice::from_ref(&tables));
     assert_eq!(
@@ -528,7 +568,7 @@ async fn collapsing_a_folder_while_it_loads_cancels_the_load(cx: &mut TestAppCon
 async fn closing_the_browser_cancels_what_still_loads(cx: &mut TestAppContext) {
     let h = Harness::open(cx, 100, true).await;
     h.release(cx);
-    h.press(cx, "home down down right right right");
+    h.press(cx, "home down down down right right right");
     assert_eq!(h.fake.pending().len(), 1);
 
     let window = h.window;
@@ -550,7 +590,10 @@ async fn closing_the_browser_cancels_what_still_loads(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 async fn large_folders_load_a_page_at_a_time(cx: &mut TestAppContext) {
     let h = Harness::open(cx, 2, false).await;
-    assert_eq!(h.rows(cx), ["pg_catalog", "public", "Load more"]);
+    assert_eq!(
+        h.rows(cx),
+        ["Databases", "pg_catalog", "public", "Load more"]
+    );
     assert_eq!(
         h.fake
             .calls()
@@ -561,13 +604,13 @@ async fn large_folders_load_a_page_at_a_time(cx: &mut TestAppContext) {
     );
 
     h.press(cx, "end enter");
-    assert_eq!(h.rows(cx), ["pg_catalog", "public", "shop"]);
+    assert_eq!(h.rows(cx), ["Databases", "pg_catalog", "public", "shop"]);
 
     h.open_shop_tables(cx);
     let rows = h.rows(cx);
-    assert_eq!(rows[3], "  Tables, 2+", "the count says more remain");
+    assert_eq!(rows[4], "  Tables, 2+", "the count says more remain");
     assert_eq!(
-        rows[4..7],
+        rows[5..8],
         [
             "    customers",
             "    events, partitioned table",
@@ -589,7 +632,7 @@ async fn large_folders_load_a_page_at_a_time(cx: &mut TestAppContext) {
     h.select(cx, "Load more");
     h.press(cx, "enter");
     assert_eq!(
-        h.rows(cx)[3..9],
+        h.rows(cx)[4..10],
         [
             "  Tables, 5",
             "    customers",
@@ -599,6 +642,125 @@ async fn large_folders_load_a_page_at_a_time(cx: &mut TestAppContext) {
             "    orders",
         ]
     );
+}
+
+#[gpui_kit::test]
+async fn the_databases_open_from_the_keyboard(cx: &mut TestAppContext) {
+    let h = Harness::open(cx, 100, true).await;
+    h.release(cx);
+
+    // Home selects the databases folder; Right opens it, which loads the databases.
+    h.press(cx, "home");
+    assert_eq!(h.selected(cx).as_deref(), Some("Databases"));
+    h.press(cx, "right");
+    assert_eq!(h.fake.pending(), [Call::Databases]);
+    assert_eq!(h.rows(cx)[..2], ["Databases", "  Loading…"]);
+    h.release(cx);
+    assert_eq!(
+        h.rows(cx)[..5],
+        [
+            "Databases, 3",
+            "  archive",
+            "  local, connected",
+            "  postgres",
+            "pg_catalog",
+        ],
+        "the databases the user can open, the connected one marked, templates left out"
+    );
+
+    // Enter on another database asks to open it; on the connected one it does nothing.
+    h.press(cx, "down");
+    assert_eq!(h.selected(cx).as_deref(), Some("archive"));
+    h.press(cx, "enter");
+    h.press(cx, "down enter");
+    assert_eq!(h.selected(cx).as_deref(), Some("local, connected"));
+    h.press(cx, "down secondary-enter enter");
+    let opened: Vec<_> = h
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|event| match event {
+            BrowserEvent::OpenDatabase { database } => Some(database.clone()),
+            BrowserEvent::OpenData { .. } => None,
+        })
+        .collect();
+    assert_eq!(opened, ["archive", "postgres"]);
+    assert!(h.details(cx).is_none(), "a database has no object details");
+
+    // Its name copies, and F5 loads the list again.
+    h.press(cx, "secondary-c");
+    let copied = cx.read_from_clipboard().and_then(|item| item.text());
+    assert_eq!(copied.as_deref(), Some("postgres"));
+    h.press(cx, "f5");
+    assert_eq!(
+        h.fake
+            .calls()
+            .iter()
+            .filter(|c| **c == Call::Databases)
+            .count(),
+        2
+    );
+
+    // Typing finds a database by name.
+    h.type_text(cx, "arch");
+    assert_eq!(h.rows(cx), ["Databases", "  archive"]);
+    assert_eq!(h.selected(cx).as_deref(), Some("archive"));
+    h.press(cx, "escape");
+
+    // Left goes up to the folder, and again closes it.
+    h.press(cx, "left left");
+    assert_eq!(h.rows(cx)[..2], ["Databases, 3", "pg_catalog"]);
+    assert_eq!(h.selected(cx).as_deref(), Some("Databases, 3"));
+}
+
+#[gpui_kit::test]
+async fn closing_the_databases_while_they_load_cancels_and_a_failure_says_why(
+    cx: &mut TestAppContext,
+) {
+    let h = Harness::open(cx, 100, true).await;
+    h.release(cx);
+    h.press(cx, "home right");
+    assert_eq!(h.fake.pending(), [Call::Databases]);
+    h.press(cx, "left");
+    assert_eq!(h.fake.cancelled(), [Call::Databases]);
+    assert!(h.browser.read_with(cx, |b, cx| b.loading(cx).is_empty()));
+
+    h.fake.hold(false);
+    h.fake.fail(|call| *call == Call::Databases);
+    h.press(cx, "right");
+    let failed = h.rows(cx)[1].clone();
+    assert!(
+        failed.starts_with("  Couldn't load: ") && failed.contains("unavailable"),
+        "{failed}"
+    );
+    h.fake.fail(|_| false);
+    h.press(cx, "down enter");
+    assert_eq!(h.rows(cx)[1], "  archive");
+}
+
+#[gpui_kit::test]
+async fn show_databases_opens_the_folder_and_focuses_the_tree(cx: &mut TestAppContext) {
+    let h = Harness::open(cx, 100, false).await;
+    h.type_text(cx, "shop");
+    h.press(cx, "tab");
+    assert!(h.details_focused(cx));
+
+    let browser = h.browser.clone();
+    cx.update_window(h.window, |_, window, cx| {
+        browser.update(cx, |b, cx| b.show_databases(window, cx))
+    })
+    .unwrap();
+    h.render(cx);
+    assert!(h.tree_focused(cx));
+    assert!(!h.browser.read_with(cx, |b, _| b.tree().filtering()));
+    assert_eq!(h.selected(cx).as_deref(), Some("Databases, 3"));
+    assert_eq!(h.rows(cx)[1], "  archive");
+    h.press(cx, "down enter");
+    assert!(matches!(
+        h.events.lock().unwrap().last(),
+        Some(BrowserEvent::OpenDatabase { database }) if database == "archive"
+    ));
 }
 
 #[gpui_kit::test]
@@ -664,7 +826,7 @@ async fn typing_filters_the_loaded_objects_and_escape_clears(cx: &mut TestAppCon
 
     h.press(cx, "escape");
     assert!(!h.browser.read_with(cx, |b, _| b.tree().filtering()));
-    assert_eq!(h.rows(cx).len(), 14);
+    assert_eq!(h.rows(cx).len(), 15);
     assert_eq!(
         h.selected(cx).as_deref(),
         Some("order_items"),
@@ -727,17 +889,27 @@ async fn details_load_once_the_selection_rests(cx: &mut TestAppContext) {
         );
     }
 
-    // A partitioned table says its DDL isn't generated; a sequence loads only its DDL.
+    // A partitioned table shows its DDL, line by line.
     h.press(cx, "up up up");
     h.rest(cx);
     assert_eq!(h.selected(cx).as_deref(), Some("events, partitioned table"));
     let Some(DetailsState::Loaded(details)) = h.details(cx) else {
         panic!("details loaded");
     };
+    assert_eq!(details.ddl, Some(Ddl::Sql(EVENTS_DDL.into())));
+    assert!(h.has_label(cx, EVENTS_DDL));
+
+    // A relation whose DDL isn't generated says so.
+    h.select(cx, "order_items");
+    h.rest(cx);
+    let Some(DetailsState::Loaded(details)) = h.details(cx) else {
+        panic!("details loaded");
+    };
     assert_eq!(
         details.ddl,
-        Some(Ddl::Unsupported(Unsupported::PartitionedTable))
+        Some(Ddl::Unsupported(Unsupported::OtherRelation))
     );
+    assert!(h.has_label(cx, "DDL"));
 
     // Selecting a folder clears the details.
     h.select(cx, "Tables, 5");
@@ -836,7 +1008,10 @@ async fn open_data_reads_the_first_rows_of_a_table_or_view(cx: &mut TestAppConte
     let events = h.events.lock().unwrap().clone();
     let sql: Vec<_> = events
         .iter()
-        .map(|BrowserEvent::OpenData { sql, .. }| sql.as_str())
+        .filter_map(|event| match event {
+            BrowserEvent::OpenData { sql, .. } => Some(sql.as_str()),
+            BrowserEvent::OpenDatabase { .. } => None,
+        })
         .collect();
     assert_eq!(
         sql,
@@ -991,7 +1166,7 @@ async fn the_browser_scrolls_smoothly_through_ten_thousand_tables(cx: &mut TestA
         .objects
         .insert((PUBLIC, SchemaObjectKind::Table), tables);
     let h = Harness::open_with(cx, Fake::new(catalog), 1000, false).await;
-    h.press(cx, "home down right right right");
+    h.press(cx, "home down down right right right");
     let more = RowKey::LoadMore(Container::Folder(PUBLIC, SchemaObjectKind::Table));
     for _ in 0..9 {
         // The "Load more" row is far down the list: select it as the arrows would.
@@ -1033,9 +1208,9 @@ async fn the_browser_scrolls_smoothly_through_ten_thousand_tables(cx: &mut TestA
     h.press(cx, "pageup");
     assert_eq!(h.selected(cx).as_deref(), Some("table_09979"));
     h.press(cx, "home");
-    assert_eq!(h.selected(cx).as_deref(), Some("pg_catalog"));
+    assert_eq!(h.selected(cx).as_deref(), Some("Databases"));
     let built = h.rows(cx);
-    assert_eq!(built[0], "pg_catalog", "scrolled back to the top");
+    assert_eq!(built[0], "Databases", "scrolled back to the top");
 
     h.type_text(cx, "table_0999");
     assert_eq!(
