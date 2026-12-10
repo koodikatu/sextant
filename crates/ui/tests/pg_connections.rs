@@ -1,6 +1,7 @@
 //! The connection manager against a real PostgreSQL server: testing settings in the form,
-//! saving and opening a connection with Enter, asking for a password the server needs, and
-//! reconnecting an open connection whose settings were edited. The UI runs headless; the
+//! saving and opening a connection with Enter, asking for a password the server needs,
+//! reconnecting an open connection whose settings were edited, and disconnecting from anywhere
+//! in the workspace. The UI runs headless; the
 //! connections are real.
 
 // The harness and fake keychain below are helpers shared by the tests, which clippy doesn't count
@@ -23,6 +24,7 @@ use sextant_pg::{ConnectParams, ConnectProblem, Connection, Encryption, Event};
 use sextant_store::keychain::{Keychain, KeychainError};
 use sextant_store::profiles::{PROFILES_FILE, PasswordChange};
 use sextant_ui::connections::{self, SessionState, TestStatus};
+use sextant_ui::sql_editor::SqlEditor;
 use sextant_ui::workspace::{Area, Workspace};
 use tempfile::TempDir;
 
@@ -275,6 +277,41 @@ impl Harness {
 
     fn state(&self, cx: &mut TestAppContext, id: &ProfileId) -> Option<SessionState> {
         cx.update(|cx| connections::manager(cx).read(cx).state(id).cloned())
+    }
+
+    /// Runs the command labeled `label` from the command palette, from where focus is.
+    fn run_command(&self, cx: &mut TestAppContext, label: &str) {
+        self.press(cx, "secondary-shift-p");
+        self.type_text(cx, label);
+        self.press(cx, "enter");
+    }
+
+    /// The area of the workspace that has focus.
+    fn focused_area(&self, cx: &mut TestAppContext) -> Option<Area> {
+        let workspace = self.workspace.clone();
+        self.window(cx, |window, cx| workspace.read(cx).focused_area(window, cx))
+    }
+
+    /// The saved connection of the active tab.
+    fn active_connection(&self, cx: &mut TestAppContext) -> Option<ProfileId> {
+        let workspace = self.workspace.clone();
+        self.window(cx, |_, cx| workspace.read(cx).active_connection(cx))
+    }
+
+    /// Opens the connection `id` again in this window and waits until it is open.
+    async fn reopen(&self, cx: &mut TestAppContext, id: &ProfileId) -> Arc<Connection> {
+        let origin = Some(self.window);
+        let opening = cx.update(|cx| {
+            connections::manager(cx)
+                .update(cx, |manager, cx| manager.open(id.clone(), None, origin, cx))
+        });
+        opening.await;
+        self.render(cx);
+        let connection = match self.state(cx, id) {
+            Some(SessionState::Open(connection)) => Some(connection),
+            _ => None,
+        };
+        connection.unwrap()
     }
 
     fn only_profile(&self, cx: &mut TestAppContext) -> ProfileId {
@@ -703,4 +740,64 @@ async fn reconnecting_for_new_settings_asks_before_closing_an_open_transaction(
     assert!(!app.is_outdated(cx, &id));
     assert!(!app.shows(cx, "connection-tab-outdated"));
     assert_eq!(db.committed_rows("notes"), 0);
+}
+
+#[gpui_kit::test]
+async fn disconnect_closes_the_active_tabs_connection_wherever_focus_is(cx: &mut TestAppContext) {
+    let db = Database::create();
+    let app = Harness::open(cx).await;
+    let (id, connection) = app.connect(cx, &db, db.profile("Shop")).await;
+    run(&connection, "CREATE TABLE notes (id int)").await;
+    run(&connection, "BEGIN; INSERT INTO notes VALUES (1)").await;
+    wait_for_transaction(cx, &id, TransactionState::InTransaction).await;
+
+    // From a SQL editor of the connection, with the editor focused, Disconnect asks first:
+    // cancelling keeps the session and its transaction.
+    app.press(cx, "secondary-n");
+    let editor = app.workspace.read_with(cx, |workspace, _| {
+        workspace.tabs_of::<SqlEditor>().last().unwrap()
+    });
+    editor.update(cx, |editor, cx| editor.set_connection(Some(id.clone()), cx));
+    app.render(cx);
+    assert_eq!(app.focused_area(cx), Some(Area::Editor));
+    assert_eq!(app.active_connection(cx), Some(id.clone()));
+    app.run_command(cx, "Disconnect");
+    assert_eq!(
+        app.label(cx, "ok").as_deref(),
+        Some("Roll back and disconnect")
+    );
+    app.press(cx, "escape");
+    assert!(!app.shows(cx, "ok"));
+    assert!(
+        matches!(app.state(cx, &id), Some(SessionState::Open(open)) if Arc::ptr_eq(&open, &connection))
+    );
+    assert_eq!(
+        connection.user().transaction(),
+        TransactionState::InTransaction
+    );
+
+    // Confirming rolls back and disconnects.
+    app.run_command(cx, "Disconnect");
+    app.click(cx, "ok");
+    let manager = cx.update(|cx| connections::manager(cx));
+    wait_until(cx, &manager, |manager, _| manager.state(&id).is_none()).await;
+    app.render(cx);
+    assert_eq!(db.committed_rows("notes"), 0);
+    drop(connection);
+
+    // From the sidebar, with nothing to roll back, it disconnects at once.
+    let connection = app.reopen(cx, &id).await;
+    cx.update_window(app.window, |_, window, cx| {
+        app.workspace.update(cx, |workspace, cx| {
+            workspace.focus_area(Area::Sidebar, window, cx)
+        })
+    })
+    .unwrap();
+    app.render(cx);
+    assert_eq!(app.focused_area(cx), Some(Area::Sidebar));
+    assert_eq!(app.active_connection(cx), Some(id.clone()));
+    app.run_command(cx, "Disconnect");
+    assert!(!app.shows(cx, "ok"), "nothing to warn about");
+    wait_until(cx, &manager, |manager, _| manager.state(&id).is_none()).await;
+    drop(connection);
 }

@@ -273,7 +273,8 @@ async fn every_command_that_applies_is_listed_with_its_shortcut(cx: &mut TestApp
                         | "queries::DeleteQuery"
                         | "queries::SaveEntryAsQuery"
                         | "queries::EditSavedQuery"
-                ) && (!name.starts_with("connections::") || *name == "connections::Reconnect")
+                ) && (!name.starts_with("connections::")
+                    || matches!(*name, "connections::Disconnect" | "connections::Reconnect"))
                     && (!name.starts_with("input::") || *name == "input::Copy")
                     && (!name.starts_with("schema_browser::")
                         || matches!(

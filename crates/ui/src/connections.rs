@@ -31,7 +31,7 @@ pub use manager::{
 };
 pub use problem::ConnectionFailure;
 pub use prompt::{PasswordPrompt, open_password_prompt};
-pub use tab::{ConnectionTab, ConnectionTabEvent, reconnect};
+pub use tab::{ConnectionTab, ConnectionTabEvent, disconnect, reconnect};
 
 use crate::commands::{self, CommandSpec};
 use crate::t;
