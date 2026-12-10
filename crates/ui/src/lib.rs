@@ -67,43 +67,11 @@ pub fn init(cx: &mut App) {
     keymap::init(cx);
 }
 
-/// Quits, after asking if editors in any window have unsaved changes. The question shows in the
-/// first window that has some.
+/// Quits, after asking if editors in any window have unsaved changes, then if rows of any
+/// window's results have changes that were not applied. Each question shows in the first
+/// window it concerns.
 fn quit(cx: &mut App) {
-    let mut unsaved = 0;
-    let mut ask_in = None;
-    for handle in cx.windows() {
-        let count = handle
-            .update(cx, |_, window, cx| {
-                workspace::of_window(window, cx)
-                    .map_or(0, |workspace| workspace.read(cx).dirty_tab_count(cx))
-            })
-            .unwrap_or(0);
-        if count > 0 {
-            unsaved += count;
-            ask_in.get_or_insert(handle);
-        }
-    }
-    let asked = ask_in.is_some_and(|handle| {
-        handle
-            .update(cx, |_, window, cx| {
-                window.activate_window();
-                workspace::of_window(window, cx).is_some_and(|workspace| {
-                    workspace.update(cx, |workspace, cx| {
-                        workspace.confirm_discard(
-                            unsaved,
-                            workspace::AfterDiscard::Quit,
-                            window,
-                            cx,
-                        )
-                    })
-                })
-            })
-            .unwrap_or(false)
-    });
-    if !asked {
-        cx.quit();
-    }
+    workspace::quit_after_asking(cx, |cx| cx.quit());
 }
 
 /// The options for the main window: titled with the app name and centered on screen.

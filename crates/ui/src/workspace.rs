@@ -16,6 +16,7 @@
 //! only draws that state. Features plug their views in as tabs ([`TabItem`]).
 
 mod area;
+mod closing;
 mod resize_mode;
 mod tabs;
 
@@ -42,6 +43,8 @@ use sextant_core::connection::ProfileId;
 use sextant_core::transaction::TransactionState;
 
 pub use area::Area;
+pub use closing::AfterDiscard;
+pub(crate) use closing::quit_after_asking;
 pub use resize_mode::{RESIZE_MODE_TIMEOUT, ResizeModeKey};
 pub use tabs::TabSet;
 
@@ -268,15 +271,6 @@ struct OpenTab {
     connection: ConnectionOf,
 }
 
-/// What to do once the user agreed to lose unsaved changes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AfterDiscard {
-    /// Close the window.
-    CloseWindow,
-    /// Quit the application.
-    Quit,
-}
-
 /// What to do with results whose row changes were not applied, when new results would replace
 /// them ([`Workspace::ask_before_replacing_results`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -371,16 +365,10 @@ impl Workspace {
                 cx.stop_propagation();
             }
         });
-        // The window's close button asks before unsaved changes are lost, like `CloseWindow`.
+        // The window's close button asks before anything is lost, like `CloseWindow`.
         let closing = cx.weak_entity();
         window.on_window_should_close(cx, move |window, cx| {
-            closing
-                .update(cx, |this, cx| {
-                    let unsaved = this.dirty_tab_count(cx);
-                    !this.confirm_discard(unsaved, AfterDiscard::CloseWindow, window, cx)
-                        && this.request_close_window(window, cx)
-                })
-                .unwrap_or(true)
+            closing::should_close(&closing, window, cx)
         });
         let sidebar_split = cx.new(|_| ResizableState::default());
         let results_split = cx.new(|_| ResizableState::default());
@@ -521,7 +509,7 @@ impl Workspace {
         cx: &mut Context<Self>,
         then: impl FnOnce(ReplaceResults, &mut Window, &mut App) + 'static,
     ) {
-        let staged = self.results.read(cx).staged_changes(cx);
+        let staged = self.staged_changes(cx);
         if staged == 0 {
             window.defer(cx, move |window, cx| {
                 then(ReplaceResults::Replace, window, cx)
@@ -548,9 +536,7 @@ impl Workspace {
             };
             if answer == ReplaceResults::Review {
                 this.update_in(cx, |this, window, cx| {
-                    this.focus_area(Area::Results, window, cx);
-                    this.results
-                        .update(cx, |panel, cx| panel.review_staged_changes(window, cx));
+                    this.review_staged_changes(window, cx)
                 })
                 .ok();
             }
@@ -1035,20 +1021,23 @@ impl Workspace {
         });
     }
 
+    /// A connection shown in a tab of this window whose transaction is open, if any.
+    fn open_transaction(&self, cx: &App) -> Option<ProfileId> {
+        let manager = connections::manager(cx).read(cx);
+        self.tabs.iter().find_map(|tab| {
+            let id = (tab.connection)(cx)?;
+            manager
+                .transaction(&id)
+                .is_some_and(connections::TransactionStatus::is_open)
+                .then_some(id)
+        })
+    }
+
     /// Closes the window as the user asked: while a connection shown in it has an open
     /// transaction, a warning asks first, and confirming rolls it back. Returns whether the
     /// window may close now.
     pub fn request_close_window(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let manager = connections::manager(cx);
-        let open = self.tabs.iter().find_map(|tab| {
-            let id = (tab.connection)(cx)?;
-            manager
-                .read(cx)
-                .transaction(&id)
-                .is_some_and(connections::TransactionStatus::is_open)
-                .then_some(id)
-        });
-        let Some(id) = open else {
+        let Some(id) = self.open_transaction(cx) else {
             return true;
         };
         let this = cx.weak_entity();
@@ -1080,66 +1069,6 @@ impl Workspace {
     fn toggle_auto_commit(&mut self, cx: &mut Context<Self>) {
         if let Some(id) = self.active_connection(cx) {
             transactions::toggle_auto_commit(&id, cx);
-        }
-    }
-
-    /// Closes the window, after asking if `unsaved` tabs, in this window or others, have
-    /// unsaved changes; or quits. Returns whether it asked: the caller must then not go on, as
-    /// the answer does it.
-    pub fn confirm_discard(
-        &mut self,
-        unsaved: usize,
-        then: AfterDiscard,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        if unsaved == 0 {
-            return false;
-        }
-        let discard = match then {
-            AfterDiscard::CloseWindow => crate::t!(cx, "workspace-discard-close-window"),
-            AfterDiscard::Quit => crate::t!(cx, "workspace-discard-quit"),
-        };
-        let answers = [
-            PromptButton::new(discard),
-            PromptButton::cancel(crate::t!(cx, "workspace-prompt-cancel")),
-        ];
-        let answer = window.prompt(
-            PromptLevel::Warning,
-            &crate::t!(cx, "workspace-discard-prompt", count = unsaved),
-            Some(&crate::t!(cx, "workspace-discard-detail")),
-            &answers,
-            cx,
-        );
-        cx.spawn_in(window, async move |this, cx| {
-            if answer.await != Ok(0) {
-                return;
-            }
-            match then {
-                AfterDiscard::CloseWindow => {
-                    this.update_in(cx, |this, window, cx| {
-                        if this.request_close_window(window, cx) {
-                            window.remove_window();
-                        }
-                    })
-                    .ok();
-                }
-                AfterDiscard::Quit => {
-                    cx.update(|_, cx| cx.quit()).ok();
-                }
-            }
-        })
-        .detach();
-        true
-    }
-
-    /// Closes the window, asking first if tabs have unsaved changes.
-    pub fn close_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let unsaved = self.dirty_tab_count(cx);
-        if !self.confirm_discard(unsaved, AfterDiscard::CloseWindow, window, cx)
-            && self.request_close_window(window, cx)
-        {
-            window.remove_window();
         }
     }
 }
