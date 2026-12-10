@@ -1,6 +1,6 @@
 //! The lexer agrees with PostgreSQL: on its SQL and PL/pgSQL key words, and on where strings,
-//! quoted identifiers, comments and numbers start and end. Run against every supported major
-//! version.
+//! quoted identifiers, comments, numbers and operators start and end. Run against every
+//! supported major version.
 
 use std::collections::BTreeSet;
 
@@ -12,6 +12,14 @@ fn kinds(sql: &str) -> Vec<TokenKind> {
     lexer::tokenize(sql)
         .map(|token| token.kind())
         .filter(|kind| *kind != TokenKind::Whitespace)
+        .collect()
+}
+
+/// The text of the tokens of `sql` that aren't white space.
+fn texts(sql: &str) -> Vec<&str> {
+    lexer::tokenize(sql)
+        .filter(|token| token.kind() != TokenKind::Whitespace)
+        .map(|token| &sql[token.range()])
         .collect()
 }
 
@@ -141,6 +149,44 @@ async fn literals_end_where_the_server_ends_them() {
         let value: std::string::String = row.get(0);
         assert_eq!(value, "1049");
         assert_eq!(kinds("0x1F 0o17 0b11 1_000"), [Number; 4]);
+    }
+}
+
+#[tokio::test]
+async fn operators_end_where_the_server_ends_them() {
+    let db = TestDatabase::create().await.unwrap();
+    let client = db.connect().await.unwrap();
+
+    // Operators that end in `-` and contain a character no SQL operator has. Each subtracts,
+    // so it only gives the expected value if the server reads it as one operator.
+    for operator in ["@-", "~-", "|/-", "!-"] {
+        client
+            .batch_execute(&format!(
+                "CREATE OPERATOR {operator} (LEFTARG = int, RIGHTARG = int, FUNCTION = int4mi)"
+            ))
+            .await
+            .unwrap();
+    }
+
+    // Each case is an expression, the value the server makes of it, and the tokens the lexer
+    // must see in it.
+    let cases: &[(&str, &str, &[&str])] = &[
+        ("-2=-2", "true", &["-", "2", "=", "-", "2"]),
+        ("3*-2", "-6", &["3", "*", "-", "2"]),
+        ("1<+2", "true", &["1", "<", "+", "2"]),
+        ("-1=+-1", "true", &["-", "1", "=", "+", "-", "1"]),
+        ("1<=+-1", "false", &["1", "<=", "+", "-", "1"]),
+        ("5@-3", "2", &["5", "@-", "3"]),
+        ("5~-3", "2", &["5", "~-", "3"]),
+        ("5|/-3", "2", &["5", "|/-", "3"]),
+        ("5!-3", "2", &["5", "!-", "3"]),
+    ];
+    for (expression, expected, tokens) in cases {
+        let sql = format!("SELECT ({expression})::text");
+        let row = client.query_one(&sql, &[]).await.unwrap();
+        let value: String = row.get(0);
+        assert_eq!(value, *expected, "{sql}");
+        assert_eq!(texts(expression), *tokens, "{expression}");
     }
 }
 
