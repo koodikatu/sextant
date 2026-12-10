@@ -100,7 +100,17 @@ type Quitting = Box<dyn FnOnce(&mut App)>;
 ///
 /// Cancelling any of them keeps the app, the changes and the transactions, and `quit` never runs.
 /// With nothing to ask, `quit` runs before this returns.
+///
+/// While a window is asking a question ([`prompts::is_asking`]), nothing is asked and `quit`
+/// never runs: that window comes to the front, so its question is answered first. Asked after
+/// it, these questions would count what its answer may still change.
 pub fn confirm_quit(cx: &mut App, quit: impl FnOnce(&mut App) + 'static) {
+    if let Some(asking) = prompts::window_asking(cx) {
+        asking
+            .update(cx, |_, window, _| window.activate_window())
+            .ok();
+        return;
+    }
     let quit: Quitting = Box::new(quit);
     workspace::quit_after_asking(cx, move |cx| {
         quit_after_transactions(quit, HashSet::new(), cx)

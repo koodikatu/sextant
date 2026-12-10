@@ -647,11 +647,12 @@ pub fn confirm_clear(connection: Option<ProfileId>, window: &mut Window, cx: &mu
         PromptButton::ok(t!(cx, "history-clear-confirm")),
         PromptButton::cancel(t!(cx, "save-query-cancel")),
     ];
-    let answer = window.prompt(
+    let answer = crate::prompts::ask(
         PromptLevel::Warning,
         &question,
         Some(&t!(cx, "history-clear-detail")),
         &answers,
+        window,
         cx,
     );
     window
