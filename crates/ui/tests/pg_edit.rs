@@ -258,9 +258,21 @@ impl Harness {
             let tab = self.workspace.read(cx).connection_tab(id).unwrap();
             tab.read(cx).browser().unwrap().clone()
         });
+        // The schemas are listed before "go to object" searches them.
+        wait_until(cx, &browser, |browser, _| {
+            !browser.tree().schemas().is_empty() && browser.loading().is_empty()
+        })
+        .await;
         self.press(cx, "secondary-p");
-        wait_until(cx, &browser, |browser, _| browser.loading().is_empty()).await;
+        let dialog = cx
+            .update(|cx| self.workspace.read(cx).go_to_dialog())
+            .unwrap();
         self.type_text(cx, name);
+        // It searches the objects as they load in the background.
+        wait_until(cx, &dialog, |dialog, _| {
+            dialog.labels().first().map(String::as_str) == Some(name)
+        })
+        .await;
         self.press(cx, "enter");
         assert_eq!(
             browser.read_with(cx, |browser, _| browser.selected_name(true)),
