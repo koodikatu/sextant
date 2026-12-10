@@ -4,6 +4,7 @@
 //! macOS screens have a y axis that goes up from the bottom of the screen and
 //! an origin at the bottom left of the main display.
 
+mod app_icon;
 mod display;
 mod display_link;
 mod events;
@@ -44,6 +45,7 @@ pub(crate) use keyboard::*;
 pub(crate) use platform::*;
 pub(crate) use window::*;
 
+pub use app_icon::{AppIconError, runs_in_app_bundle, set_app_icon};
 pub use platform::MacPlatform;
 pub use termination::{TerminateReply, on_should_terminate, reply_to_should_terminate};
 

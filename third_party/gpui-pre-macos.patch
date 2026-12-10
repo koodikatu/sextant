@@ -1,8 +1,77 @@
+diff --git a/src/app_icon.rs b/src/app_icon.rs
+new file mode 100644
+index 0000000..923927d
+--- /dev/null
++++ b/src/app_icon.rs
+@@ -0,0 +1,55 @@
++//! The app's icon in the Dock and the app switcher.
++//!
++//! macOS takes the icon of a running app from its bundle (`CFBundleIconFile`). A binary that runs
++//! without one shows the generic executable icon, unless the app sets an icon image itself
++//! (`NSApplication.applicationIconImage`).
++
++use objc2::{AnyThread, MainThreadMarker};
++use objc2_app_kit::{NSApplication, NSImage};
++use objc2_foundation::{NSBundle, NSData};
++use std::fmt;
++
++/// Why [`set_app_icon`] could not set the icon.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum AppIconError {
++    /// It was not called on the main thread.
++    NotMainThread,
++    /// The data is not an image AppKit can read.
++    InvalidImage,
++}
++
++impl fmt::Display for AppIconError {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        f.write_str(match self {
++            Self::NotMainThread => "the app icon can only be set on the main thread",
++            Self::InvalidImage => "the app icon is not an image AppKit can read",
++        })
++    }
++}
++
++impl std::error::Error for AppIconError {}
++
++/// Whether the app runs from an app bundle, which gives it its icon. A binary run directly, as
++/// with `cargo run`, has no bundle identifier.
++pub fn runs_in_app_bundle() -> bool {
++    NSBundle::mainBundle().bundleIdentifier().is_some()
++}
++
++/// Sets the icon the Dock and the app switcher show for the running app, from image data in a
++/// format AppKit reads, such as PNG. While the app runs, it replaces the bundle's icon. Call it on
++/// the main thread, once the app has finished launching.
++///
++/// On error the icon stays as it was.
++pub fn set_app_icon(image: &[u8]) -> Result<(), AppIconError> {
++    let mtm = MainThreadMarker::new().ok_or(AppIconError::NotMainThread)?;
++    let data = NSData::with_bytes(image);
++    let image = NSImage::initWithData(NSImage::alloc(), &data)
++        .filter(|image| image.isValid())
++        .ok_or(AppIconError::InvalidImage)?;
++    // SAFETY: `applicationIconImage` takes any image (and `nil`, which restores the bundle's
++    // icon); `image` is a valid, retained `NSImage`, and this runs on the main thread.
++    unsafe {
++        NSApplication::sharedApplication(mtm).setApplicationIconImage(Some(&image));
++    }
++    Ok(())
++}
 diff --git a/src/gpui_macos.rs b/src/gpui_macos.rs
-index d189494..4beb843 100644
+index d189494..9ea571a 100644
 --- a/src/gpui_macos.rs
 +++ b/src/gpui_macos.rs
-@@ -11,6 +11,7 @@ mod keyboard;
+@@ -4,6 +4,7 @@
+ //! macOS screens have a y axis that goes up from the bottom of the screen and
+ //! an origin at the bottom left of the main display.
+ 
++mod app_icon;
+ mod display;
+ mod display_link;
+ mod events;
+@@ -11,6 +12,7 @@ mod keyboard;
  mod pasteboard;
  mod quick_look;
  mod system_notifications;
@@ -10,9 +79,11 @@ index d189494..4beb843 100644
  
  #[cfg(feature = "screen-capture")]
  mod screen_capture;
-@@ -44,6 +45,7 @@ pub(crate) use platform::*;
+@@ -43,7 +45,9 @@ pub(crate) use keyboard::*;
+ pub(crate) use platform::*;
  pub(crate) use window::*;
  
++pub use app_icon::{AppIconError, runs_in_app_bundle, set_app_icon};
  pub use platform::MacPlatform;
 +pub use termination::{TerminateReply, on_should_terminate, reply_to_should_terminate};
  
@@ -55,7 +126,7 @@ index 218b296..da94867 100644
          unsafe {
              DispatchQueue::main().exec_async_f(ptr::null_mut(), quit);
          }
-diff --git a/b/src/termination.rs b/src/termination.rs
+diff --git a/src/termination.rs b/src/termination.rs
 new file mode 100644
 index 0000000..1c4352e
 --- /dev/null

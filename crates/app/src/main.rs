@@ -41,6 +41,10 @@ fn main() {
             // A quit from the Dock, a logout or a shutdown asks first, like the Quit command.
             #[cfg(target_os = "macos")]
             sextant_ui::system_quit::answer_macos_quits(cx);
+            // Run without an app bundle (`cargo run`), the Dock shows Sextant's icon, not the
+            // generic one of an executable.
+            #[cfg(target_os = "macos")]
+            sextant_ui::app_icon::show_in_macos_dock();
             match sextant_ui::connections::default_path() {
                 Some(path) => sextant_ui::connections::load_with_os_keychain(path, cx).detach(),
                 None => tracing::warn!("no home directory: connections can't be saved"),
