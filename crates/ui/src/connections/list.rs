@@ -19,8 +19,8 @@ use gpui_kit::component::{
 };
 use gpui_kit::{
     App, AppContext as _, Bounds, Context, DragMoveEvent, ElementId, Entity, FocusHandle,
-    Focusable, KeystrokeEvent, Pixels, Role, SharedString, Subscription, Task, TestSupportExt as _,
-    WeakEntity, Window, div, prelude::*,
+    Focusable, KeystrokeEvent, Pixels, Point, Role, SharedString, Subscription, Task,
+    TestSupportExt as _, WeakEntity, Window, div, prelude::*,
 };
 use sextant_core::connection::ProfileId;
 use sextant_core::folder::FolderPath;
@@ -45,40 +45,74 @@ pub(crate) const ROWS: &str = "connection-list-rows";
 /// connection.
 pub(crate) const DROP_TOP_LEVEL: &str = "connection-list-drop-top-level";
 
-/// A connection being dragged in the list: what the drag carries, and the preview that follows
-/// the pointer.
+/// How far the drag preview sits from the pointer: a little to its right, and a whole row below
+/// it, so that it never covers the row or folder under the pointer, which would receive the drop.
+pub(crate) const PREVIEW_GAP: Point<Pixels> = Point {
+    x: scale::SPACE_SM,
+    y: scale::SIZE_ROW,
+};
+
+/// A connection being dragged in the list: what the drag carries.
 #[derive(Clone)]
 pub struct DraggedConnection {
     id: ProfileId,
     name: SharedString,
 }
 
-impl Render for DraggedConnection {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let tokens = *cx.tokens();
-        div()
-            .id("connection-drag-preview")
-            .test_support()
-            .px(scale::SPACE_SM)
-            .py(scale::SPACE_XS)
-            .rounded(scale::RADIUS_MD)
-            .border(scale::SIZE_BORDER)
-            .border_color(tokens.border_strong)
-            .bg(tokens.surface_popover)
-            .text_color(tokens.text_primary)
-            .text_sm()
-            .child(self.name.clone())
+/// The preview that follows the pointer while a connection is dragged: its name, at
+/// [`PREVIEW_GAP`] from the pointer.
+pub struct DragPreview {
+    name: SharedString,
+    /// Where the pointer was inside the dragged row when the drag started. gpui draws the
+    /// preview that much up and to the left of the pointer, as if it were the row itself.
+    grab: Point<Pixels>,
+}
+
+impl DragPreview {
+    /// Where the preview's box goes, relative to where gpui places the preview: undoes the
+    /// shift by the grab position, then steps away from the pointer by [`PREVIEW_GAP`].
+    fn offset(&self) -> Point<Pixels> {
+        self.grab + PREVIEW_GAP
     }
 }
 
-/// Starts the drag of `dragged` in `list`: returns the preview, and ends the drag in the model
-/// once gpui lets go of the preview, whether it was dropped, let go elsewhere or cancelled.
+impl Render for DragPreview {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let tokens = *cx.tokens();
+        let offset = self.offset();
+        div().child(
+            div()
+                .id("connection-drag-preview")
+                .test_support()
+                .relative()
+                .left(offset.x)
+                .top(offset.y)
+                .px(scale::SPACE_SM)
+                .py(scale::SPACE_XS)
+                .rounded(scale::RADIUS_MD)
+                .border(scale::SIZE_BORDER)
+                .border_color(tokens.border_strong)
+                .bg(tokens.surface_popover)
+                .text_color(tokens.text_primary)
+                .text_sm()
+                .child(self.name.clone()),
+        )
+    }
+}
+
+/// Starts the drag of `dragged` in `list`, grabbed at `grab` inside its row: returns the
+/// preview, and ends the drag in the model once gpui lets go of the preview, whether it was
+/// dropped, let go elsewhere or cancelled.
 fn start_drag(
     dragged: &DraggedConnection,
+    grab: Point<Pixels>,
     list: &WeakEntity<ListState<ConnectionRows>>,
     cx: &mut App,
-) -> Entity<DraggedConnection> {
-    let preview = cx.new(|_| dragged.clone());
+) -> Entity<DragPreview> {
+    let preview = cx.new(|_| DragPreview {
+        name: dragged.name.clone(),
+        grab,
+    });
     list.update(cx, |list, cx| {
         list.delegate_mut().tree.start_drag(dragged.id.clone());
         cx.notify();
@@ -120,7 +154,7 @@ impl ConnectionRows {
         &mut self,
         index: usize,
         bounds: Bounds<Pixels>,
-        position: gpui_kit::Point<Pixels>,
+        position: Point<Pixels>,
     ) -> bool {
         let last = index + 1 == self.tree.entries().len();
         let place = if bounds.contains(&position) {
@@ -338,8 +372,8 @@ impl ListDelegate for ConnectionRows {
                         name: row.profile.name.clone().into(),
                     };
                     let list = cx.entity().downgrade();
-                    item.on_drag(dragged, move |dragged, _, _, cx| {
-                        start_drag(dragged, &list, cx)
+                    item.on_drag(dragged, move |dragged, grab, _, cx| {
+                        start_drag(dragged, grab, &list, cx)
                     })
                 } else {
                     item
