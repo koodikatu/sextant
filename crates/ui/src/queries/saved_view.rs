@@ -9,12 +9,15 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::command::{Command, CommandItem, CommandState};
 use gpui_kit::component::{IndexPath, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
-    App, AppContext as _, Context, Entity, FocusHandle, Focusable, IntoElement, Render, Role,
-    SharedString, Subscription, TestSupportExt as _, WeakEntity, Window, div, prelude::*, relative,
+    AnyElement, App, AppContext as _, Context, Entity, FocusHandle, Focusable, IntoElement, Render,
+    Role, SharedString, Subscription, TestSupportExt as _, WeakEntity, Window, div, prelude::*,
+    relative,
 };
 use sextant_store::queries::SavedQuery;
 
-use super::details::{PREVIEW_CHARS, connection_name, fact, list_row, sql_block, time_text};
+use super::details::{
+    PREVIEW_CHARS, connection_name, fact, list_row, render_list, sql_block, time_text,
+};
 use super::{
     DeleteQuery, Destination, EditSavedQuery, LIST_KEY_CONTEXT, OpenQueryInNewEditor, SavedMatch,
     library, place_query, preview, rank_saved, save_dialog,
@@ -33,8 +36,13 @@ pub struct SavedQueriesView {
     saved: Vec<SavedQuery>,
     /// The ones that match the query, best first.
     rows: Vec<SavedMatch>,
-    /// The row selected in the list.
+    /// The row selected in the list: the query the actions use, and the row the list
+    /// highlights.
     selected: Option<usize>,
+    /// Whether the rows were replaced since the list's highlight was last set to
+    /// [`Self::selected`]. The list keeps its highlight on a row number, so it can point at
+    /// another query until then.
+    highlight_outdated: bool,
     _library: Subscription,
 }
 
@@ -55,6 +63,7 @@ impl SavedQueriesView {
             saved: Vec::new(),
             rows: Vec::new(),
             selected: None,
+            highlight_outdated: false,
             _library: observation,
         };
         this.refresh(cx);
@@ -92,12 +101,18 @@ impl SavedQueriesView {
         }
     }
 
-    /// Searches the saved queries for `query`.
+    /// Searches the saved queries for `query`. A changed search selects its best match, the row
+    /// the list highlights when its search changes.
     pub fn set_query(&mut self, query: &str, cx: &mut Context<Self>) {
-        query.clone_into(&mut self.query);
-        self.refresh(cx);
+        if self.query != query {
+            query.clone_into(&mut self.query);
+            self.selected = None;
+            self.refresh(cx);
+        }
     }
 
+    /// Lists the library's saved queries that match the search again. The selection stays on
+    /// its query while that is still listed, else moves to the first row.
     fn refresh(&mut self, cx: &mut Context<Self>) {
         let selected = self.selected_query().map(|query| query.id);
         self.saved = library(cx).read(cx).saved_queries().to_vec();
@@ -109,6 +124,7 @@ impl SavedQueriesView {
                     .position(|row| self.saved[row.index].id == id)
             })
             .or((!self.rows.is_empty()).then_some(0));
+        self.highlight_outdated = true;
         cx.notify();
     }
 
@@ -159,7 +175,7 @@ impl SavedQueriesView {
         }
     }
 
-    fn render_list(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn render_list(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let items: Vec<CommandItem> = self
             .rows
             .iter()
@@ -191,7 +207,7 @@ impl SavedQueriesView {
         let on_query = cx.entity().downgrade();
         let on_select = on_query.clone();
         let on_confirm = on_query.clone();
-        Command::new(&self.list)
+        let list = Command::new(&self.list)
             .bordered(false)
             .filterable(false)
             .size_full()
@@ -230,7 +246,15 @@ impl SavedQueriesView {
                         this.place_selected(Destination::NewEditor, window, cx);
                     })
                     .ok();
-            })
+            });
+        render_list(
+            list,
+            &self.list,
+            self.selected,
+            &mut self.highlight_outdated,
+            window,
+            cx,
+        )
     }
 
     fn render_details(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -331,7 +355,7 @@ impl TabItem for SavedQueriesView {
 }
 
 impl Render for SavedQueriesView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = *cx.tokens();
         v_flex()
             .id("saved-queries")
@@ -360,7 +384,7 @@ impl Render for SavedQueriesView {
                             .border(scale::SIZE_BORDER)
                             .border_color(tokens.border_subtle)
                             .rounded(scale::RADIUS_MD)
-                            .child(self.render_list(cx)),
+                            .child(self.render_list(window, cx)),
                     )
                     .child(self.render_details(cx)),
             )
