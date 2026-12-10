@@ -36,8 +36,12 @@ pub struct Tokens {
     pub border_subtle: Color,
     /// Outline of inputs: at least 3:1 on every surface.
     pub border_strong: Color,
-    /// Keyboard focus: the outline of the focused pane and the ring around a focused control.
+    /// Keyboard focus: the ring around a focused control or cell.
     pub border_focus: Color,
+    /// The outline of the pane that holds keyboard focus: the focus hue toned down towards the
+    /// pane surface, drawn at the normal outline width. Calmer than `border_focus`, and still at
+    /// least 3:1 on every surface.
+    pub border_focus_pane: Color,
 
     /// Translucent overlay on a row or control under the pointer.
     pub state_hover: Color,
@@ -136,6 +140,8 @@ struct Recipe {
     muted: f32,
     faint: f32,
     border_strong: f32,
+    /// How far the focused pane's outline is toned down from the focus hue towards the background.
+    focus_pane: f32,
     /// Opacities of the tints.
     accent_soft: u8,
     selection: u8,
@@ -159,6 +165,7 @@ const DARK: Recipe = Recipe {
     muted: 0.85,
     faint: 0.56,
     border_strong: 0.45,
+    focus_pane: 0.30,
     accent_soft: 0x21,
     selection: 0x4c,
     status_soft: 0x1a,
@@ -181,6 +188,7 @@ const LIGHT: Recipe = Recipe {
     muted: 0.85,
     faint: 0.72,
     border_strong: 0.56,
+    focus_pane: 0.20,
     accent_soft: 0x1a,
     selection: 0x38,
     status_soft: 0x17,
@@ -218,6 +226,7 @@ impl Tokens {
             border_subtle: recipe.overlay.with_alpha(recipe.border),
             border_strong: background.mix(foreground, recipe.border_strong),
             border_focus: hues.blue,
+            border_focus_pane: hues.blue.mix(background, recipe.focus_pane),
 
             state_hover: recipe.overlay.with_alpha(recipe.hover),
             state_selected: recipe.overlay.with_alpha(recipe.selected),
@@ -340,6 +349,7 @@ mod tests {
                 tokens.text_faint,
                 tokens.border_subtle,
                 tokens.border_strong,
+                tokens.border_focus_pane,
                 tokens.state_hover,
                 tokens.state_selected,
                 tokens.state_selection,
@@ -363,6 +373,7 @@ mod tests {
                 "#8b8e94ff",
                 "#ffffff18",
                 "#73777dff",
+                "#5b81b5ff",
                 "#ffffff0e",
                 "#ffffff17",
                 "#7aaef54c",
@@ -385,6 +396,7 @@ mod tests {
                 "#5c5e63ff",
                 "#00000017",
                 "#808286ff",
+                "#4a79cdff",
                 "#0000000c",
                 "#00000012",
                 "#1d57c038",
@@ -568,7 +580,42 @@ mod tests {
                     surface,
                     NON_TEXT,
                 );
+                assert_contrast(
+                    theme,
+                    "border_focus_pane",
+                    tokens.border_focus_pane,
+                    surface,
+                    NON_TEXT,
+                );
             }
+        }
+    }
+
+    #[test]
+    fn the_focused_pane_outline_is_calmer_than_the_focus_ring() {
+        for (theme, palette) in THEMES {
+            let tokens = Tokens::derive(&palette);
+            for surface in tokens.surfaces() {
+                let pane = tokens.border_focus_pane.contrast(surface);
+                let ring = tokens.border_focus.contrast(surface);
+                assert!(
+                    pane < ring,
+                    "{theme}: the pane outline ({pane:.2}:1) must stand out less than the focus \
+                     ring ({ring:.2}:1) on {}",
+                    surface.to_hex(),
+                );
+            }
+            // Still the focus hue, so it reads as focus and not as a plain outline.
+            assert!(
+                difference(
+                    linear(tokens.border_focus_pane),
+                    linear(tokens.border_focus)
+                ) < difference(
+                    linear(tokens.border_focus_pane),
+                    linear(tokens.border_strong)
+                ),
+                "{theme}: the pane outline must stay closer to the focus hue than to a plain border",
+            );
         }
     }
 

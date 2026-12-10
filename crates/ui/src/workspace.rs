@@ -2188,6 +2188,10 @@ fn pane(id: &'static str, focus_handle: &FocusHandle, cx: &App) -> ObservedEleme
 
 /// The focus outline, drawn over the edge of the pane that contains focus. It is the pane's
 /// last child, so the pane's content never paints over it.
+///
+/// It is a quiet hint, not an alert: it lies exactly on the pane's own outline, at the same
+/// width, and only changes its color to the softer pane focus color. Controls inside the pane
+/// keep the stronger `border_focus` ring.
 fn focus_ring(focused: bool, cx: &App) -> Option<impl IntoElement> {
     let tokens = *cx.tokens();
     focused.then(|| {
@@ -2200,8 +2204,8 @@ fn focus_ring(focused: bool, cx: &App) -> Option<impl IntoElement> {
             .right(-scale::SIZE_BORDER)
             .bottom(-scale::SIZE_BORDER)
             .rounded(scale::RADIUS_LG)
-            .border(scale::SIZE_FOCUS_RING)
-            .border_color(tokens.border_focus)
+            .border(scale::SIZE_BORDER)
+            .border_color(tokens.border_focus_pane)
     })
 }
 
@@ -2397,16 +2401,14 @@ mod tests {
             })
         }
 
-        /// The number of focus outlines drawn, and whether the one drawn is inside `area`.
+        /// The number of focus outlines drawn, and whether the one drawn lies exactly on the
+        /// outline of `area`: it covers the pane's own edge and doesn't grow past it.
         fn focus_ring_in(&self, cx: &mut TestAppContext, area: &'static str) -> (usize, bool) {
             cx.update_window(self.window, |_, window, _| {
                 let rings = window.find_all("workspace-focus-ring");
                 let pane = window.find(area).bounds();
-                let inside = rings.first().is_some_and(|ring| {
-                    let ring = ring.bounds();
-                    pane.contains(&ring.center())
-                });
-                (rings.len(), inside)
+                let on_outline = rings.first().is_some_and(|ring| ring.bounds() == pane);
+                (rings.len(), on_outline)
             })
             .unwrap()
         }
