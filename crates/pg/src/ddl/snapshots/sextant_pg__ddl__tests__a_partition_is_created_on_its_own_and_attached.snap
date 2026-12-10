@@ -1,0 +1,30 @@
+---
+source: crates/pg/src/ddl/tests.rs
+expression: "render(&events_2025(), &keywords())"
+---
+CREATE TABLE shop.events_2025 (
+    id bigint CONSTRAINT events_id_not_null NOT NULL,
+    at date NOT NULL,
+    kind text DEFAULT NULL,
+    CONSTRAINT events_2025_kind_check CHECK ((kind <> 'old'::text)),
+    CONSTRAINT events_id_check CHECK ((id > 0))
+);
+
+COMMENT ON TABLE shop.events_2025 IS 'Last year';
+
+COMMENT ON COLUMN shop.events_2025.kind IS 'What happened';
+
+COMMENT ON CONSTRAINT events_2025_kind_check ON shop.events_2025 IS 'Not old';
+
+ALTER TABLE ONLY shop.events ATTACH PARTITION shop.events_2025 FOR VALUES FROM ('2025-01-01') TO ('2026-01-01');
+
+ALTER TABLE ONLY shop.events_2025
+    ADD CONSTRAINT events_2025_pkey PRIMARY KEY (id, at);
+
+CREATE INDEX events_2025_at_idx ON shop.events_2025 USING btree (at);
+
+CREATE INDEX events_2025_by_kind ON shop.events_2025 USING btree (kind);
+
+ALTER INDEX shop.events_kind_idx ATTACH PARTITION shop.events_2025_by_kind;
+
+ALTER INDEX shop.events_pkey ATTACH PARTITION shop.events_2025_pkey;

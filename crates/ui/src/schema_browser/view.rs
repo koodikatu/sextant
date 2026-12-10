@@ -27,7 +27,7 @@ use sextant_core::schema::{
     ConstraintKind, DataType, FunctionKind, SchemaObject, SchemaObjectKind, TableKind, TypeKind,
 };
 use sextant_pg::QueryError;
-use sextant_pg::ddl::{Ddl, Keywords, Unsupported};
+use sextant_pg::ddl::{Ddl, Keywords};
 
 use super::details::{self, Details, DetailsState};
 use super::tree::{NodeId, RowKey, SchemaTree};
@@ -1138,8 +1138,8 @@ impl SchemaBrowser {
                     }))
                     .into_any_element(),
             ),
-            Some(Ddl::Unsupported(reason)) => {
-                Some(muted(unsupported_ddl(*reason, cx), &tokens).into_any_element())
+            Some(Ddl::Unsupported(_)) => {
+                Some(muted(t!(cx, "schema-ddl-not-for-kind"), &tokens).into_any_element())
             }
             None if matches!(
                 details.object,
@@ -1225,17 +1225,6 @@ fn object_summary(object: &SchemaObject, cx: &App) -> Option<Vec<gpui_kit::AnyEl
         SchemaObject::View(_) | SchemaObject::MaterializedView(_) => return None,
     };
     Some(lines)
-}
-
-fn unsupported_ddl(reason: Unsupported, cx: &App) -> SharedString {
-    match reason {
-        Unsupported::PartitionedTable => t!(cx, "schema-ddl-unsupported-partitioned"),
-        Unsupported::Partition => t!(cx, "schema-ddl-unsupported-partition"),
-        Unsupported::ForeignTable => t!(cx, "schema-ddl-unsupported-foreign"),
-        Unsupported::InheritingTable => t!(cx, "schema-ddl-unsupported-inheriting"),
-        Unsupported::TypedTable => t!(cx, "schema-ddl-unsupported-typed"),
-        _ => t!(cx, "schema-ddl-not-for-kind"),
-    }
 }
 
 fn muted(text: SharedString, tokens: &crate::theme::Tokens) -> gpui_kit::Div {
