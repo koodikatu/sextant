@@ -11,7 +11,7 @@ pub const SPACE_XS: Pixels = px(4.);
 pub const SPACE_SM: Pixels = px(8.);
 /// Horizontal padding of pane headers, grid cells and buttons.
 pub const SPACE_MD: Pixels = px(12.);
-/// Padding of dialogs and popovers.
+/// Padding of dialogs and popovers; how far notifications sit from the window's edges.
 pub const SPACE_LG: Pixels = px(16.);
 /// Between groups in a form or settings page.
 pub const SPACE_XL: Pixels = px(24.);

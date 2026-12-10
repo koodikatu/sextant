@@ -16,10 +16,11 @@ mod tokens;
 
 use std::rc::Rc;
 
+use gpui_kit::base::Edges;
 use gpui_kit::component::highlighter::HighlightThemeStyle;
 use gpui_kit::component::{ActiveTheme as _, Theme, ThemeConfig, ThemeMode};
 use gpui_kit::{
-    App, Global, Hsla, Rgba, SharedString, Subscription, Window, WindowAppearance, actions,
+    App, Global, Hsla, Pixels, Rgba, SharedString, Subscription, Window, WindowAppearance, actions,
 };
 pub use sextant_core::theme::ThemePreference;
 
@@ -99,6 +100,7 @@ pub(crate) fn init(cx: &mut App) {
     let theme = Theme::global_mut(cx);
     theme.dark_theme = Rc::new(config("Sextant Night", &night, fonts.clone()));
     theme.light_theme = Rc::new(config("Sextant Day", &day, fonts));
+    theme.notification.margins = notification_margins();
 
     let system = appearance_of(cx.window_appearance());
     set_choice(
@@ -214,6 +216,16 @@ fn appearance_of(appearance: WindowAppearance) -> Appearance {
         WindowAppearance::Dark | WindowAppearance::VibrantDark => Appearance::Dark,
         WindowAppearance::Light | WindowAppearance::VibrantLight => Appearance::Light,
     }
+}
+
+/// How far notifications sit from the window's edges: the same on every side, so a notification in
+/// the top right corner is as far from the top as from the right.
+///
+/// gpui-kit's default adds the height of its own title bar to the top margin, to keep
+/// notifications clear of it. Sextant doesn't draw that title bar: its windows have the system's,
+/// which sits outside the window's content.
+fn notification_margins() -> Edges<Pixels> {
+    Edges::all(scale::SPACE_LG)
 }
 
 /// Expresses the tokens as a gpui-kit theme, so its components use the same colors. `fonts` names
@@ -365,6 +377,64 @@ mod tests {
             assert_eq!(*cx.tokens(), Tokens::derive(&Palette::DAY));
             assert_eq!(cx.theme().theme_name().as_ref(), "Sextant Day");
         });
+    }
+
+    #[gpui_kit::test]
+    fn notifications_sit_as_far_from_the_top_as_from_the_right(cx: &mut TestAppContext) {
+        start(cx);
+        for mode in [ThemeMode::Dark, ThemeMode::Light, ThemeMode::Dark] {
+            cx.update(|cx| {
+                Theme::change(mode, None, cx);
+                let margins = cx.theme().notification.margins.clone();
+                assert_eq!(margins, Edges::all(scale::SPACE_LG), "{mode:?}");
+                assert_eq!(margins.top, margins.right, "{mode:?}");
+            });
+        }
+    }
+
+    #[gpui_kit::test]
+    async fn a_notification_sits_in_the_top_right_corner(cx: &mut TestAppContext) {
+        use gpui_kit::component::WindowExt as _;
+        use gpui_kit::component::notification::Notification;
+        use gpui_kit::test::TestQueryExt as _;
+
+        cx.update(crate::init);
+        let (window, _) = cx.update(crate::open_main_window).await.unwrap();
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.push_notification(Notification::new().title("A notification"), cx);
+        })
+        .unwrap();
+        // Let the notification finish sliding in.
+        for _ in 0..10 {
+            cx.executor()
+                .advance_clock(std::time::Duration::from_millis(100));
+            cx.run_until_parked();
+            cx.update_window(window, |_, window, cx| window.render_frame(cx))
+                .unwrap();
+        }
+        cx.update_window(window, |_, window, _| {
+            let viewport = window.viewport_size();
+            let toast = window
+                .elements()
+                .into_iter()
+                .find(|element| {
+                    let path = element.path();
+                    path.iter()
+                        .any(|id| format!("{id:?}").contains("notification-list"))
+                        && path
+                            .last()
+                            .is_some_and(|id| format!("{id:?}") == "Name(\"notification\")")
+                })
+                .expect("the notification is shown");
+            let bounds = toast.bounds();
+            assert!(toast.visible(), "{bounds:?}");
+            let top = bounds.top();
+            let right = viewport.width - bounds.right();
+            assert_eq!(top, right, "{bounds:?} in {viewport:?}");
+            assert_eq!(top, scale::SPACE_LG, "{bounds:?} in {viewport:?}");
+        })
+        .unwrap();
     }
 
     #[gpui_kit::test]

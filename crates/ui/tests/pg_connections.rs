@@ -10,6 +10,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
@@ -685,7 +686,9 @@ async fn editing_an_open_connection_offers_to_reconnect_with_the_new_settings(
     });
 
     // The notification's action reconnects with the saved settings, at once: no transaction
-    // is open.
+    // is open. The notification slides in from above the window first.
+    cx.executor().advance_clock(Duration::from_secs(1));
+    app.render(cx);
     app.click(cx, "connection-outdated-reconnect");
     assert!(app.warning(cx).is_none(), "nothing to warn about");
     let after = wait_for_reconnect(cx, &id, before.user().process_id()).await;
