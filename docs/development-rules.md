@@ -65,7 +65,8 @@ Cargo workspace, Rust edition 2024. The toolchain is pinned in `rust-toolchain.t
 | `crates/core` | Domain types: connections, schema model, values, query results. No I/O, no UI. | – |
 | `crates/pg` | PostgreSQL connections, introspection, query execution, cancellation (`tokio-postgres`) | `core` |
 | `crates/store` | Connection profiles, settings and query history on disk. Secrets go in the OS keychain. | `core` |
-| `crates/ui` | gpui views, components, theme, keymap | `core`, `pg`, `store` |
+| `crates/mcp` | The MCP bridge for AI assistants and its private local socket (ADR 0024). No UI. | `core` |
+| `crates/ui` | gpui views, components, theme, keymap | `core`, `pg`, `store`, `mcp` |
 | `crates/app` | Binary: bootstrap and wiring only | all |
 | `xtask` | Dev tooling (`cargo xtask ci`, packaging) | – |
 
@@ -157,6 +158,10 @@ add nothing that `cargo deny` rejects.
   encrypted.
 - By default, logs contain no query text, no result values and no credentials.
 - **No telemetry.** Nothing is sent over the network except to the user's own database servers.
+- **No listening network ports.** The app never listens on a TCP or UDP port, not even on
+  localhost. Local IPC with the user's own processes is allowed through a Unix domain socket in a
+  directory only the user can open, and only while the user has turned the feature on (for AI
+  assistants over MCP, ADR 0024).
 - The app never runs SQL the user didn't initiate, except read-only catalog introspection on the
   separate metadata connection.
 - Vulnerabilities are reported privately, as described in `SECURITY.md`, and are never discussed

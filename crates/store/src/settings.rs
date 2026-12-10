@@ -105,11 +105,13 @@ pub enum SettingKey {
     SidebarWidth,
     /// [`Settings::results_height`].
     ResultsHeight,
+    /// [`Settings::assistant_access`].
+    AssistantAccess,
 }
 
 impl SettingKey {
     /// Every setting, in the order of the file and the interface.
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::Theme,
         Self::EditorFontSize,
         Self::FetchSize,
@@ -119,6 +121,7 @@ impl SettingKey {
         Self::HistoryMaxAgeDays,
         Self::SidebarWidth,
         Self::ResultsHeight,
+        Self::AssistantAccess,
     ];
 
     /// The table the setting is in, in the file.
@@ -130,6 +133,7 @@ impl SettingKey {
             Self::ConfirmDestructiveStatements => "safety",
             Self::HistoryMaxEntries | Self::HistoryMaxAgeDays => "history",
             Self::SidebarWidth | Self::ResultsHeight => "layout",
+            Self::AssistantAccess => "assistants",
         }
     }
 
@@ -145,6 +149,7 @@ impl SettingKey {
             Self::HistoryMaxAgeDays => "max_age_days",
             Self::SidebarWidth => "sidebar_width",
             Self::ResultsHeight => "results_height",
+            Self::AssistantAccess => "access",
         }
     }
 
@@ -160,7 +165,7 @@ impl SettingKey {
             Self::EditorFontSize => SettingKind::Number(EDITOR_FONT_SIZE_RANGE),
             Self::FetchSize => SettingKind::Number(FETCH_SIZE_RANGE),
             Self::FetchLimit => SettingKind::Number(FETCH_LIMIT_RANGE),
-            Self::ConfirmDestructiveStatements => SettingKind::Switch,
+            Self::ConfirmDestructiveStatements | Self::AssistantAccess => SettingKind::Switch,
             Self::HistoryMaxEntries => SettingKind::Number(HISTORY_MAX_ENTRIES_RANGE),
             Self::HistoryMaxAgeDays => SettingKind::Number(HISTORY_MAX_AGE_DAYS_RANGE),
             Self::SidebarWidth | Self::ResultsHeight => SettingKind::Number(PANEL_SIZE_RANGE),
@@ -233,6 +238,9 @@ pub struct Settings {
     pub sidebar_width: u32,
     /// The height of the results panel, in pixels, as the user last left it.
     pub results_height: u32,
+    /// Whether AI assistants may create, change and delete their scripts over MCP (ADR 0024).
+    /// Off by default: while it is off, the app opens no socket.
+    pub assistant_access: bool,
 }
 
 impl Default for Settings {
@@ -247,6 +255,7 @@ impl Default for Settings {
             history_max_age_days: DEFAULT_HISTORY_MAX_AGE_DAYS,
             sidebar_width: DEFAULT_SIDEBAR_WIDTH,
             results_height: DEFAULT_RESULTS_HEIGHT,
+            assistant_access: false,
         }
     }
 }
@@ -266,6 +275,7 @@ impl Settings {
             SettingKey::HistoryMaxAgeDays => SettingValue::Number(self.history_max_age_days),
             SettingKey::SidebarWidth => SettingValue::Number(self.sidebar_width),
             SettingKey::ResultsHeight => SettingValue::Number(self.results_height),
+            SettingKey::AssistantAccess => SettingValue::Switch(self.assistant_access),
         }
     }
 
@@ -277,6 +287,9 @@ impl Settings {
             (SettingKey::Theme, SettingValue::Theme(choice)) => self.theme = choice,
             (SettingKey::ConfirmDestructiveStatements, SettingValue::Switch(on)) => {
                 self.confirm_destructive_statements = on;
+            }
+            (SettingKey::AssistantAccess, SettingValue::Switch(on)) => {
+                self.assistant_access = on;
             }
             (_, SettingValue::Number(number)) => {
                 let SettingKind::Number(range) = key.kind() else {
@@ -293,7 +306,9 @@ impl Settings {
                     SettingKey::HistoryMaxAgeDays => self.history_max_age_days = number,
                     SettingKey::SidebarWidth => self.sidebar_width = number,
                     SettingKey::ResultsHeight => self.results_height = number,
-                    SettingKey::Theme | SettingKey::ConfirmDestructiveStatements => {
+                    SettingKey::Theme
+                    | SettingKey::ConfirmDestructiveStatements
+                    | SettingKey::AssistantAccess => {
                         return Err(invalid);
                     }
                 }

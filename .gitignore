@@ -8,3 +8,6 @@ lcov.info
 .vscode/
 # Personal Claude Code settings (and the temp files written while saving them).
 .claude/settings.local.json*
+# insta's snapshots waiting for review.
+*.pending-snap
+*.snap.new

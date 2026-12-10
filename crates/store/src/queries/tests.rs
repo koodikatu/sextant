@@ -424,10 +424,246 @@ fn a_database_of_a_newer_version_is_left_alone() {
 }
 
 #[test]
-fn the_current_schema_is_version_one() {
+fn the_current_schema_is_version_two() {
     let store = QueryStore::open_in_memory().unwrap();
-    assert_eq!(SCHEMA_VERSION, 1);
-    assert_eq!(store.schema_version().unwrap(), 1);
+    assert_eq!(SCHEMA_VERSION, 2);
+    assert_eq!(store.schema_version().unwrap(), 2);
+}
+
+#[test]
+fn a_version_one_database_keeps_its_saved_queries_as_the_users_own() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(DATABASE_FILE);
+    {
+        let mut old =
+            QueryStore::setup(Connection::open(&path).unwrap(), &MIGRATIONS[..1]).unwrap();
+        old.connection
+            .execute(
+                "INSERT INTO saved_query (name, sql, connection, created_at, updated_at)
+                 VALUES ('Old', 'SELECT 1', NULL, 0, 0)",
+                [],
+            )
+            .unwrap();
+        old.record(&entry("shop", "SELECT 2", 1, Status::Succeeded))
+            .unwrap();
+    }
+    let mut store = QueryStore::open(&path).unwrap();
+    assert_eq!(store.schema_version().unwrap(), 2);
+    let saved = store.saved_queries().unwrap();
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].name, "Old");
+    assert_eq!(saved[0].revision, 1);
+    assert_eq!(saved[0].created_by, None);
+    assert!(!saved[0].is_assistant_script());
+    assert_eq!(store.history_len().unwrap(), 1);
+    // The user's own query is invisible to assistants, and can't be changed or deleted by one.
+    assert!(store.assistant_scripts().unwrap().is_empty());
+    assert_eq!(store.assistant_script(saved[0].id).unwrap(), None);
+    assert!(matches!(
+        store.update_script(saved[0].id, 1, &sql_change("DROP TABLE x"), "agent"),
+        Err(ScriptError::NotFound)
+    ));
+    assert!(matches!(
+        store.delete_script(saved[0].id, None, at(0)),
+        Err(ScriptError::NotFound)
+    ));
+    assert_eq!(store.saved_queries().unwrap()[0].sql, "SELECT 1");
+}
+
+fn new_script(name: &str, sql: &str) -> NewScript {
+    NewScript {
+        name: name.to_owned(),
+        sql: sql.to_owned(),
+        description: Some(String::from("Replace the date")),
+        connection: Some(ProfileId::new("shop")),
+        client: String::from("Claude Code"),
+    }
+}
+
+fn sql_change(sql: &str) -> ScriptChange {
+    ScriptChange {
+        sql: Some(sql.to_owned()),
+        ..ScriptChange::default()
+    }
+}
+
+#[test]
+fn assistant_scripts_are_created_listed_and_kept_apart_from_the_users_queries() {
+    let mut store = QueryStore::open_in_memory().unwrap();
+    let mine = store
+        .save_query(&NewSavedQuery {
+            name: String::from("Mine"),
+            sql: String::from("SELECT secret FROM vault"),
+            tags: Vec::new(),
+            connection: None,
+        })
+        .unwrap();
+    assert_eq!(mine.revision, 1);
+    let script = store
+        .create_script(&new_script("Overdue orders", "SELECT * FROM orders"))
+        .unwrap();
+    assert_eq!(script.revision, 1);
+    assert_eq!(script.created_by.as_deref(), Some("Claude Code"));
+    assert_eq!(script.changed_by, None);
+    assert_eq!(script.description.as_deref(), Some("Replace the date"));
+    assert_eq!(script.connection, Some(ProfileId::new("shop")));
+    assert!(script.tags.is_empty());
+
+    // The user sees both; assistants only see theirs.
+    let names: Vec<String> = store
+        .saved_queries()
+        .unwrap()
+        .into_iter()
+        .map(|query| query.name)
+        .collect();
+    assert_eq!(names, ["Mine", "Overdue orders"]);
+    assert_eq!(store.assistant_scripts().unwrap(), vec![script.clone()]);
+    assert_eq!(
+        store.assistant_script(script.id).unwrap(),
+        Some(script.clone())
+    );
+    assert_eq!(store.assistant_script(mine.id).unwrap(), None);
+}
+
+#[test]
+fn an_update_based_on_an_old_revision_is_refused_and_changes_nothing() {
+    let mut store = QueryStore::open_in_memory().unwrap();
+    let script = store
+        .create_script(&new_script("Overdue", "SELECT 1"))
+        .unwrap();
+    let updated = store
+        .update_script(script.id, 1, &sql_change("SELECT 2"), "Cursor")
+        .unwrap();
+    assert_eq!(updated.sql, "SELECT 2");
+    assert_eq!(updated.revision, 2);
+    assert_eq!(updated.changed_by.as_deref(), Some("Cursor"));
+    assert_eq!(updated.name, "Overdue", "what isn't changed stays");
+    assert_eq!(updated.description, script.description);
+
+    // The user types into the script.
+    let typed = store
+        .save_script_text(script.id, "SELECT 2 -- mine")
+        .unwrap()
+        .unwrap();
+    assert_eq!(typed.revision, 3);
+    assert_eq!(typed.changed_by, None);
+    // The same text again is no change.
+    assert_eq!(
+        store
+            .save_script_text(script.id, "SELECT 2 -- mine")
+            .unwrap()
+            .unwrap()
+            .revision,
+        3
+    );
+
+    // An assistant's change based on revision 2 doesn't overwrite it.
+    let refused = store.update_script(script.id, 2, &sql_change("SELECT 3"), "Cursor");
+    assert!(
+        matches!(refused, Err(ScriptError::Conflict { current: 3 })),
+        "{refused:?}"
+    );
+    assert_eq!(
+        store.saved_query(script.id).unwrap().unwrap().sql,
+        "SELECT 2 -- mine"
+    );
+
+    // Based on the current revision, it goes through.
+    let renamed = store
+        .update_script(
+            script.id,
+            3,
+            &ScriptChange {
+                name: Some(String::from("Overdue, fixed")),
+                description: Some(String::from("No values to change")),
+                sql: None,
+            },
+            "Cursor",
+        )
+        .unwrap();
+    assert_eq!(renamed.name, "Overdue, fixed");
+    assert_eq!(renamed.sql, "SELECT 2 -- mine");
+    assert_eq!(renamed.revision, 4);
+    assert!(matches!(
+        store.update_script(SavedQueryId(999), 1, &sql_change("x"), "Cursor"),
+        Err(ScriptError::NotFound)
+    ));
+    assert_eq!(
+        store.save_script_text(SavedQueryId(999), "x").unwrap(),
+        None
+    );
+    // Renaming in the app is a change too.
+    assert!(store.update_query(script.id, "Renamed", &[]).unwrap());
+    let after = store.saved_query(script.id).unwrap().unwrap();
+    assert_eq!((after.revision, after.changed_by), (5, None));
+}
+
+#[test]
+fn a_deleted_script_is_hidden_restorable_and_purged_after_a_while() {
+    let mut store = QueryStore::open_in_memory().unwrap();
+    let first = store
+        .create_script(&new_script("First", "SELECT 1"))
+        .unwrap();
+    let second = store
+        .create_script(&new_script("Second", "SELECT 2"))
+        .unwrap();
+
+    // A deletion based on an old revision is refused.
+    store
+        .update_script(first.id, 1, &sql_change("SELECT 10"), "agent")
+        .unwrap();
+    assert!(matches!(
+        store.delete_script(first.id, Some(1), at(0)),
+        Err(ScriptError::Conflict { current: 2 })
+    ));
+
+    let deleted = store.delete_script(first.id, Some(2), at(10)).unwrap();
+    assert_eq!(deleted.sql, "SELECT 10");
+    store.delete_script(second.id, None, at(20)).unwrap();
+    assert!(store.saved_queries().unwrap().is_empty());
+    assert!(store.assistant_scripts().unwrap().is_empty());
+    assert_eq!(store.saved_query(first.id).unwrap(), None);
+    assert!(matches!(
+        store.delete_script(first.id, None, at(30)),
+        Err(ScriptError::NotFound)
+    ));
+    assert!(matches!(
+        store.update_script(first.id, 2, &sql_change("x"), "agent"),
+        Err(ScriptError::NotFound)
+    ));
+    assert_eq!(store.save_script_text(first.id, "x").unwrap(), None);
+
+    // Most recently deleted first.
+    let names: Vec<String> = store
+        .deleted_scripts()
+        .unwrap()
+        .into_iter()
+        .map(|script| script.name)
+        .collect();
+    assert_eq!(names, ["Second", "First"]);
+
+    let restored = store.restore_script(second.id).unwrap().unwrap();
+    assert_eq!(restored.sql, "SELECT 2");
+    assert_eq!(store.restore_script(second.id).unwrap(), None);
+    assert_eq!(store.assistant_scripts().unwrap(), vec![restored]);
+
+    // Deleted long ago: gone for good. Restored ones stay.
+    assert_eq!(store.purge_deleted_scripts(at(15)).unwrap(), 1);
+    assert!(store.deleted_scripts().unwrap().is_empty());
+    assert_eq!(store.restore_script(first.id).unwrap(), None);
+    assert_eq!(store.purge_deleted_scripts(at(1000)).unwrap(), 0);
+    assert_eq!(store.saved_queries().unwrap().len(), 1);
+}
+
+#[test]
+fn script_errors_say_what_happened() {
+    assert_eq!(ScriptError::NotFound.to_string(), "there is no such script");
+    assert_eq!(
+        ScriptError::Conflict { current: 4 }.to_string(),
+        "the script is at revision 4"
+    );
+    let store_error = ScriptError::from(rusqlite::Error::QueryReturnedNoRows);
+    assert!(matches!(store_error, ScriptError::Store(_)));
 }
 
 #[test]

@@ -29,6 +29,14 @@ The first public release. The repository becomes public when v0.1 ships.
 **Platforms:** macOS on Apple Silicon (`.dmg`, unsigned), and Linux x86_64 and aarch64 (`.deb`,
 `.rpm`).
 
+## After v0.1
+
+Planned for the release after v0.1:
+
+- **AI assistants over MCP** (#41): the assistant the user already works with creates, changes
+  and deletes SQL scripts in Sextant through the Model Context Protocol, for the user to review
+  and run. Off by default; Sextant never runs SQL for an assistant (ADR 0024).
+
 ## Later
 
 Not in v0.1, in no particular order: SSH tunnels, signed and notarized macOS builds, data import,

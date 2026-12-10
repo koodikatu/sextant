@@ -1192,6 +1192,9 @@ setting-sidebar-width-keywords = layout panel pane size connections
 setting-results-height = Results panel height
 setting-results-height-description = The height of the results panel, in pixels. Saved when you resize it.
 setting-results-height-keywords = layout panel pane size grid
+setting-assistant-access = AI assistant access
+setting-assistant-access-description = Let AI assistants such as Claude Code create, change and delete their own SQL scripts here, through MCP. They can't run SQL, and never see your own scripts, your data or your passwords. While it is off, nothing can connect.
+setting-assistant-access-keywords = ai assistant mcp claude agent llm copilot model context protocol scripts
 
 # Title of the warning shown when the settings file has problems, and of the same notice at the
 # top of the settings view. Each problem follows on its own line.
@@ -1502,3 +1505,45 @@ save-query-tags = Tags
 save-query-tags-placeholder = Separated by commas or spaces, such as report, finance
 save-query-save = Save
 save-query-cancel = Cancel
+
+## AI assistants: scripts that assistants create over MCP (Model Context Protocol). $client holds
+## the name an assistant gives itself, such as "Claude Code"; $name holds a script's name, written
+## by the assistant. Never translate those values, nor "MCP" and "sextant mcp".
+
+# Commands.
+command-set-up-assistant-access = Set up AI assistant access
+command-turn-off-assistant-access = Turn off AI assistant access
+command-restore-deleted-script = Restore deleted assistant script
+
+# The tab title of a script an assistant created.
+assistant-script-tab = { $name } · { $client }
+# In the status line of a script's editor.
+assistant-script-created-by = Created by { $client }
+assistant-script-changed-by = Changed by { $client }
+# The second line of a script's row in the saved queries.
+assistant-script-note = { $client } · { $text }
+
+# The short notifications when an assistant changes a script.
+assistant-script-created = { $client } created the script "{ $name }".
+assistant-script-changed = { $client } changed the script "{ $name }". Undo brings back the previous text.
+assistant-script-deleted = { $client } deleted the script "{ $name }". "Restore deleted assistant script" brings it back.
+assistant-script-restored = Restored the script "{ $name }".
+assistant-script-none-deleted = No deleted assistant script to restore.
+assistant-access-turned-off = AI assistant access is turned off. Assistants can no longer reach this app.
+# Why access couldn't be turned on.
+assistant-access-no-runtime-dir = This system has no private directory for the connection. On Linux, XDG_RUNTIME_DIR is not set.
+
+# The setup dialog.
+assistant-setup-title = Set up AI assistant access
+assistant-setup-status-on = Access is on. Assistants configured as below can reach this app.
+assistant-setup-status-starting = Turning access on…
+assistant-setup-status-off = Access is off.
+# $reason (String) - what the system reported.
+assistant-setup-status-failed = Access could not be turned on: { $reason }
+assistant-setup-explanation = Add the configuration below to your MCP client. Assistants can then create, change and delete their own SQL scripts here, and list your connections by name. They can't run SQL, and never see your own scripts, your data or your passwords. Scripts open in a background tab for you to review and run.
+assistant-setup-config-label = Configuration for MCP clients that read a JSON file:
+assistant-setup-command-label = Or, for Claude Code, run in a terminal:
+assistant-setup-turn-off-hint = Turn access off at any time with "Turn off AI assistant access" or in the settings.
+assistant-setup-copy-config = Copy configuration
+assistant-setup-copy-command = Copy command
+assistant-setup-close = Close

@@ -48,6 +48,7 @@ pub(crate) use closing::quit_after_asking;
 pub use resize_mode::{RESIZE_MODE_TIMEOUT, ResizeModeKey};
 pub use tabs::TabSet;
 
+use crate::assistants::{RestoreDeletedScript, SetUpAssistantAccess, TurnOffAssistantAccess};
 use crate::commands::{self, CommandSpec};
 use crate::connections::ConnectionTabEvent;
 use crate::connections::{
@@ -843,29 +844,52 @@ impl Workspace {
                 self.tabs.activate(index);
             }
             None => {
-                let title_item = item.clone();
-                let focus_item = item.clone();
-                let dirty_item = item.clone();
-                let save_item = item.downgrade();
-                let observation = cx.observe(&item, |_, _, cx| cx.notify());
-                let connection_item = item.clone();
-                self.tabs.open(OpenTab {
-                    id,
-                    view: item.into(),
-                    title: Box::new(move |cx| title_item.read(cx).tab_title(cx)),
-                    focus_handle: Box::new(move |cx| focus_item.read(cx).focus_handle(cx)),
-                    dirty: Box::new(move |cx| dirty_item.read(cx).is_dirty(cx)),
-                    save: Box::new(move |window, cx| {
-                        save_item
-                            .update(cx, |item, cx| item.save(window, cx))
-                            .unwrap_or_else(|_| Task::ready(false))
-                    }),
-                    _observation: observation,
-                    connection: Box::new(move |cx| connection_item.read(cx).connection(cx)),
-                });
+                let tab = Self::tab_for(item, cx);
+                self.tabs.open(tab);
             }
         }
         self.focus_area(Area::Editor, window, cx);
+    }
+
+    /// Opens `item` in a tab at the end of the tab bar, without activating it and without
+    /// moving focus: for something that arrives while the user works, such as a script from an
+    /// AI assistant. An item that is already open stays where it is.
+    pub fn open_tab_in_background<T: TabItem>(&mut self, item: Entity<T>, cx: &mut Context<Self>) {
+        let id = item.entity_id();
+        if self.tabs.position(|tab| tab.id == id).is_none() {
+            let tab = Self::tab_for(item, cx);
+            self.tabs.open_background(tab);
+            cx.notify();
+        }
+    }
+
+    /// The index of the tab that shows `item`, if it is open.
+    pub fn tab_index<T: TabItem>(&self, item: &Entity<T>) -> Option<usize> {
+        let id = item.entity_id();
+        self.tabs.position(|tab| tab.id == id)
+    }
+
+    fn tab_for<T: TabItem>(item: Entity<T>, cx: &mut Context<Self>) -> OpenTab {
+        let title_item = item.clone();
+        let focus_item = item.clone();
+        let dirty_item = item.clone();
+        let save_item = item.downgrade();
+        let observation = cx.observe(&item, |_, _, cx| cx.notify());
+        let connection_item = item.clone();
+        OpenTab {
+            id: item.entity_id(),
+            view: item.into(),
+            title: Box::new(move |cx| title_item.read(cx).tab_title(cx)),
+            focus_handle: Box::new(move |cx| focus_item.read(cx).focus_handle(cx)),
+            dirty: Box::new(move |cx| dirty_item.read(cx).is_dirty(cx)),
+            save: Box::new(move |window, cx| {
+                save_item
+                    .update(cx, |item, cx| item.save(window, cx))
+                    .unwrap_or_else(|_| Task::ready(false))
+            }),
+            _observation: observation,
+            connection: Box::new(move |cx| connection_item.read(cx).connection(cx)),
+        }
     }
 
     /// Activates the tab at `index` and focuses it.
@@ -1560,6 +1584,15 @@ impl Render for Workspace {
             .on_action(|_: &NewConnection, window, cx| {
                 connections::open_editor(None, window, cx);
             })
+            .on_action(cx.listener(|_, _: &SetUpAssistantAccess, window, cx| {
+                crate::assistants::setup::open(window, cx);
+            }))
+            .on_action(cx.listener(|_, _: &TurnOffAssistantAccess, window, cx| {
+                crate::assistants::turn_off(window, cx);
+            }))
+            .on_action(cx.listener(|_, _: &RestoreDeletedScript, window, cx| {
+                crate::assistants::restore_deleted(window, cx);
+            }))
             .on_action(
                 cx.listener(|this, _: &OpenSettings, window, cx| this.open_settings(window, cx)),
             )

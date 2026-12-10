@@ -16,6 +16,7 @@ sextant-core = { path = "crates/core" }
 sextant-pg = { path = "crates/pg" }
 sextant-store = { path = "crates/store" }
 sextant-ui = { path = "crates/ui" }
+sextant-mcp = { path = "crates/mcp" }
 
 # The UI foundation. Pinned exactly: it pins the matching gpui release and re-exports it, so this
 # is also the gpui pin. Upgrades happen in their own PR (ADR 0005).
@@ -42,6 +43,9 @@ jiff = { version = "1.1", default-features = false, features = ["std"] }
 # `Stream` and `Sink` helpers for the driver's row streams and `COPY` sinks (`sextant-pg`).
 # Already in the tree through tokio-postgres.
 futures-util = { version = "0.3", default-features = false, features = ["sink"] }
+# Serialization of the files Sextant keeps and of the messages AI assistants exchange with it over
+# MCP (`sextant-mcp`, ADR 0024).
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # A one-shot channel: autocompletion waits for the schema cache to load what it needs
 # (`sextant-ui`). Already in the tree through tokio-postgres and gpui.

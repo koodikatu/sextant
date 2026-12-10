@@ -974,6 +974,10 @@ fn saved_queries_rank_by_name_then_tags_then_text() {
         connection: None,
         created_at: UNIX_EPOCH,
         updated_at: UNIX_EPOCH,
+        description: None,
+        created_by: None,
+        changed_by: None,
+        revision: 1,
     };
     let saved = [
         query(

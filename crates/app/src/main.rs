@@ -6,13 +6,24 @@ mod logging;
 fn main() {
     // `args_os`, not `args`: `args` panics on an argument that is not valid UTF-8.
     let args = std::env::args_os().skip(1);
-    if cli::parse(args.map(|arg| arg.to_string_lossy().into_owned())) == cli::Command::Version {
-        // A command-line flag answers on stdout, before logging, windows or graphics start.
-        #[allow(clippy::print_stdout)]
-        {
-            println!("{}", cli::version_line());
+    match cli::parse(args.map(|arg| arg.to_string_lossy().into_owned())) {
+        cli::Command::Version => {
+            // A command-line flag answers on stdout, before logging, windows or graphics start.
+            #[allow(clippy::print_stdout)]
+            {
+                println!("{}", cli::version_line());
+            }
+            return;
         }
-        return;
+        cli::Command::Mcp => {
+            // The MCP bridge: stdout carries the protocol, so nothing else may write to it, and
+            // nothing is logged. It ends when the client closes stdin.
+            if sextant_mcp::bridge::run_stdio().is_err() {
+                std::process::exit(1);
+            }
+            return;
+        }
+        cli::Command::Run => {}
     }
 
     // Held until exit: dropping it flushes the log file.
@@ -64,6 +75,11 @@ fn main() {
                         tracing::warn!("no home directory: the query history is kept until quit");
                         sextant_ui::queries::open_in_memory(cx).detach();
                     }
+                });
+                // AI assistants' access follows its setting: off unless the user turned it on.
+                // The socket opens off the UI thread, so it doesn't delay the window.
+                cx.update(|cx| {
+                    sextant_ui::assistants::watch(sextant_ui::assistants::default_socket_path(), cx)
                 });
                 let opened = cx.update(sextant_ui::open_main_window);
                 if let Err(err) = opened.await {

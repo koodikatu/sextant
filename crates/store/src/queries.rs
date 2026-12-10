@@ -4,6 +4,13 @@
 //! for how long, how many rows it returned or changed, and whether it succeeded. Saved queries
 //! are statements the user named and tagged to keep at hand.
 //!
+//! Scripts that AI assistants create (ADR 0024) are saved queries too, marked with the assistant
+//! that created them ([`SavedQuery::created_by`]). Each saved query has a revision that goes up
+//! with every change, so an assistant's change based on an older revision is refused
+//! ([`QueryStore::update_script`]) instead of overwriting what the user typed since. Assistants
+//! only ever see the scripts assistants created, and a script an assistant deletes is kept, hidden,
+//! until the user restores it or [`DELETED_SCRIPTS_KEPT`] has passed.
+//!
 //! Both live in one database file, [`DATABASE_FILE`], in the data directory
 //! ([`crate::fs::data_dir`]), readable only by the user. Nothing in it ever leaves the machine:
 //! this module has no network code, and nothing else reads the file.
@@ -58,7 +65,21 @@ pub const MIGRATIONS: &[&str] = &[
         tag TEXT NOT NULL,
         PRIMARY KEY (query, position)
     );",
+    // Version 2: scripts from AI assistants. `created_by` and `changed_by` name the assistant
+    // that created a script and the one that changed it last (NULL: the user); `revision` goes up
+    // with every change; a script an assistant deleted keeps its row, with `deleted_at` set,
+    // until it is restored or purged.
+    "ALTER TABLE saved_query ADD COLUMN description TEXT;
+    ALTER TABLE saved_query ADD COLUMN created_by TEXT;
+    ALTER TABLE saved_query ADD COLUMN changed_by TEXT;
+    ALTER TABLE saved_query ADD COLUMN revision INTEGER NOT NULL DEFAULT 1;
+    ALTER TABLE saved_query ADD COLUMN deleted_at INTEGER;
+    CREATE INDEX saved_query_by_deletion ON saved_query (deleted_at);",
 ];
+
+/// How long a script an assistant deleted can still be restored. Older ones are removed when the
+/// database opens.
+pub const DELETED_SCRIPTS_KEPT: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
 /// The schema version this build writes: the number of [`MIGRATIONS`].
 pub const SCHEMA_VERSION: u32 = MIGRATIONS.len() as u32;
@@ -216,7 +237,7 @@ pub struct NewSavedQuery {
     pub connection: Option<ProfileId>,
 }
 
-/// A saved query.
+/// A saved query, or a script an assistant created.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SavedQuery {
     /// Its identity.
@@ -233,6 +254,85 @@ pub struct SavedQuery {
     pub created_at: SystemTime,
     /// When its name, tags or text last changed.
     pub updated_at: SystemTime,
+    /// What it does, as the assistant that wrote it describes it.
+    pub description: Option<String>,
+    /// The assistant that created it, as the assistant names itself. `None` for the user's own
+    /// queries, which assistants never see.
+    pub created_by: Option<String>,
+    /// The assistant that changed it last. `None` when the user changed it last, or nobody
+    /// changed it since it was created.
+    pub changed_by: Option<String>,
+    /// Goes up by one with every change of its text, name, description or tags.
+    pub revision: u64,
+}
+
+impl SavedQuery {
+    /// Whether an assistant created it.
+    pub fn is_assistant_script(&self) -> bool {
+        self.created_by.is_some()
+    }
+}
+
+/// A script an assistant creates.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NewScript {
+    /// Its name.
+    pub name: String,
+    /// Its text.
+    pub sql: String,
+    /// What it does.
+    pub description: Option<String>,
+    /// The saved connection it is for, if any.
+    pub connection: Option<ProfileId>,
+    /// The assistant that creates it.
+    pub client: String,
+}
+
+/// What an assistant changes in a script. `None` leaves that part as it is.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ScriptChange {
+    /// The new text.
+    pub sql: Option<String>,
+    /// The new name.
+    pub name: Option<String>,
+    /// The new description.
+    pub description: Option<String>,
+}
+
+/// Why an assistant's change to a script was refused.
+#[derive(Debug, thiserror::Error)]
+pub enum ScriptError {
+    /// No script an assistant may see has that id.
+    #[error("there is no such script")]
+    NotFound,
+    /// The script changed since the revision the change was based on.
+    #[error("the script is at revision {current}")]
+    Conflict {
+        /// Its revision now.
+        current: u64,
+    },
+    /// The database failed.
+    #[error(transparent)]
+    Store(#[from] QueryStoreError),
+}
+
+impl From<rusqlite::Error> for ScriptError {
+    fn from(err: rusqlite::Error) -> Self {
+        Self::Store(err.into())
+    }
+}
+
+/// Which saved queries to load.
+#[derive(Clone, Copy)]
+enum Which {
+    /// Every one not deleted.
+    Live,
+    /// The one with this id, unless it is deleted.
+    One(SavedQueryId),
+    /// The scripts assistants created, not deleted.
+    Assistant,
+    /// The scripts assistants deleted, most recently deleted first.
+    Deleted,
 }
 
 /// The query history and saved queries.
@@ -470,7 +570,9 @@ impl QueryStore {
     ) -> Result<bool, QueryStoreError> {
         let tx = self.connection.transaction()?;
         let changed = tx.execute(
-            "UPDATE saved_query SET name = ?2, updated_at = ?3 WHERE id = ?1",
+            "UPDATE saved_query
+             SET name = ?2, updated_at = ?3, revision = revision + 1, changed_by = NULL
+             WHERE id = ?1 AND deleted_at IS NULL",
             params![id.0, name, to_millis(SystemTime::now())],
         )?;
         if changed > 0 {
@@ -488,24 +590,186 @@ impl QueryStore {
             > 0)
     }
 
-    /// The saved query `id`, if it exists.
+    /// The saved query `id`, if it exists and isn't deleted.
     pub fn saved_query(&self, id: SavedQueryId) -> Result<Option<SavedQuery>, QueryStoreError> {
-        Ok(self.load_saved(Some(id))?.into_iter().next())
+        Ok(self.load_saved(Which::One(id))?.into_iter().next())
     }
 
-    /// Every saved query, by name (ignoring case), then by when it was saved.
+    /// Every saved query, the user's and the assistants', by name (ignoring case), then by when
+    /// it was saved. Deleted scripts are not included.
     pub fn saved_queries(&self) -> Result<Vec<SavedQuery>, QueryStoreError> {
-        self.load_saved(None)
+        self.load_saved(Which::Live)
     }
 
-    fn load_saved(&self, only: Option<SavedQueryId>) -> Result<Vec<SavedQuery>, QueryStoreError> {
-        let mut statement = self.connection.prepare_cached(
-            "SELECT id, name, sql, connection, created_at, updated_at FROM saved_query
-             WHERE ?1 IS NULL OR id = ?1
-             ORDER BY name COLLATE NOCASE, created_at, id",
+    /// Saves a script an assistant created, at revision 1, and returns it as saved.
+    pub fn create_script(&mut self, script: &NewScript) -> Result<SavedQuery, QueryStoreError> {
+        let now = to_millis(SystemTime::now());
+        self.connection.execute(
+            "INSERT INTO saved_query
+                (name, sql, connection, created_at, updated_at, description, created_by, revision)
+             VALUES (?1, ?2, ?3, ?4, ?4, ?5, ?6, 1)",
+            params![
+                script.name,
+                script.sql,
+                script.connection.as_ref().map(ProfileId::as_str),
+                now,
+                script.description,
+                script.client,
+            ],
         )?;
+        let id = SavedQueryId(self.connection.last_insert_rowid());
+        self.saved_query(id)?.ok_or(QueryStoreError::Sqlite(
+            rusqlite::Error::QueryReturnedNoRows,
+        ))
+    }
+
+    /// The scripts assistants created, by name. Never the user's own queries, nor deleted
+    /// scripts.
+    pub fn assistant_scripts(&self) -> Result<Vec<SavedQuery>, QueryStoreError> {
+        self.load_saved(Which::Assistant)
+    }
+
+    /// The script `id`, if an assistant created it and it isn't deleted.
+    pub fn assistant_script(
+        &self,
+        id: SavedQueryId,
+    ) -> Result<Option<SavedQuery>, QueryStoreError> {
+        Ok(self
+            .saved_query(id)?
+            .filter(SavedQuery::is_assistant_script))
+    }
+
+    /// Applies an assistant's `change` to the script `id`, if it is still at revision `base`.
+    /// The change is made by `client`, and raises the revision by one. A script the user
+    /// changed since `base` is left as it is.
+    pub fn update_script(
+        &mut self,
+        id: SavedQueryId,
+        base: u64,
+        change: &ScriptChange,
+        client: &str,
+    ) -> Result<SavedQuery, ScriptError> {
+        let tx = self.connection.transaction()?;
+        let current = assistant_revision(&tx, id)?;
+        if current != base {
+            return Err(ScriptError::Conflict { current });
+        }
+        tx.execute(
+            "UPDATE saved_query
+             SET sql = coalesce(?2, sql), name = coalesce(?3, name),
+                 description = coalesce(?4, description), changed_by = ?5, updated_at = ?6,
+                 revision = revision + 1
+             WHERE id = ?1",
+            params![
+                id.0,
+                change.sql,
+                change.name,
+                change.description,
+                client,
+                to_millis(SystemTime::now()),
+            ],
+        )?;
+        tx.commit()?;
+        self.saved_query(id)?.ok_or(ScriptError::NotFound)
+    }
+
+    /// Saves the text the user typed into the saved query `id`, raising its revision, when it
+    /// differs from the saved text. Returns the query as it is now, or `None` when it doesn't
+    /// exist or is deleted.
+    pub fn save_script_text(
+        &mut self,
+        id: SavedQueryId,
+        sql: &str,
+    ) -> Result<Option<SavedQuery>, QueryStoreError> {
+        self.connection.execute(
+            "UPDATE saved_query
+             SET sql = ?2, changed_by = NULL, updated_at = ?3, revision = revision + 1
+             WHERE id = ?1 AND deleted_at IS NULL AND sql IS NOT ?2",
+            params![id.0, sql, to_millis(SystemTime::now())],
+        )?;
+        self.saved_query(id)
+    }
+
+    /// Deletes the script `id` that an assistant created, keeping it to be restored. With
+    /// `base`, only if it is still at that revision. Returns it as it was.
+    pub fn delete_script(
+        &mut self,
+        id: SavedQueryId,
+        base: Option<u64>,
+        now: SystemTime,
+    ) -> Result<SavedQuery, ScriptError> {
+        let tx = self.connection.transaction()?;
+        let current = assistant_revision(&tx, id)?;
+        if base.is_some_and(|base| base != current) {
+            return Err(ScriptError::Conflict { current });
+        }
+        tx.execute(
+            "UPDATE saved_query SET deleted_at = ?2 WHERE id = ?1",
+            params![id.0, to_millis(now)],
+        )?;
+        tx.commit()?;
+        self.load_saved(Which::Deleted)?
+            .into_iter()
+            .find(|script| script.id == id)
+            .ok_or(ScriptError::NotFound)
+    }
+
+    /// The scripts assistants deleted that can still be restored, most recently deleted first.
+    pub fn deleted_scripts(&self) -> Result<Vec<SavedQuery>, QueryStoreError> {
+        self.load_saved(Which::Deleted)
+    }
+
+    /// Brings back the deleted script `id`. Returns it, or `None` when there is no such deleted
+    /// script.
+    pub fn restore_script(
+        &mut self,
+        id: SavedQueryId,
+    ) -> Result<Option<SavedQuery>, QueryStoreError> {
+        let restored = self.connection.execute(
+            "UPDATE saved_query SET deleted_at = NULL WHERE id = ?1 AND deleted_at IS NOT NULL",
+            [id.0],
+        )?;
+        if restored == 0 {
+            return Ok(None);
+        }
+        self.saved_query(id)
+    }
+
+    /// Removes for good the scripts deleted before `before`. Returns how many went.
+    pub fn purge_deleted_scripts(&mut self, before: SystemTime) -> Result<usize, QueryStoreError> {
+        Ok(self.connection.execute(
+            "DELETE FROM saved_query WHERE deleted_at IS NOT NULL AND deleted_at < ?1",
+            [to_millis(before)],
+        )?)
+    }
+
+    fn load_saved(&self, which: Which) -> Result<Vec<SavedQuery>, QueryStoreError> {
+        let (condition, order) = match which {
+            Which::Live => ("deleted_at IS NULL", "name COLLATE NOCASE, created_at, id"),
+            Which::One(_) => (
+                "deleted_at IS NULL AND id = ?1",
+                "name COLLATE NOCASE, created_at, id",
+            ),
+            Which::Assistant => (
+                "deleted_at IS NULL AND created_by IS NOT NULL",
+                "name COLLATE NOCASE, created_at, id",
+            ),
+            Which::Deleted => (
+                "deleted_at IS NOT NULL AND created_by IS NOT NULL",
+                "deleted_at DESC, id DESC",
+            ),
+        };
+        let mut statement = self.connection.prepare_cached(&format!(
+            "SELECT id, name, sql, connection, created_at, updated_at, description, created_by,
+                    changed_by, revision
+             FROM saved_query WHERE {condition} ORDER BY {order}"
+        ))?;
+        let only: Vec<i64> = match which {
+            Which::One(id) => vec![id.0],
+            Which::Live | Which::Assistant | Which::Deleted => Vec::new(),
+        };
         let mut queries = statement
-            .query_map([only.map(|id| id.0)], |row| {
+            .query_map(params_from_iter(only), |row| {
                 Ok(SavedQuery {
                     id: SavedQueryId(row.get(0)?),
                     name: row.get(1)?,
@@ -514,6 +778,10 @@ impl QueryStore {
                     connection: row.get::<_, Option<String>>(3)?.map(ProfileId::new),
                     created_at: from_millis(row.get(4)?),
                     updated_at: from_millis(row.get(5)?),
+                    description: row.get(6)?,
+                    created_by: row.get(7)?,
+                    changed_by: row.get(8)?,
+                    revision: row.get::<_, i64>(9)?.max(0) as u64,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -527,6 +795,19 @@ impl QueryStore {
         }
         Ok(queries)
     }
+}
+
+/// The revision of the script `id`, which an assistant created and which isn't deleted.
+fn assistant_revision(tx: &Transaction<'_>, id: SavedQueryId) -> Result<u64, ScriptError> {
+    tx.query_row(
+        "SELECT revision FROM saved_query
+         WHERE id = ?1 AND created_by IS NOT NULL AND deleted_at IS NULL",
+        [id.0],
+        |row| row.get::<_, i64>(0),
+    )
+    .optional()?
+    .map(|revision| revision.max(0) as u64)
+    .ok_or(ScriptError::NotFound)
 }
 
 /// Replaces the tags of the saved query `id`.
