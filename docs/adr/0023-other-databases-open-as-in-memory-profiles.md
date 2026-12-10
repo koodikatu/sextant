@@ -47,6 +47,10 @@ Three ways were open:
 - Everything keyed by `ProfileId` (sessions, transaction state, auto-commit, tabs, editors,
   safety checks) works for the other database without change, with its own transaction and
   session state.
-- Query history records the in-memory id. After a restart that id no longer resolves, and the
-  entry's connection shows as deleted, as for a deleted saved connection. Recording the saved
-  profile and the database instead is a possible follow-up.
+- Query history records the in-memory id, and a query saved from such an entry keeps it. The
+  id is made from the saved profile's id and the database (`ProfileId::on_database`), so it can
+  be read back in a later run (`ProfileId::on_database_of`) with no migration of the history:
+  the entry is named "saved name · database" while the saved profile exists, the history's
+  connection filter offers the databases its entries ran on, and opening the entry in an editor
+  makes the in-memory profile again, as the schema browser does (#141). Only when the saved
+  profile is deleted does the entry's connection show as deleted.

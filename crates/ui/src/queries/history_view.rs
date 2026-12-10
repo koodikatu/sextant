@@ -94,7 +94,8 @@ pub struct QueryHistoryView {
     status: Option<Status>,
     period: Period,
     connection_select: Entity<SelectState<Vec<SharedString>>>,
-    /// The connection of each choice of the connection filter.
+    /// The label and the connection of each choice of the connection filter.
+    connection_labels: Vec<SharedString>,
     connection_choices: Vec<Option<ProfileId>>,
     status_select: Entity<SelectState<Vec<SharedString>>>,
     period_select: Entity<SelectState<Vec<SharedString>>>,
@@ -132,14 +133,16 @@ impl QueryHistoryView {
         let status_select = cx.new(|cx| SelectState::new(status_labels, first, window, cx));
         let period_select = cx.new(|cx| SelectState::new(period_labels, first, window, cx));
         let (connection_labels, connection_choices) = connection_choices(cx);
-        let connection_select = cx.new(|cx| SelectState::new(connection_labels, first, window, cx));
+        let connection_select =
+            cx.new(|cx| SelectState::new(connection_labels.clone(), first, window, cx));
 
         let library = library(cx);
         let subscriptions = vec![
-            cx.observe(&library, |this: &mut Self, library, cx| {
+            cx.observe_in(&library, window, |this: &mut Self, library, window, cx| {
                 if library.read(cx).history_revision() != this.revision {
                     this.search(cx);
                 }
+                this.connections_changed(window, cx);
             }),
             cx.observe_in(&manager(cx), window, |this: &mut Self, _, window, cx| {
                 this.connections_changed(window, cx);
@@ -176,6 +179,7 @@ impl QueryHistoryView {
             status: None,
             period: Period::AnyTime,
             connection_select,
+            connection_labels,
             connection_choices,
             status_select,
             period_select,
@@ -214,6 +218,15 @@ impl QueryHistoryView {
     /// The filter in effect, without the time it is counted back from.
     pub fn filter(&self) -> (Option<&ProfileId>, Option<Status>, Period) {
         (self.connection.as_ref(), self.status, self.period)
+    }
+
+    /// The choices of the connection filter, in order: each one's label and connection, `None`
+    /// for every connection.
+    pub fn connection_choices(&self) -> impl Iterator<Item = (&str, Option<&ProfileId>)> {
+        self.connection_labels
+            .iter()
+            .map(SharedString::as_ref)
+            .zip(self.connection_choices.iter().map(Option::as_ref))
     }
 
     /// The selected entry.
@@ -303,7 +316,7 @@ impl QueryHistoryView {
 
     fn connections_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (labels, choices) = connection_choices(cx);
-        if choices == self.connection_choices {
+        if choices == self.connection_choices && labels == self.connection_labels {
             return;
         }
         let row = choices
@@ -311,6 +324,7 @@ impl QueryHistoryView {
             .position(|choice| *choice == self.connection)
             .unwrap_or(0);
         self.connection_choices = choices;
+        self.connection_labels.clone_from(&labels);
         self.connection_select.update(cx, |select, cx| {
             select.set_items(labels, window, cx);
             select.set_selected_index(Some(IndexPath::new(row)), window, cx);
@@ -571,15 +585,34 @@ impl QueryHistoryView {
     }
 }
 
-/// The connection filter's choices: every connection, then each saved one by name, then those
-/// opened on other databases of their server.
-fn connection_choices(cx: &App) -> (Vec<SharedString>, Vec<Option<ProfileId>>) {
+/// The connection filter's choices: every connection, then each saved one by name, then the
+/// saved ones on other databases of their server, by name: those open now, and those the history
+/// has entries of from earlier runs of the app.
+fn connection_choices(cx: &mut App) -> (Vec<SharedString>, Vec<Option<ProfileId>>) {
+    let recorded = library(cx).read(cx).history_connections().to_vec();
+    let manager = manager(cx).read(cx);
     let mut labels = vec![t!(cx, "history-connection-any")];
     let mut choices = vec![None];
-    let manager = manager(cx).read(cx);
-    for saved in manager.profiles().iter().chain(manager.on_databases()) {
+    for saved in manager.profiles() {
         labels.push(saved.profile.name.clone().into());
         choices.push(Some(saved.id.clone()));
+    }
+    let mut on_databases: Vec<(String, ProfileId)> = Vec::new();
+    let open = manager.on_databases().map(|saved| &saved.id);
+    let earlier = recorded.iter().filter(|id| id.on_database_of().is_some());
+    for id in open.chain(earlier) {
+        if on_databases.iter().any(|(_, known)| known == id) {
+            continue;
+        }
+        // Those whose saved connection was deleted have no name, and are not offered.
+        if let Some(name) = manager.connection_name(id, cx) {
+            on_databases.push((name, id.clone()));
+        }
+    }
+    on_databases.sort_by_cached_key(|(name, _)| name.to_lowercase());
+    for (name, id) in on_databases {
+        labels.push(name.into());
+        choices.push(Some(id));
     }
     (labels, choices)
 }

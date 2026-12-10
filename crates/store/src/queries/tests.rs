@@ -220,6 +220,54 @@ fn entries_are_deleted_one_by_one_per_connection_or_all() {
 }
 
 #[test]
+fn the_history_lists_each_of_its_connections_once_also_after_reopening() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(DATABASE_FILE);
+    let archive = ProfileId::on_database(&ProfileId::new("shop"), "archive");
+    {
+        let mut store = QueryStore::open(&path).unwrap();
+        assert_eq!(
+            store.history_connections().unwrap(),
+            Vec::<ProfileId>::new()
+        );
+        for (seconds, connection) in ["shop", archive.as_str(), "crm", "shop", archive.as_str()]
+            .into_iter()
+            .enumerate()
+        {
+            store
+                .record(&entry(
+                    connection,
+                    "SELECT 1",
+                    seconds as u64,
+                    Status::Succeeded,
+                ))
+                .unwrap();
+        }
+    }
+    let mut store = QueryStore::open(&path).unwrap();
+    assert_eq!(
+        store.history_connections().unwrap(),
+        [
+            ProfileId::new("crm"),
+            ProfileId::new("shop"),
+            archive.clone()
+        ]
+    );
+    // An entry on another database is found by its connection after reopening.
+    let filter = HistoryFilter {
+        connection: Some(archive.clone()),
+        ..HistoryFilter::default()
+    };
+    assert_eq!(store.search_history(&filter, 10).unwrap().entries.len(), 2);
+
+    store.clear_history(Some(&archive)).unwrap();
+    assert_eq!(
+        store.history_connections().unwrap(),
+        [ProfileId::new("crm"), ProfileId::new("shop")]
+    );
+}
+
+#[test]
 fn retention_removes_old_entries_and_the_oldest_beyond_the_limit() {
     let mut store = store_with(&[
         entry("shop", "SELECT 1", 1, Status::Succeeded),

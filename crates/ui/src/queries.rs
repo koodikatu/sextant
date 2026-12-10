@@ -193,6 +193,8 @@ pub struct QueryLibrary {
     saved: Vec<SavedQuery>,
     /// Changes whenever the history changes, so views know to search again.
     history_revision: u64,
+    /// Every connection the history has entries of.
+    history_connections: Vec<ProfileId>,
     /// Statements recorded since the retention limits were last applied.
     since_retention: u32,
 }
@@ -218,6 +220,12 @@ impl QueryLibrary {
         self.history_revision
     }
 
+    /// Every connection the history has entries of, in the order of their ids. Some may have
+    /// been deleted, or opened on another database in an earlier run of the app.
+    pub fn history_connections(&self) -> &[ProfileId] {
+        &self.history_connections
+    }
+
     fn open_with(
         &mut self,
         open: impl FnOnce() -> Result<QueryStore, QueryStoreError> + Send + 'static,
@@ -236,7 +244,8 @@ impl QueryLibrary {
                         now.checked_sub(DELETED_SCRIPTS_KEPT).unwrap_or(now),
                     )?;
                     let saved = store.saved_queries()?;
-                    Ok::<_, QueryStoreError>((store, saved, removed))
+                    let connections = store.history_connections()?;
+                    Ok::<_, QueryStoreError>((store, saved, connections, removed))
                 })
                 .await;
             this.update(cx, |this, cx| this.opened(opened, cx)).ok();
@@ -245,11 +254,11 @@ impl QueryLibrary {
 
     fn opened(
         &mut self,
-        opened: Result<(QueryStore, Vec<SavedQuery>, usize), QueryStoreError>,
+        opened: Result<(QueryStore, Vec<SavedQuery>, Vec<ProfileId>, usize), QueryStoreError>,
         cx: &mut Context<Self>,
     ) {
         match opened {
-            Ok((store, saved, removed)) => {
+            Ok((store, saved, connections, removed)) => {
                 tracing::debug!(
                     saved = saved.len(),
                     removed,
@@ -257,6 +266,7 @@ impl QueryLibrary {
                 );
                 self.store = Some(Arc::new(Mutex::new(store)));
                 self.saved = saved;
+                self.history_connections = connections;
                 self.state = LibraryState::Open;
                 for entry in std::mem::take(&mut self.pending) {
                     self.write(entry, cx);
@@ -267,6 +277,7 @@ impl QueryLibrary {
                 self.state = LibraryState::Unavailable(err.to_string().into());
                 self.pending.clear();
                 self.saved.clear();
+                self.history_connections.clear();
             }
         }
         self.history_revision += 1;
@@ -299,19 +310,27 @@ impl QueryLibrary {
                     if let Some(retention) = retain {
                         store.apply_retention(retention, SystemTime::now())?;
                     }
-                    Ok::<_, QueryStoreError>(())
+                    store.history_connections()
                 })
                 .await;
-            if let Err(err) = written {
-                tracing::warn!(%err, "a statement could not be recorded in the query history");
-            }
-            this.update(cx, |this, cx| this.history_changed(cx)).ok();
+            let connections = written
+                .inspect_err(|err| {
+                    tracing::warn!(%err, "a statement could not be recorded in the query history");
+                })
+                .ok();
+            this.update(cx, |this, cx| this.history_changed(connections, cx))
+                .ok();
         })
         .detach();
     }
 
-    fn history_changed(&mut self, cx: &mut Context<Self>) {
+    /// Notes that the history changed, and now has entries of `connections` when they could be
+    /// read.
+    fn history_changed(&mut self, connections: Option<Vec<ProfileId>>, cx: &mut Context<Self>) {
         self.history_revision += 1;
+        if let Some(connections) = connections {
+            self.history_connections = connections;
+        }
         cx.notify();
     }
 
@@ -363,12 +382,17 @@ impl QueryLibrary {
         };
         cx.spawn(async move |this, cx| {
             let changed = cx
-                .background_spawn(async move { change(&mut lock(&store)) })
+                .background_spawn(async move {
+                    let mut store = lock(&store);
+                    change(&mut store)?;
+                    store.history_connections()
+                })
                 .await;
-            if let Err(err) = changed {
-                tracing::warn!(%err, "the query history could not be changed");
-            }
-            this.update(cx, |this, cx| this.history_changed(cx)).ok();
+            let connections = changed
+                .inspect_err(|err| tracing::warn!(%err, "the query history could not be changed"))
+                .ok();
+            this.update(cx, |this, cx| this.history_changed(connections, cx))
+                .ok();
         })
     }
 
@@ -834,6 +858,14 @@ pub fn place_query(
                         editor.update(cx, |editor, cx| editor.insert_text(&sql, window, cx));
                     }
                     None => {
+                        // A connection on another database of a saved connection, recorded in
+                        // an earlier run, is made again to open that database. A deleted one
+                        // stays as it is: the editor says so rather than run elsewhere.
+                        let connection = connection.map(|id| {
+                            manager(cx)
+                                .update(cx, |manager, cx| manager.resolve(&id, cx))
+                                .unwrap_or(id)
+                        });
                         let editor = crate::sql_editor::new_editor(workspace, window, cx);
                         editor.update(cx, |editor, cx| {
                             if connection.is_some() {

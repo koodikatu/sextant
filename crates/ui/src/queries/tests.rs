@@ -722,6 +722,188 @@ async fn the_history_tab_filters_inserts_saves_and_deletes(cx: &mut TestAppConte
 }
 
 #[gpui_kit::test]
+async fn statements_on_another_database_are_recorded_under_it_and_shown_by_both_names(
+    cx: &mut TestAppContext,
+) {
+    let app = Harness::open(cx).await;
+    let dev = app.dev.clone();
+    let archive = cx
+        .update(|cx| manager(cx).update(cx, |m, cx| m.on_database(&dev, "archive", cx)))
+        .unwrap();
+    app.editor(cx, &archive, "SELECT 1");
+    app.press(cx, "secondary-shift-enter");
+    app.send(
+        cx,
+        [
+            Event::Started { statement: 0 },
+            Event::Finished {
+                statement: 0,
+                result: done(1, 1),
+            },
+            Event::Ended(Outcome::Completed),
+        ],
+    );
+    let entries = app.history(cx, HistoryFilter::default()).await;
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].connection, archive);
+    assert_eq!(
+        entries[0].connection.on_database_of(),
+        Some((dev.clone(), "archive")),
+        "the entry names the saved connection and the database"
+    );
+
+    app.press(cx, "secondary-shift-h");
+    let view = app
+        .workspace
+        .read_with(cx, |workspace, _| workspace.history_view())
+        .expect("the history opened");
+    app.render(cx);
+    assert_eq!(
+        app.label(cx, "history-detail-connection").as_deref(),
+        Some("Local dev · archive")
+    );
+    // The database open now is offered once, after the saved connections.
+    let choices = view.read_with(cx, |view, _| {
+        view.connection_choices()
+            .map(|(label, id)| (label.to_owned(), id.cloned()))
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(
+        choices,
+        [
+            ("All connections".to_owned(), None),
+            ("Local dev".to_owned(), Some(dev.clone())),
+            ("Shop prod".to_owned(), Some(app.prod.clone())),
+            ("Local dev · archive".to_owned(), Some(archive)),
+        ]
+    );
+}
+
+#[gpui_kit::test]
+async fn entries_on_another_database_keep_their_connection_after_a_restart(
+    cx: &mut TestAppContext,
+) {
+    let app = Harness::open(cx).await;
+    let dev = app.dev.clone();
+    // The history in a file, opened again below as the next run of the app would.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(DATABASE_FILE);
+    let open_file = |cx: &mut TestAppContext| {
+        let path = path.clone();
+        cx.update(|cx| {
+            library(cx).update(cx, |library, cx| {
+                library.open_with(move || QueryStore::open(&path), cx)
+            })
+        })
+    };
+    open_file(cx).await;
+    // Ids recorded in an earlier run: no profile of this run has them. The second one's saved
+    // connection was deleted since.
+    let reports = ProfileId::on_database(&dev, "reports");
+    let gone = ProfileId::on_database(&ProfileId::new("zz-deleted"), "reports");
+    app.record(cx, &dev, "SELECT 1 AS on_dev", 1, Status::Succeeded);
+    app.record(cx, &reports, "SELECT 2 AS on_reports", 2, Status::Succeeded);
+    app.record(cx, &gone, "SELECT 3 AS on_gone", 3, Status::Failed);
+    open_file(cx).await;
+    app.render(cx);
+    assert_eq!(
+        cx.update(|cx| library(cx).read(cx).history_connections().to_vec()),
+        [dev.clone(), reports.clone(), gone.clone()],
+        "the reopened history knows its connections"
+    );
+    assert!(
+        cx.update(|cx| manager(cx).read(cx).profile(&reports).is_none()),
+        "showing the history opens nothing"
+    );
+
+    app.press(cx, "secondary-shift-h");
+    let view = app
+        .workspace
+        .read_with(cx, |workspace, _| workspace.history_view())
+        .expect("the history opened");
+    app.render(cx);
+    let texts = |cx: &mut TestAppContext| {
+        view.read_with(cx, |view, _| {
+            view.entries()
+                .iter()
+                .map(|entry| entry.sql.clone())
+                .collect::<Vec<_>>()
+        })
+    };
+    assert_eq!(
+        app.label(cx, "history-detail-connection").as_deref(),
+        Some("Deleted connection"),
+        "an entry whose saved connection is gone says so"
+    );
+    app.press(cx, "down");
+    assert_eq!(
+        app.label(cx, "history-detail-connection").as_deref(),
+        Some("Local dev · reports")
+    );
+
+    // The filter offers the database of the earlier run, and selects its entries.
+    let choices = view.read_with(cx, |view, _| {
+        view.connection_choices()
+            .map(|(label, id)| (label.to_owned(), id.cloned()))
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(
+        choices,
+        [
+            ("All connections".to_owned(), None),
+            ("Local dev".to_owned(), Some(dev.clone())),
+            ("Shop prod".to_owned(), Some(app.prod.clone())),
+            ("Local dev · reports".to_owned(), Some(reports.clone())),
+        ]
+    );
+    view.update(cx, |view, cx| {
+        view.set_connection_filter(Some(reports.clone()), cx)
+    });
+    app.render(cx);
+    assert_eq!(texts(cx), ["SELECT 2 AS on_reports"]);
+    assert_eq!(
+        app.label(cx, "history-clear").as_deref(),
+        Some("Clear history of Local dev · reports")
+    );
+
+    // Opening the entry in a new editor opens that database again, as the schema browser does.
+    app.press(cx, "secondary-enter");
+    let opened = app.editors(cx).last().cloned().expect("an editor opened");
+    assert_eq!(app.text(cx, &opened), "SELECT 2 AS on_reports");
+    assert_eq!(
+        opened.read_with(cx, |editor, _| editor.connection().cloned()),
+        Some(reports.clone())
+    );
+    let profile = cx.update(|cx| manager(cx).read(cx).profile(&reports).cloned());
+    let profile = profile.expect("the database's profile is made again");
+    assert_eq!(profile.name, "Local dev · reports");
+    assert_eq!(profile.database, "reports");
+
+    // An entry of a deleted connection opens on it still, not on another connection.
+    view.update(cx, |view, cx| {
+        view.set_connection_filter(Some(gone.clone()), cx)
+    });
+    app.render(cx);
+    app.press(cx, "secondary-shift-h");
+    assert_eq!(
+        view.read_with(cx, |view, _| view.selected_entry().map(|e| e.sql.clone())),
+        Some("SELECT 3 AS on_gone".to_owned())
+    );
+    let before = app.editors(cx);
+    app.press(cx, "secondary-enter");
+    let opened = app
+        .editors(cx)
+        .into_iter()
+        .find(|editor| !before.contains(editor))
+        .expect("an editor opened");
+    assert_eq!(app.text(cx, &opened), "SELECT 3 AS on_gone");
+    assert_eq!(
+        opened.read_with(cx, |editor, _| editor.connection().cloned()),
+        Some(gone)
+    );
+}
+
+#[gpui_kit::test]
 async fn clearing_the_history_asks_first(cx: &mut TestAppContext) {
     let app = Harness::open(cx).await;
     let (dev, prod) = (app.dev.clone(), app.prod.clone());

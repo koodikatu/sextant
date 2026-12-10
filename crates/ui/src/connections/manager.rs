@@ -234,15 +234,20 @@ pub(crate) fn init(cx: &mut App) {
 /// The saved profile `saved` with `database` as its database, named after both.
 fn on_database_profile(saved: &ConnectionProfile, database: &str, cx: &App) -> ConnectionProfile {
     let mut profile = saved.clone();
-    profile.name = t!(
+    profile.name = on_database_name(saved, database, cx);
+    profile.database = database.to_owned();
+    profile
+}
+
+/// The name of the saved profile `saved` opened on `database`: "saved name · database".
+fn on_database_name(saved: &ConnectionProfile, database: &str, cx: &App) -> String {
+    t!(
         cx,
         "connection-on-database",
         name = saved.name.as_str(),
         database = database
     )
-    .to_string();
-    profile.database = database.to_owned();
-    profile
+    .to_string()
 }
 
 /// The app's connection manager. Call [`crate::init`] first.
@@ -349,9 +354,8 @@ impl ConnectionManager {
         {
             return Some(on.profile.id.clone());
         }
-        // Saved profile ids are UUIDs: none contains a slash, so this id is no saved one's.
         let profile = SavedProfile {
-            id: ProfileId::new(format!("{saved_id}/{database}")),
+            id: ProfileId::on_database(&saved_id, database),
             profile: on_database_profile(&saved.profile, database, cx),
         };
         let id = profile.id.clone();
@@ -362,6 +366,31 @@ impl ConnectionManager {
         });
         cx.notify();
         Some(id)
+    }
+
+    /// The name of the connection `id`: a saved profile's, or "saved name · database" for one
+    /// opened on another database, also when `id` was recorded in an earlier run of the app and
+    /// that database is not open now. `None` when its saved profile doesn't exist (any more).
+    pub fn connection_name(&self, id: &ProfileId, cx: &App) -> Option<String> {
+        if let Some(profile) = self.profile(id) {
+            return Some(profile.name.clone());
+        }
+        let (saved_id, database) = id.on_database_of()?;
+        let saved = self.profiles.iter().find(|saved| saved.id == saved_id)?;
+        Some(on_database_name(&saved.profile, database, cx))
+    }
+
+    /// The connection to use for `id`, which may have been recorded in an earlier run of the
+    /// app (in the query history or a saved query): `id` itself while it exists; for a saved
+    /// connection opened on another database, the profile that opens it there again, made like
+    /// the schema browser makes it ([`ConnectionManager::on_database`]). `None` when its saved
+    /// profile doesn't exist (any more).
+    pub fn resolve(&mut self, id: &ProfileId, cx: &mut Context<Self>) -> Option<ProfileId> {
+        if self.profile(id).is_some() {
+            return Some(id.clone());
+        }
+        let (saved_id, database) = id.on_database_of()?;
+        self.on_database(&saved_id, database, cx)
     }
 
     /// Brings the profiles opened on other databases up to date with their saved profiles,

@@ -155,7 +155,8 @@ impl Status {
 /// A statement that just ran, to record in the history.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NewEntry {
-    /// The saved connection it ran on.
+    /// The saved connection it ran on, or the saved connection opened on another database
+    /// ([`ProfileId::on_database`]).
     pub connection: ProfileId,
     /// Its text, as it was sent to the server.
     pub sql: String,
@@ -176,7 +177,8 @@ pub struct NewEntry {
 pub struct HistoryEntry {
     /// The entry's identity.
     pub id: EntryId,
-    /// The saved connection it ran on. The connection may have been deleted since.
+    /// The saved connection it ran on, or the saved connection opened on another database
+    /// ([`ProfileId::on_database`]). The connection may have been deleted since.
     pub connection: ProfileId,
     /// Its text.
     pub sql: String,
@@ -482,6 +484,27 @@ impl QueryStore {
             .connection
             .query_row("SELECT count(*) FROM history", [], |row| row.get(0))?;
         Ok(count.max(0) as u64)
+    }
+
+    /// Every connection the history has entries of, once each, in the order of their ids.
+    ///
+    /// It steps through the index on connections from one connection to the next, so it costs
+    /// one index lookup per connection, however many entries each has.
+    pub fn history_connections(&self) -> Result<Vec<ProfileId>, QueryStoreError> {
+        let mut select = self.connection.prepare_cached(
+            "WITH RECURSIVE seen (connection) AS (
+                 SELECT min(connection) FROM history
+                 UNION ALL
+                 SELECT (SELECT min(connection) FROM history WHERE connection > seen.connection)
+                   FROM seen WHERE seen.connection IS NOT NULL
+             )
+             SELECT connection FROM seen WHERE connection IS NOT NULL",
+        )?;
+        let connections = select
+            .query_map([], |row| row.get::<_, String>(0))?
+            .map(|connection| connection.map(ProfileId::new))
+            .collect::<Result<_, _>>()?;
+        Ok(connections)
     }
 
     /// Removes one history entry. Returns whether it existed.
