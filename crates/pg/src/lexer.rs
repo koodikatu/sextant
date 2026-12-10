@@ -30,7 +30,8 @@ pub enum TokenKind {
     LineComment,
     /// `/* ... */`, including the comments nested inside it.
     BlockComment,
-    /// An unquoted word: a key word or an identifier. [`is_keyword`] tells them apart.
+    /// An unquoted word: a key word or an identifier. [`is_keyword`] tells them apart, and
+    /// [`is_plpgsql_keyword`] in PL/pgSQL code.
     Word,
     /// `"..."` or `U&"..."`.
     QuotedIdentifier,
@@ -144,21 +145,37 @@ pub fn tokenize(text: &str) -> Tokens<'_> {
 /// Whether `word` is a PostgreSQL key word, in any letter case. Covers every key word of every
 /// supported major version, reserved or not.
 pub fn is_keyword(word: &str) -> bool {
-    if word.is_empty() || !word.is_ascii() {
-        return false;
-    }
-    keywords::KEYWORDS
-        .binary_search_by(|keyword| {
-            keyword
-                .bytes()
-                .cmp(word.bytes().map(|byte| byte.to_ascii_lowercase()))
-        })
-        .is_ok()
+    contains(keywords::KEYWORDS, word)
 }
 
 /// Every PostgreSQL key word, in lowercase and in byte order.
 pub fn keywords() -> &'static [&'static str] {
     keywords::KEYWORDS
+}
+
+/// Whether `word` is a key word of PL/pgSQL, in any letter case, such as `raise`, `elsif` or
+/// `begin`. Covers every key word of every supported major version, reserved or not. Many are
+/// also SQL key words ([`is_keyword`]).
+pub fn is_plpgsql_keyword(word: &str) -> bool {
+    contains(keywords::PLPGSQL_KEYWORDS, word)
+}
+
+/// Every PL/pgSQL key word, in lowercase and in byte order.
+pub fn plpgsql_keywords() -> &'static [&'static str] {
+    keywords::PLPGSQL_KEYWORDS
+}
+
+/// Whether `list`, lowercase and in byte order, holds `word` in any letter case.
+fn contains(list: &[&str], word: &str) -> bool {
+    if word.is_empty() || !word.is_ascii() {
+        return false;
+    }
+    list.binary_search_by(|keyword| {
+        keyword
+            .bytes()
+            .cmp(word.bytes().map(|byte| byte.to_ascii_lowercase()))
+    })
+    .is_ok()
 }
 
 /// The text between the delimiters of a dollar-quoted string, given the whole token, such as

@@ -68,10 +68,19 @@ LANGUAGE plpgsql AS $body$
 DECLARE result numeric := 0;
 BEGIN
   SELECT sum(o.amount)::numeric(12, 2) INTO result FROM "Orders" o WHERE o.customer = $1;
+  IF result IS NULL THEN
+    RAISE NOTICE 'no orders for %', p_customer;
+  ELSIF result > 1000 THEN
+    PERFORM shop.reward(p_customer);
+  END IF;
   RETURN result; -- 'not a string'
+EXCEPTION WHEN division_by_zero THEN
+  RAISE WARNING USING MESSAGE = SQLERRM, HINT = 'check the orders';
+  RETURN 0;
 END
 $body$;
-DO $$ BEGIN RAISE NOTICE 'hi'; END $$;
+CREATE FUNCTION shop.notice() RETURNS text LANGUAGE sql AS $$ SELECT 'raise notice' AS message $$;
+DO $$ BEGIN FOR i IN 1..3 LOOP RAISE NOTICE 'hi'; END LOOP; END $$;
 COMMENT ON TABLE t IS $$it's /* not */ a comment$$;
 SELECT t.name, t."select", E'it\'s', 1_000, .5e-3, x::pg_catalog.text FROM t /* a /* nested */ one */;
 "#;
@@ -175,6 +184,56 @@ fn routine_bodies_are_code_and_other_dollar_quotes_are_strings() {
             (Highlight::Keyword, "SELECT"),
         ]
     );
+}
+
+#[test]
+fn plpgsql_key_words_are_key_words_only_in_plpgsql_bodies() {
+    // The highlight of each PL/pgSQL-only key word of the body, in order.
+    let words = |text: &str| -> Vec<Option<Highlight>> {
+        ["RAISE", "NOTICE", "PERFORM", "ELSIF", "LOOP", "EXCEPTION"]
+            .iter()
+            .flat_map(|word| highlights_of(text, word))
+            .collect()
+    };
+    let body = "BEGIN IF x THEN RAISE NOTICE 'x'; ELSIF y THEN PERFORM f(); END IF; \
+        LOOP EXIT; END LOOP; EXCEPTION WHEN others THEN NULL; END";
+    let keywords = vec![Some(Highlight::Keyword); 7];
+    let names = vec![None; 7];
+    for plpgsql in [
+        format!("CREATE FUNCTION f() RETURNS void LANGUAGE plpgsql AS $$ {body} $$"),
+        format!("CREATE PROCEDURE p() AS $f$ {body} $f$ LANGUAGE 'PLPGSQL'"),
+        format!("DO $$ {body} $$"),
+        format!("DO LANGUAGE plpgsql $$ {body} $$"),
+        format!("DO $$ {body} $$ LANGUAGE \"plpgsql\""),
+        // A language still being typed doesn't change it yet.
+        format!("DO $$ {body} $$ LANGUAGE"),
+    ] {
+        assert_eq!(words(&plpgsql), keywords, "{plpgsql}");
+    }
+    for not_plpgsql in [
+        // SQL bodies, and routines that name no language, are SQL.
+        format!("CREATE FUNCTION f() RETURNS void LANGUAGE sql AS $$ {body} $$"),
+        format!("CREATE FUNCTION f() RETURNS void AS $$ {body} $$"),
+        format!("DO LANGUAGE sql $$ {body} $$"),
+        // Other languages and other dollar quotes are strings.
+        format!("DO LANGUAGE plperl $$ {body} $$"),
+        format!("SELECT $$ {body} $$"),
+        // Outside bodies the words are names.
+        body.to_owned(),
+    ] {
+        assert_eq!(words(&not_plpgsql), names, "{not_plpgsql}");
+    }
+    // SQL key words stay key words in a PL/pgSQL body. Like them, a PL/pgSQL key word is a name
+    // next to a dot, and a key word anywhere else: the highlighter knows no grammar.
+    let text = "DO $$ BEGIN SELECT t.notice FROM raise; END $$";
+    assert_eq!(highlights_of(text, "SELECT"), [Some(Highlight::Keyword)]);
+    assert_eq!(highlights_of(text, "notice"), [None]);
+    assert_eq!(highlights_of(text, "raise"), [Some(Highlight::Keyword)]);
+    // A body nested in another has its own language.
+    let nested = "CREATE FUNCTION f() RETURNS void LANGUAGE sql AS $o$ \
+        DO $$ BEGIN PERFORM 1; END $$; SELECT perform $o$";
+    assert_eq!(highlights_of(nested, "PERFORM"), [Some(Highlight::Keyword)]);
+    assert_eq!(highlights_of(nested, "perform"), [None]);
 }
 
 #[test]
@@ -290,7 +349,9 @@ fn sql_text() -> impl Strategy<Value = String> {
             Just("DO "),
             Just("LANGUAGE "),
             Just("sql"),
+            Just("plpgsql"),
             Just("select"),
+            Just("raise"),
             Just(";"),
             Just("é"),
         ],
