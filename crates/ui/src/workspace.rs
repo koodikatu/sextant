@@ -1729,12 +1729,13 @@ impl Workspace {
                 let scope = format!("workspace-tab-{}", id.as_u64());
                 h_flex()
                     .gap(scale::SPACE_XS)
-                    .child(
-                        div()
-                            .size(scale::SPACE_SM)
-                            .rounded(scale::RADIUS_SM)
-                            .bg(connections::marker_color(&profile, &tokens)),
-                    )
+                    .child(connections::marker(
+                        format!("{scope}-color"),
+                        div().size(scale::SPACE_SM).rounded(scale::RADIUS_SM),
+                        connections::marker_color(&profile, &tokens),
+                        profile.color,
+                        cx,
+                    ))
                     .children(connections::connection_tags(&scope, &profile, &tokens, cx))
             });
             // A dot marks unsaved changes: a shape, not only a color, with a name for assistive
@@ -1920,29 +1921,17 @@ impl Workspace {
             words.push(text.to_string());
         }
         let label = words.join(", ");
-        let bar = if production {
-            bar.bg(tokens.env_prod)
-                .text_color(tokens.status_danger_contrast)
-        } else {
-            bar.bg(tokens.surface_chrome).text_color(tokens.text_muted)
-        };
-        let marker = if production {
-            tokens.status_danger_contrast
-        } else {
-            connections::marker_color(&profile, &tokens)
-        };
-        let tag_color = if production {
-            tokens.status_danger_contrast
-        } else {
-            tokens.text_muted
-        };
+        let colors = connections::status_bar_colors(&profile, &tokens);
         bar.aria_label(label)
-            .child(
-                div()
-                    .size(scale::SPACE_SM)
-                    .rounded(scale::RADIUS_SM)
-                    .bg(marker),
-            )
+            .bg(colors.ground)
+            .text_color(colors.text)
+            .child(connections::marker(
+                "workspace-status-color",
+                div().size(scale::SPACE_SM).rounded(scale::RADIUS_SM),
+                colors.marker,
+                colors.chosen,
+                cx,
+            ))
             .child(div().truncate().child(profile.name.clone()))
             .children(profile.environment.map(|environment| {
                 connections::tag(
@@ -1959,7 +1948,7 @@ impl Workspace {
                 bar.child(connections::tag(
                     "workspace-status-read-only",
                     crate::t!(cx, "connection-tag-read-only"),
-                    tag_color,
+                    colors.text,
                 ))
             })
             .when(protected, |bar| {
