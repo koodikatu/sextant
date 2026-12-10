@@ -249,7 +249,8 @@ async fn every_command_that_applies_is_listed_with_its_shortcut(cx: &mut TestApp
             // watches one, the connection commands apply in the connection list, the form and a
             // connection's tab, not in the empty editor, editing commands (other than Copy,
             // which applies everywhere) need an editor, and the schema browser's commands apply
-            // in a schema browser, except "go to object", which applies everywhere.
+            // in a schema browser, except "go to object" and "show databases", which apply
+            // everywhere.
             .filter(|name| {
                 !matches!(
                     *name,
@@ -274,7 +275,10 @@ async fn every_command_that_applies_is_listed_with_its_shortcut(cx: &mut TestApp
                 ) && !name.starts_with("connections::")
                     && (!name.starts_with("input::") || *name == "input::Copy")
                     && (!name.starts_with("schema_browser::")
-                        || *name == "schema_browser::GoToObject")
+                        || matches!(
+                            *name,
+                            "schema_browser::GoToObject" | "schema_browser::ShowDatabases"
+                        ))
             })
             // The results grid's commands apply only while it has focus, not in the editor,
             // except exporting, which applies everywhere.
