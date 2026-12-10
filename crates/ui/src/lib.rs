@@ -194,8 +194,8 @@ pub fn main_window_options(cx: &App) -> WindowOptions {
         ))),
         // Matches the desktop entry, so Wayland and X11 desktops show its name and icon.
         app_id: Some(APP_ID.to_owned()),
-        // For X11 window managers that cannot match the window to the desktop entry, as with an
-        // uninstalled build.
+        // For X11 window managers and Wayland compositors that cannot match the window to the
+        // desktop entry, as with an uninstalled build (see `app_icon`).
         icon: app_icon::icon(),
         ..Default::default()
     }

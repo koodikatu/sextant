@@ -119,6 +119,7 @@ print_stderr = "deny"
 [patch.crates-io]
 tokio-postgres = { path = "third_party/tokio-postgres" }
 gpui-pre-macos = { path = "third_party/gpui-pre-macos" }
+gpui-pre-linux = { path = "third_party/gpui-pre-linux" }
 
 # Debug builds (the dev and test profiles) keep full debug info only for the workspace's own
 # crates. Dependencies get line tables only: backtraces still show the file and line of every

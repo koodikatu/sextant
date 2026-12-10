@@ -7,7 +7,7 @@
 //! cargo xtask deny                     cargo deny check
 //! cargo xtask secrets                  scan the git history for secrets (gitleaks)
 //! cargo xtask licenses                 generate target/THIRD_PARTY_LICENSES.md (cargo-about)
-//! cargo xtask test [--no-pg|--pg-only] run tests with nextest
+//! cargo xtask test [--no-pg|--pg-only] run tests with nextest, and the patched crates' own tests
 //! cargo xtask coverage [--base <ref>]  run all tests under llvm-cov and enforce the gates
 //! cargo xtask package                  release packages for this platform, in target/package/
 //! cargo xtask version                  print the workspace version
@@ -34,6 +34,11 @@ use anyhow::{Context, Result, bail};
 
 const PG_TESTS: &str = "binary(/^pg_/)";
 
+/// The tests that Sextant's patches add to crates in `third_party/`, which are not workspace
+/// members: the package, the platform it builds on, and a nextest filter that selects the tests.
+const THIRD_PARTY_TESTS: &[(&str, &str, &str)] =
+    &[("gpui-pre-linux", "linux", "test(toplevel_icon)")];
+
 /// Where `cargo xtask licenses` writes the third-party notices, relative to the workspace root.
 const LICENSES_FILE: &str = "target/THIRD_PARTY_LICENSES.md";
 
@@ -58,7 +63,8 @@ fn run(args: Vec<String>) -> Result<()> {
             deny(&root)?;
             secrets(&root)?;
             licenses(&root)?;
-            coverage(&root, base)
+            coverage(&root, base)?;
+            third_party_tests(&root)
         }
         "fmt" => fmt(&root),
         "clippy" => clippy(&root),
@@ -89,7 +95,8 @@ const USAGE: &str = "usage: cargo xtask <ci|fmt|clippy|deny|secrets|licenses|tes
   secrets                    scan the git history for secrets with gitleaks
   licenses                   generate target/THIRD_PARTY_LICENSES.md with cargo-about
   test [--no-pg|--pg-only]   run tests; --pg-only runs only the PostgreSQL integration tests
-                             (they need Docker or Podman; see CONTRIBUTING.md)
+                             (they need Docker or Podman; see CONTRIBUTING.md); without it,
+                             also the tests of Sextant's patches in third_party/
   coverage [--base <ref>]    tests under llvm-cov + total, per-crate and new-code gates
   package                    release packages for this platform in target/package/ (.deb and .rpm, or .dmg)
   version                    print the workspace version";
@@ -265,7 +272,36 @@ fn test(root: &Path, args: &[String]) -> Result<()> {
     if let Some(server) = &server {
         server.configure(&mut cmd);
     }
-    exec(&mut cmd)
+    exec(&mut cmd)?;
+    drop(server);
+    if !matches!(args, [flag] if flag == "--pg-only") {
+        third_party_tests(root)?;
+    }
+    Ok(())
+}
+
+/// Runs the tests that Sextant's patches add to crates in `third_party/` (see its README), on the
+/// platforms those crates build on. `--workspace` leaves them out, and so does coverage.
+fn third_party_tests(root: &Path) -> Result<()> {
+    for &(package, os, filter) in THIRD_PARTY_TESTS {
+        if env::consts::OS == os {
+            exec(&mut cargo(
+                root,
+                &[
+                    "nextest",
+                    "run",
+                    "-p",
+                    package,
+                    "--lib",
+                    "--profile",
+                    nextest_profile(),
+                    "-E",
+                    filter,
+                ],
+            ))?;
+        }
+    }
+    Ok(())
 }
 
 /// Whether any crate has an integration test target named `pg_*`: a `tests/pg_*.rs` file or a
