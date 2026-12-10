@@ -44,9 +44,11 @@ does not match the workspace version.
 starts them on Debian, Fedora and macOS, then creates a **draft** release with the packages,
 `THIRD_PARTY_LICENSES.md`, `SHA256SUMS`, build provenance attestations and notes from `git cliff`.
 
-If it fails, fix the cause on `main` through a PR. Then, with the maintainer's go-ahead, delete
-any draft release and the tag, and tag the fixed commit. Never move a tag that belongs to a
-published release.
+If it fails only because a macOS job never got a runner, the **CI retry** workflow re-runs the
+failed jobs by itself, at most twice, and the re-run creates the draft (CONTRIBUTING.md, "When a
+job never gets a runner"): wait for it. If it fails for any other reason, fix the cause on `main`
+through a PR. Then, with the maintainer's go-ahead, delete any draft release and the tag, and tag
+the fixed commit. Never move a tag that belongs to a published release.
 
 ## 4. Check the draft
 

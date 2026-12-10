@@ -1,19 +1,31 @@
 #!/usr/bin/env bash
-# Re-runs the failed jobs of a CI run when the only reason it failed is that GitHub never gave a
-# job a runner. Called by .github/workflows/ci-retry.yml when a CI run completes.
+# Re-runs the failed jobs of a CI or Release run when the only reason it failed is that GitHub
+# never gave a job a runner. Called by .github/workflows/ci-retry.yml when a run of either
+# workflow completes.
 #
 # GitHub sometimes has no free macOS arm64 runner. It then tries to place the job for about 15
 # minutes and cancels it with the annotation "The job was not acquired by Runner of type hosted
 # even after multiple attempts" (#108). Nothing was built or tested, so `CI passed` fails (see
 # scripts/ci-gate.sh). A new attempt usually gets a runner, so this script asks for one, up to
-# attempt 3 of the run (two automatic re-runs). "Re-run failed jobs" also re-runs `CI passed`,
-# which reads the latest attempt of each job: the run only turns green if the re-run job passes.
+# attempt 3 of the run (two automatic re-runs). "Re-run failed jobs" also re-runs every job that
+# needs a failed one, such as `CI passed`, which reads the latest attempt of each job: the run
+# only turns green if the re-run job passes.
+#
+# A Release run (#112) is handled the same way. Its macOS jobs (`package (macos-arm64)`,
+# `install (macos-15)`, `install (macos-26)`) are the ones that go without a runner; the jobs
+# that need them, `checksums and release notes` and `draft GitHub release`, are then skipped.
+# Skipped jobs are not failures: they never ran, and the re-run runs them. That is also why a
+# tag release is safe to re-run: the draft release is created only by `draft GitHub release`,
+# which needs every packaging and install job, so in a run that failed only for want of a runner
+# it never ran, and the re-run creates the one draft. A run in which it ran and failed has a real
+# failure and is never retried. On top of that, the job refuses to create a second release for a
+# tag that has one already.
 #
 # It never re-runs a run that:
 #   - belongs to the merge queue: the queue has already removed the PR, so a re-run cannot help;
 #   - failed for any other reason too: a real failure needs a fix, not a retry;
-#   - has been superseded by a newer CI run of the same branch and event: re-running it would
-#     cancel the newer run, which shares its concurrency group;
+#   - has been superseded by a newer run of the same workflow, branch and event: re-running it
+#     would cancel the newer run, which shares its concurrency group;
 #   - is running again already, or has used up its attempts.
 #
 # Usage:
@@ -25,8 +37,8 @@
 #       Prints the decision without calling the API: `retry: <why>` or `skip: <why>`.
 #       <run-json> is the run object from the API, <jobs-json> the array of its jobs (latest
 #       attempt of each), each with an `annotations` array of `{"message": ...}` objects for the
-#       jobs that never started; <newest-run-id> is the id of the newest CI run of the same branch
-#       and event.
+#       jobs that never started; <newest-run-id> is the id of the newest run of the same
+#       workflow, branch and event.
 set -euo pipefail
 
 max_attempts=3
@@ -73,9 +85,11 @@ decide() {
     return
   fi
 
+  # Skipped jobs never ran: their `if` was false, or a job they need did not succeed, and that
+  # job is in the list itself.
   local failed others
-  failed=$(jq -c --arg gate "$gate_name" \
-    '[.[] | select(.name != $gate and .conclusion != "success")]' <<<"$jobs")
+  failed=$(jq -c --arg gate "$gate_name" '[.[] | select(.name != $gate
+    and .conclusion != "success" and .conclusion != "skipped")]' <<<"$jobs")
   if [ "$(jq 'length' <<<"$failed")" -eq 0 ]; then
     echo "skip: no job besides \"$gate_name\" failed"
     return
@@ -115,7 +129,8 @@ run() {
   decision=$(decide "$run" "$jobs" "$newest")
   echo "$decision"
   if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
-    echo "CI run $id, attempt $(jq -r '.run_attempt' <<<"$run"): $decision" >>"$GITHUB_STEP_SUMMARY"
+    echo "$(jq -r '.name' <<<"$run") run $id, attempt $(jq -r '.run_attempt' <<<"$run"):" \
+      "$decision" >>"$GITHUB_STEP_SUMMARY"
   fi
   case $decision in
     retry:*)

@@ -1,16 +1,18 @@
 name: CI retry
 
-# When GitHub never gives a CI job a runner (it happens to macOS arm64 jobs when GitHub is short of
-# them), the job is cancelled after about 15 minutes and `CI passed` fails. This workflow re-runs
-# the failed jobs of such a run, at most twice, and only when nothing else failed. See
-# scripts/ci-retry.sh for the rules and CONTRIBUTING.md ("When a job never gets a runner").
+# When GitHub never gives a job a runner (it happens to macOS arm64 jobs when GitHub is short of
+# them), the job is cancelled after about 15 minutes and the run fails: `CI passed` in CI, the
+# packaging dry run or the tag release in Release. This workflow re-runs the failed jobs of such
+# a run, at most twice, and only when nothing else failed. See scripts/ci-retry.sh for the rules
+# (and why re-running a tag release is safe) and CONTRIBUTING.md ("When a job never gets a
+# runner").
 #
 # `workflow_run` runs the workflow file and scripts of the default branch, with this repository's
 # token, also for runs from forks. It never checks out or runs code from the pull request: it only
 # reads the run through the API and asks GitHub to re-run it.
 on:
   workflow_run:
-    workflows: [CI]
+    workflows: [CI, Release]
     types: [completed]
 
 permissions: {}
