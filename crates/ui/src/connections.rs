@@ -30,7 +30,7 @@ pub use manager::{
 };
 pub use problem::ConnectionFailure;
 pub use prompt::{PasswordPrompt, open_password_prompt};
-pub use tab::{ConnectionTab, ConnectionTabEvent};
+pub use tab::{ConnectionTab, ConnectionTabEvent, reconnect};
 
 use crate::commands::{self, CommandSpec};
 use crate::t;
@@ -61,6 +61,8 @@ actions!(
         TestConnection,
         /// Close the connection of the active tab.
         Disconnect,
+        /// Open the connection of the active tab again, with its saved settings.
+        Reconnect,
     ]
 );
 
@@ -96,6 +98,9 @@ pub(crate) fn init(cx: &mut App) {
                 .default_keys(&["secondary-t"]),
             CommandSpec::new(Disconnect, |cx| t!(cx, "command-disconnect"))
                 .context(crate::workspace::KEY_CONTEXT),
+            CommandSpec::new(Reconnect, |cx| t!(cx, "command-reconnect"))
+                .context(crate::workspace::KEY_CONTEXT)
+                .default_keys(&["secondary-shift-r"]),
         ],
     );
 }

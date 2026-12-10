@@ -787,3 +787,52 @@ async fn the_form_keeps_choices_and_forgets_a_stale_test_result(cx: &mut TestApp
     assert!(!advanced);
     assert!(!app.shows(cx, "connection-test-status"));
 }
+
+#[gpui_kit::test]
+async fn editing_a_closed_connection_needs_no_reconnect(cx: &mut TestAppContext) {
+    let app = Harness::open(cx).await;
+    let id = app
+        .create(cx, profile("Orders", "orders.example.test"), None)
+        .await;
+    app.workspace(cx, |workspace, window, cx| {
+        workspace.open_connection_tab(id.clone(), window, cx)
+    });
+
+    // The next connection uses the new host anyway: nothing to point out.
+    app.window(cx, |window, cx| open_editor(Some(id.clone()), window, cx));
+    app.render(cx);
+    app.click(cx, "connection-field-host");
+    app.press(cx, "secondary-a");
+    app.type_text(cx, "replica.example.test");
+    app.press(cx, "secondary-s");
+    assert!(!app.shows(cx, "connection-editor"));
+    assert_eq!(app.profiles(cx)[0].1.host, "replica.example.test");
+    assert!(!cx.update(|cx| manager(cx).read(cx).is_outdated(&id)));
+    assert!(!app.shows(cx, "connection-outdated-reconnect"));
+    assert!(!app.shows(cx, "connection-tab-outdated"));
+    assert_eq!(
+        app.label(cx, "connection-tab-reconnect").as_deref(),
+        Some("Connect")
+    );
+}
+
+#[gpui_kit::test]
+fn reconnect_is_a_workspace_command_with_a_shortcut(cx: &mut TestAppContext) {
+    cx.update(crate::init);
+    cx.update(|cx| {
+        let keymap = cx.key_bindings();
+        let keymap = keymap.borrow();
+        let binding = keymap
+            .bindings_for_action(&Reconnect)
+            .next()
+            .unwrap_or_else(|| panic!("Reconnect has no binding"));
+        let keys = binding.keystrokes();
+        assert_eq!(keys.len(), 1);
+        assert_eq!(keys[0].key(), "r");
+        assert!(keys[0].modifiers().shift);
+        assert_eq!(
+            binding.predicate().map(|p| p.to_string()).as_deref(),
+            Some(crate::workspace::KEY_CONTEXT)
+        );
+    });
+}

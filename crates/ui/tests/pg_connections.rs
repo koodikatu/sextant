@@ -1,6 +1,7 @@
 //! The connection manager against a real PostgreSQL server: testing settings in the form,
-//! saving and opening a connection with Enter, and asking for a password the server needs.
-//! The UI runs headless; the connections are real.
+//! saving and opening a connection with Enter, asking for a password the server needs, and
+//! reconnecting an open connection whose settings were edited. The UI runs headless; the
+//! connections are real.
 
 // The harness and fake keychain below are helpers shared by the tests, which clippy doesn't count
 // as test code; a failed setup step should fail the test loudly.
@@ -10,13 +11,17 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use gpui_kit::test::TestWindowExt as _;
-use gpui_kit::{AnyWindowHandle, App, AppContext as _, ElementId, Entity, TestAppContext, Window};
+use gpui_kit::{
+    AnyWindowHandle, App, AppContext as _, Context, ElementId, Entity, TestAppContext, Window,
+};
 use sextant_core::connection::{ConnectionProfile, ProfileId, SslMode};
 use sextant_core::secret::Secret;
+use sextant_core::transaction::TransactionState;
+use sextant_pg::sql::Script;
 use sextant_pg::test_support::TestDatabase;
-use sextant_pg::{ConnectParams, ConnectProblem, Encryption};
+use sextant_pg::{ConnectParams, ConnectProblem, Connection, Encryption, Event};
 use sextant_store::keychain::{Keychain, KeychainError};
-use sextant_store::profiles::PROFILES_FILE;
+use sextant_store::profiles::{PROFILES_FILE, PasswordChange};
 use sextant_ui::connections::{self, SessionState, TestStatus};
 use sextant_ui::workspace::{Area, Workspace};
 use tempfile::TempDir;
@@ -101,6 +106,19 @@ impl Database {
         profile.user = params.user.clone();
         profile.tls.mode = SslMode::Disable;
         profile
+    }
+
+    /// How many rows of `table` another session sees: only committed ones.
+    fn committed_rows(&self, table: &str) -> i64 {
+        let db = self.db.as_ref().unwrap();
+        self.runtime.block_on(async {
+            let client = db.connect().await.unwrap();
+            client
+                .query_one(&format!("SELECT count(*) FROM {table}"), &[])
+                .await
+                .unwrap()
+                .get(0)
+        })
     }
 
     fn password(&self) -> String {
@@ -198,6 +216,60 @@ impl Harness {
         id
     }
 
+    /// Saves `profile` with the database's password, opens its connection in this window and
+    /// waits until it is open.
+    async fn connect(
+        &self,
+        cx: &mut TestAppContext,
+        db: &Database,
+        profile: ConnectionProfile,
+    ) -> (ProfileId, Arc<Connection>) {
+        let password = Some(Secret::new(db.password()));
+        let creating = cx.update(|cx| {
+            connections::manager(cx).update(cx, |manager, cx| manager.create(profile, password, cx))
+        });
+        let id = creating.await.unwrap();
+        let origin = Some(self.window);
+        let opening = cx.update(|cx| {
+            connections::manager(cx)
+                .update(cx, |manager, cx| manager.open(id.clone(), None, origin, cx))
+        });
+        opening.await;
+        self.render(cx);
+        let Some(SessionState::Open(connection)) = self.state(cx, &id) else {
+            panic!("the connection opened")
+        };
+        assert!(self.shows(cx, "connection-tab"));
+        (id, connection)
+    }
+
+    /// Opens the form of the saved connection `id`, changes it with `change`, and saves it
+    /// with `keys`.
+    fn edit(
+        &self,
+        cx: &mut TestAppContext,
+        id: &ProfileId,
+        keys: &str,
+        change: impl FnOnce(
+            &mut connections::ConnectionEditor,
+            &mut Window,
+            &mut Context<connections::ConnectionEditor>,
+        ),
+    ) {
+        self.window(cx, |window, cx| {
+            let editor = connections::open_editor(Some(id.clone()), window, cx).unwrap();
+            editor.update(cx, |editor, cx| change(editor, window, cx));
+        });
+        self.render(cx);
+        self.press(cx, keys);
+        assert!(!self.shows(cx, "connection-editor"), "the form closed");
+    }
+
+    /// Whether `id`'s open connection uses settings that are no longer the saved ones.
+    fn is_outdated(&self, cx: &mut TestAppContext, id: &ProfileId) -> bool {
+        cx.update(|cx| connections::manager(cx).read(cx).is_outdated(id))
+    }
+
     fn state(&self, cx: &mut TestAppContext, id: &ProfileId) -> Option<SessionState> {
         cx.update(|cx| connections::manager(cx).read(cx).state(id).cloned())
     }
@@ -235,6 +307,48 @@ async fn wait_until<T: 'static>(
         }
         changes.recv().await;
     }
+}
+
+/// Waits until `id`'s connection is open in a session other than the server process
+/// `before`, and returns it.
+async fn wait_for_reconnect(
+    cx: &mut TestAppContext,
+    id: &ProfileId,
+    before: u32,
+) -> Arc<Connection> {
+    let manager = cx.update(|cx| connections::manager(cx));
+    wait_until(cx, &manager, |manager, _| {
+        matches!(
+            manager.state(id),
+            Some(SessionState::Open(open)) if open.user().process_id() != before
+        )
+    })
+    .await;
+    match cx.update(|cx| manager.read(cx).state(id).cloned()) {
+        Some(SessionState::Open(connection)) => connection,
+        _ => panic!("the connection reopened"),
+    }
+}
+
+/// Runs `sql` on `connection`'s user session to the end.
+async fn run(connection: &Connection, sql: &str) {
+    let mut execution = connection.user().execute(Script::new(sql));
+    while let Some(event) = execution.next().await {
+        if let Event::Finished { result, .. } = event {
+            assert!(result.is_ok(), "{sql}");
+        }
+    }
+}
+
+/// Waits until `id`'s transaction state, as the manager follows it, is `state`.
+async fn wait_for_transaction(cx: &mut TestAppContext, id: &ProfileId, state: TransactionState) {
+    let manager = cx.update(|cx| connections::manager(cx));
+    wait_until(cx, &manager, |manager, _| {
+        manager
+            .transaction(id)
+            .is_some_and(|status| status.state == state && status.ending.is_none())
+    })
+    .await;
 }
 
 /// Waits until the connection `id` is no longer connecting.
@@ -440,4 +554,149 @@ async fn a_password_the_server_asks_for_is_prompted_and_kept_for_the_session(
     app.render(cx);
     assert!(matches!(app.state(cx, &id), Some(SessionState::Open(_))));
     assert!(!app.shows(cx, "connection-password-prompt"));
+}
+
+#[gpui_kit::test]
+async fn editing_an_open_connection_offers_to_reconnect_with_the_new_settings(
+    cx: &mut TestAppContext,
+) {
+    let db = Database::create();
+    let app = Harness::open(cx).await;
+    let (id, before) = app.connect(cx, &db, db.profile("Shop")).await;
+    assert!(!before.user().is_read_only());
+
+    // A new name applies to the open connection at once: nothing to reconnect.
+    app.window(cx, |window, cx| {
+        connections::open_editor(Some(id.clone()), window, cx).unwrap();
+    });
+    app.render(cx);
+    app.click(cx, "connection-field-name");
+    app.press(cx, "secondary-a");
+    app.type_text(cx, "Orders");
+    app.press(cx, "secondary-s");
+    assert!(!app.shows(cx, "connection-editor"));
+    assert!(!app.is_outdated(cx, &id));
+    assert!(!app.shows(cx, "connection-tab-outdated"));
+    assert!(!app.shows(cx, "connection-outdated-reconnect"));
+    assert_eq!(
+        app.label(cx, "connection-tab-reconnect").as_deref(),
+        Some("Reconnect")
+    );
+    assert_eq!(
+        app.label(cx, "connection-tab-banner").as_deref(),
+        Some("Orders")
+    );
+
+    // Read-only is set when the session starts: the open one keeps the old setting, and says
+    // so on its tab and in a notification.
+    app.edit(cx, &id, "secondary-s", |editor, _, cx| {
+        editor.set_read_only(true, cx)
+    });
+    assert!(app.is_outdated(cx, &id));
+    assert_eq!(
+        app.label(cx, "connection-tab-outdated").as_deref(),
+        Some(
+            "The settings were changed. This connection still uses the ones it was opened \
+             with until it reconnects."
+        )
+    );
+    assert_eq!(
+        app.label(cx, "connection-tab-reconnect").as_deref(),
+        Some("Reconnect now")
+    );
+    assert_eq!(
+        app.label(cx, "connection-outdated-reconnect").as_deref(),
+        Some("Reconnect now")
+    );
+    assert!(
+        matches!(app.state(cx, &id), Some(SessionState::Open(open)) if Arc::ptr_eq(&open, &before))
+    );
+
+    // Changing it back needs no reconnect any more.
+    app.edit(cx, &id, "secondary-s", |editor, _, cx| {
+        editor.set_read_only(false, cx)
+    });
+    assert!(!app.is_outdated(cx, &id));
+    assert!(!app.shows(cx, "connection-tab-outdated"));
+    app.edit(cx, &id, "secondary-s", |editor, _, cx| {
+        editor.set_read_only(true, cx)
+    });
+
+    // The notification's action reconnects with the saved settings, at once: no transaction
+    // is open.
+    app.click(cx, "connection-outdated-reconnect");
+    assert!(!app.shows(cx, "ok"), "nothing to warn about");
+    let after = wait_for_reconnect(cx, &id, before.user().process_id()).await;
+    app.render(cx);
+    assert!(after.user().is_read_only());
+    assert!(!app.is_outdated(cx, &id));
+    assert!(!app.shows(cx, "connection-tab-outdated"));
+    assert_eq!(
+        app.label(cx, "connection-tab-reconnect").as_deref(),
+        Some("Reconnect")
+    );
+}
+
+#[gpui_kit::test]
+async fn reconnecting_for_new_settings_asks_before_closing_an_open_transaction(
+    cx: &mut TestAppContext,
+) {
+    let db = Database::create();
+    let app = Harness::open(cx).await;
+    let (id, before) = app.connect(cx, &db, db.profile("Shop")).await;
+    run(&before, "CREATE TABLE notes (id int)").await;
+    run(&before, "BEGIN; INSERT INTO notes VALUES (1)").await;
+    wait_for_transaction(cx, &id, TransactionState::InTransaction).await;
+
+    // A new password is only used by the next session.
+    let profile = cx.update(|cx| connections::manager(cx).read(cx).profile(&id).cloned());
+    let updating = cx.update(|cx| {
+        connections::manager(cx).update(cx, |manager, cx| {
+            let password = PasswordChange::Set(Secret::new(db.password()));
+            manager.update(id.clone(), profile.unwrap(), password, cx)
+        })
+    });
+    updating.await.unwrap();
+    app.render(cx);
+    assert!(app.is_outdated(cx, &id));
+    assert!(app.shows(cx, "connection-tab-outdated"));
+
+    // Save and connect on an open connection reconnects it, but asks first: cancelling keeps
+    // the session and its transaction.
+    app.edit(cx, &id, "secondary-enter", |editor, _, cx| {
+        editor.set_read_only(true, cx)
+    });
+    assert_eq!(
+        app.label(cx, "ok").as_deref(),
+        Some("Roll back and reconnect")
+    );
+    app.press(cx, "escape");
+    assert!(!app.shows(cx, "ok"));
+    assert!(
+        matches!(app.state(cx, &id), Some(SessionState::Open(open)) if Arc::ptr_eq(&open, &before))
+    );
+    assert_eq!(before.user().transaction(), TransactionState::InTransaction);
+    assert!(app.is_outdated(cx, &id));
+
+    // The Reconnect command asks too; confirming rolls back and reconnects with the new
+    // settings.
+    cx.update_window(app.window, |_, window, cx| {
+        app.workspace.update(cx, |workspace, cx| {
+            workspace.focus_area(Area::Sidebar, window, cx)
+        })
+    })
+    .unwrap();
+    app.press(cx, "secondary-shift-r");
+    assert_eq!(
+        app.label(cx, "ok").as_deref(),
+        Some("Roll back and reconnect")
+    );
+    app.click(cx, "ok");
+    let after = wait_for_reconnect(cx, &id, before.user().process_id()).await;
+    app.render(cx);
+    assert!(after.user().is_read_only());
+    assert_eq!(after.user().transaction(), TransactionState::Idle);
+    assert!(!app.is_outdated(cx, &id));
+    assert!(!app.shows(cx, "connection-tab-outdated"));
+    assert_eq!(db.committed_rows("notes"), 0);
 }

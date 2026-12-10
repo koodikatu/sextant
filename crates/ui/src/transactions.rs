@@ -150,8 +150,10 @@ fn notify_error(message: SharedString, window: &mut Window, cx: &mut App) {
 pub enum Closing {
     /// Its last tab closes: the transaction would stay open, out of sight.
     LastTab,
-    /// It is disconnected or reconnected: the server rolls the transaction back.
+    /// It is disconnected: the server rolls the transaction back.
     Connection,
+    /// It is closed and opened again: the server rolls the transaction back.
+    Reconnect,
     /// The window that shows it closes.
     Window,
     /// The app quits.
@@ -197,6 +199,10 @@ pub fn confirm_closing(
         Closing::Connection => (
             t!(cx, "transaction-disconnect-description"),
             t!(cx, "transaction-disconnect-confirm"),
+        ),
+        Closing::Reconnect => (
+            t!(cx, "transaction-reconnect-description"),
+            t!(cx, "transaction-reconnect-confirm"),
         ),
         Closing::Window => (
             t!(cx, "transaction-close-window-description"),

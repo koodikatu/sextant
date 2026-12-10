@@ -1,7 +1,9 @@
 //! The tab of an opened connection: the connection's environment on a band across the top,
 //! which server it is on and how it is encrypted, and, while it is open, its schema browser.
 
+use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::notification::{Notification, NotificationType};
 use gpui_kit::component::{Sizable as _, h_flex, v_flex};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -116,21 +118,7 @@ impl ConnectionTab {
 
     /// Opens the connection again. An open transaction is rolled back, after a warning.
     fn reconnect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let id = self.id.clone();
-        let manager = self.manager.clone();
-        transactions::confirm_closing(
-            &self.id.clone(),
-            Closing::Connection,
-            window,
-            cx,
-            move |window, cx| {
-                let origin = Some(window.window_handle());
-                manager.update(cx, |manager, cx| {
-                    manager.disconnect(&id, cx);
-                    manager.open(id, None, origin, cx).detach();
-                });
-            },
-        );
+        reconnect(&self.id.clone(), window, cx);
     }
 
     /// Closes the connection. An open transaction is rolled back, after a warning.
@@ -182,6 +170,7 @@ impl Render for ConnectionTab {
                 .track_focus(&self.focus_handle);
         };
         let state = manager.state(&self.id).cloned();
+        let outdated = manager.is_outdated(&self.id);
         let target = sextant_store::import::default_name(&profile);
 
         let banner_text = if is_production(&profile) {
@@ -278,7 +267,10 @@ impl Render for ConnectionTab {
             .child(
                 Button::new("connection-tab-reconnect")
                     .small()
-                    .label(if connected {
+                    .when(outdated, |button| button.primary())
+                    .label(if outdated {
+                        t!(cx, "connection-reconnect-now")
+                    } else if connected {
                         t!(cx, "connection-reconnect")
                     } else {
                         t!(cx, "connection-connect")
@@ -323,6 +315,23 @@ impl Render for ConnectionTab {
                         )
                         .child(buttons),
                 )
+                .when(outdated, |tab| {
+                    let hint = t!(cx, "connection-outdated");
+                    tab.child(
+                        div()
+                            .id("connection-tab-outdated")
+                            .test_support()
+                            .role(Role::Status)
+                            .aria_label(hint.clone())
+                            .flex_none()
+                            .px(scale::SPACE_MD)
+                            .py(scale::SPACE_XS)
+                            .border_b(scale::SIZE_BORDER)
+                            .border_color(tokens.border_subtle)
+                            .text_color(tokens.status_warning)
+                            .child(hint),
+                    )
+                })
                 .child(div().flex_1().min_h_0().child(browser.view.clone())),
             _ => tab.child(
                 v_flex()
@@ -335,6 +344,65 @@ impl Render for ConnectionTab {
             ),
         }
     }
+}
+
+/// Closes `id`'s connection, if it is open, and opens it again with its saved settings. An
+/// open transaction is rolled back, after a warning; cancelling the warning changes nothing.
+///
+/// Don't call this while updating the [`ConnectionManager`]: it may update it before
+/// returning.
+pub fn reconnect(id: &ProfileId, window: &mut Window, cx: &mut App) {
+    let manager = manager(cx);
+    let reopened = id.clone();
+    transactions::confirm_closing(id, Closing::Reconnect, window, cx, move |window, cx| {
+        let origin = Some(window.window_handle());
+        manager.update(cx, |manager, cx| {
+            manager.disconnect(&reopened, cx);
+            manager.open(reopened, None, origin, cx).detach();
+        });
+    });
+}
+
+/// Marks the notification that offers to reconnect a connection whose settings changed, so a
+/// newer one for the same connection replaces it.
+struct OutdatedNotice;
+
+/// Tells the user, in `window`, that `id`'s open connection still uses the settings it was
+/// opened with, and offers to reconnect it with the saved ones. Does nothing when the
+/// connection already uses them.
+pub(crate) fn offer_reconnect(id: &ProfileId, window: &mut Window, cx: &mut App) {
+    let manager = manager(cx);
+    let name = {
+        let manager = manager.read(cx);
+        if !manager.is_outdated(id) {
+            return;
+        }
+        manager
+            .profile(id)
+            .map(|profile| profile.name.clone())
+            .unwrap_or_default()
+    };
+    let label = t!(cx, "connection-reconnect-now");
+    let id = id.clone();
+    let note = Notification::new()
+        .with_type(NotificationType::Warning)
+        .id1::<OutdatedNotice>(SharedString::from(id.as_str().to_owned()))
+        .title(t!(cx, "connection-outdated-title", name = name.as_str()))
+        .message(t!(cx, "connection-outdated-message"))
+        .action(move |_, _, cx| {
+            let id = id.clone();
+            Button::new("connection-outdated-reconnect")
+                .primary()
+                .label(label.clone())
+                .on_click(cx.listener(move |notification, _, window, cx| {
+                    notification.dismiss(window, cx);
+                    // It may have been reconnected, or closed, since.
+                    if super::manager(cx).read(cx).is_outdated(&id) {
+                        reconnect(&id, window, cx);
+                    }
+                }))
+        });
+    window.push_notification(note, cx);
 }
 
 /// Why a connection was lost, described for the user.

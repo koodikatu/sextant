@@ -453,6 +453,8 @@ command-save-and-connect = Save and connect
 command-test-connection = Test connection
 # Closes the connection of the active tab.
 command-disconnect = Disconnect
+# Closes the connection of the active tab and opens it again, with its saved settings.
+command-reconnect = Reconnect
 # Opens the user's keymap file, where shortcuts are changed, in the system's text editor.
 command-open-keymap-file = Open keymap file
 # Opens the keyboard shortcuts view in a tab, where every command's shortcuts can be changed.
@@ -913,6 +915,8 @@ connection-save = Save
 connection-save-and-connect = Save and connect
 connection-connect = Connect
 connection-reconnect = Reconnect
+# Opens the connection again, so it uses the settings that were just saved.
+connection-reconnect-now = Reconnect now
 
 # Shown while a test connects.
 connection-test-running = Connecting to { $host }:{ $port }…
@@ -993,6 +997,11 @@ connection-tab-connected = Connected to PostgreSQL { $version }.
 connection-tab-closed = Not connected.
 # $reason says why, such as "the server closed the connection".
 connection-tab-lost = The connection was lost: { $reason }.
+# Shown on the tab of an open connection whose saved settings changed after it was opened.
+connection-outdated = The settings were changed. This connection still uses the ones it was opened with until it reconnects.
+# Shown after saving changes to a connection that is open.
+connection-outdated-title = "{ $name }" still uses its previous settings
+connection-outdated-message = The new settings apply when it reconnects.
 connection-lost-terminated = the server ended the session ({ $message })
 connection-lost-network = a network error ({ $detail })
 connection-lost-closed = the server closed the connection
@@ -1353,9 +1362,12 @@ transaction-close-changes-title = "{ $name }" has uncommitted changes
 # When its last tab closes. Confirming rolls the transaction back.
 transaction-close-tab-description = Closing the last tab rolls the transaction back, and its changes are lost. To keep them, cancel and commit first.
 transaction-close-tab-confirm = Roll back and close
-# When it is disconnected or reconnected. Confirming rolls the transaction back.
+# When it is disconnected. Confirming rolls the transaction back.
 transaction-disconnect-description = Disconnecting rolls the transaction back, and its changes are lost. To keep them, cancel and commit first.
 transaction-disconnect-confirm = Roll back and disconnect
+# When it is closed and opened again, such as to use changed settings. Confirming rolls the transaction back.
+transaction-reconnect-description = Reconnecting rolls the transaction back, and its changes are lost. To keep them, cancel and commit first.
+transaction-reconnect-confirm = Roll back and reconnect
 # When the window closes. Confirming rolls the transaction back.
 transaction-close-window-description = Closing the window rolls the transaction back, and its changes are lost. To keep them, cancel and commit first.
 transaction-close-window-confirm = Roll back and close

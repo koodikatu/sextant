@@ -29,6 +29,7 @@ use sextant_store::profiles::PasswordChange;
 use super::form::{ConnectionForm, Field, FieldError, Protection};
 use super::manager::{StoreFailure, manager};
 use super::problem::ConnectionFailure;
+use super::tab::{offer_reconnect, reconnect};
 use super::{
     EDITOR_CONTEXT, SaveAndConnect, SaveConnection, TestConnection, environment_color,
     environment_name, is_production, production_band,
@@ -396,6 +397,10 @@ impl ConnectionEditor {
     }
 
     /// Saves the connection, closes the form, and opens the connection if `connect`.
+    ///
+    /// When the connection is open and a setting it was opened with changed, `connect` opens
+    /// it again, after a warning if a transaction is open. Without `connect`, a notification
+    /// offers to.
     pub fn save(&mut self, connect: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.saving {
             return;
@@ -428,11 +433,17 @@ impl ConnectionEditor {
                     Ok(id) => {
                         this.cancel_test(cx);
                         window.close_dialog(cx);
-                        if connect {
+                        // An open connection keeps the settings it was opened with.
+                        let outdated = manager.read(cx).is_outdated(&id);
+                        if connect && outdated {
+                            reconnect(&id, window, cx);
+                        } else if connect {
                             let origin = Some(window.window_handle());
                             manager
                                 .update(cx, |manager, cx| manager.open(id, None, origin, cx))
                                 .detach();
+                        } else if outdated {
+                            offer_reconnect(&id, window, cx);
                         }
                     }
                     Err(failure) => this.save_failure = Some(failure),
