@@ -154,6 +154,8 @@ pub enum Closing {
     Connection,
     /// The window that shows it closes.
     Window,
+    /// The app quits.
+    Quit,
 }
 
 /// Runs `then` at once if `id`'s connection has no open transaction. Otherwise asks first: the
@@ -199,6 +201,10 @@ pub fn confirm_closing(
         Closing::Window => (
             t!(cx, "transaction-close-window-description"),
             t!(cx, "transaction-close-window-confirm"),
+        ),
+        Closing::Quit => (
+            t!(cx, "transaction-quit-description"),
+            t!(cx, "transaction-quit-confirm"),
         ),
     };
     let cancel = t!(cx, "connection-cancel");

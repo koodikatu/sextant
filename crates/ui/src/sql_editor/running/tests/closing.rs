@@ -63,7 +63,7 @@ impl Harness {
 fn quit(app: &Harness, cx: &mut TestAppContext) -> Rc<Cell<bool>> {
     let quit = Rc::new(Cell::new(false));
     let quitting = quit.clone();
-    cx.update(|cx| crate::workspace::quit_after_asking(cx, move |_| quitting.set(true)));
+    cx.update(|cx| crate::confirm_quit(cx, move |_| quitting.set(true)));
     app.render(cx);
     quit
 }

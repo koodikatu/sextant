@@ -1,6 +1,6 @@
 # ADR 0019: Autocomplete analyzes SQL in the pg crate and suggests from a per-connection cache
 
-- Status: accepted
+- Status: accepted; the per-connection cache is replaced by the shared schema model of ADR 0022
 - Date: 2026-12-09
 
 ## Context

@@ -4,7 +4,8 @@
 //!
 //! 1. editors with unsaved changes;
 //! 2. rows of the results with changes that were not applied;
-//! 3. open transactions (closing the window only; see [`Workspace::request_close_window`]).
+//! 3. open transactions ([`Workspace::request_close_window`] when closing the window,
+//!    [`crate::confirm_quit`] when quitting).
 //!
 //! A question is skipped when there is nothing to lose. Canceling any of them stops there and
 //! keeps everything; agreeing goes on to the next one, and the last one closes.
@@ -15,9 +16,10 @@ use gpui_kit::{
 
 use super::{Area, Workspace, of_window};
 
-/// What is about to close, once the user agrees to lose what it would lose.
+/// What the user is about to do that loses what was not saved or applied: it names the answer
+/// that does it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AfterDiscard {
+pub enum Discarding {
     /// Close the window.
     CloseWindow,
     /// Quit the application.
@@ -86,7 +88,7 @@ fn close_after_asking(workspace: WeakEntity<Workspace>, window: &mut Window, cx:
     };
     ask_unsaved(
         unsaved,
-        AfterDiscard::CloseWindow,
+        Discarding::CloseWindow,
         window,
         cx,
         Box::new(move |window, cx| {
@@ -100,7 +102,7 @@ fn close_after_asking(workspace: WeakEntity<Workspace>, window: &mut Window, cx:
             ask_staged(
                 &workspace,
                 staged,
-                AfterDiscard::CloseWindow,
+                Discarding::CloseWindow,
                 window,
                 cx,
                 Box::new(move |window, cx| {
@@ -118,8 +120,9 @@ fn close_after_asking(workspace: WeakEntity<Workspace>, window: &mut Window, cx:
     );
 }
 
-/// Asks the closing questions for every main window, then calls `quit`. Each question shows
-/// once, in the first window it concerns, and counts what every window would lose.
+/// Asks the first two questions before quitting, for every main window, then calls `quit`:
+/// [`crate::confirm_quit`] goes on with open transactions. Each question shows once, in the
+/// first window it concerns, and counts what every window would lose.
 pub(crate) fn quit_after_asking(cx: &mut App, quit: impl FnOnce(&mut App) + 'static) {
     let windows = main_windows(cx);
     let counts: Vec<_> = windows
@@ -128,7 +131,7 @@ pub(crate) fn quit_after_asking(cx: &mut App, quit: impl FnOnce(&mut App) + 'sta
         .collect();
     let then: Box<dyn FnOnce(&mut App)> = Box::new(move |cx| ask_staged_before_quitting(cx, quit));
     ask_in_first_window(counts, cx, then, |unsaved, _, window, cx, then| {
-        ask_unsaved(unsaved, AfterDiscard::Quit, window, cx, then);
+        ask_unsaved(unsaved, Discarding::Quit, window, cx, then);
     });
 }
 
@@ -151,7 +154,7 @@ fn ask_staged_before_quitting(cx: &mut App, quit: impl FnOnce(&mut App) + 'stati
             else {
                 return;
             };
-            ask_staged(&workspace, staged, AfterDiscard::Quit, window, cx, then);
+            ask_staged(&workspace, staged, Discarding::Quit, window, cx, then);
         },
     );
 }
@@ -214,20 +217,14 @@ fn main_windows(cx: &mut App) -> Vec<(AnyWindowHandle, Entity<Workspace>)> {
 
 /// Asks whether to lose the unsaved changes of `unsaved` editors, and runs `then` if the user
 /// agrees. Runs `then` at once if there are none.
-fn ask_unsaved(
-    unsaved: usize,
-    closing: AfterDiscard,
-    window: &mut Window,
-    cx: &mut App,
-    then: Then,
-) {
+fn ask_unsaved(unsaved: usize, closing: Discarding, window: &mut Window, cx: &mut App, then: Then) {
     if unsaved == 0 {
         then(window, cx);
         return;
     }
     let discard = match closing {
-        AfterDiscard::CloseWindow => crate::t!(cx, "workspace-discard-close-window"),
-        AfterDiscard::Quit => crate::t!(cx, "workspace-discard-quit"),
+        Discarding::CloseWindow => crate::t!(cx, "workspace-discard-close-window"),
+        Discarding::Quit => crate::t!(cx, "workspace-discard-quit"),
     };
     let answers = [
         PromptButton::new(discard),
@@ -255,7 +252,7 @@ fn ask_unsaved(
 fn ask_staged(
     workspace: &WeakEntity<Workspace>,
     staged: usize,
-    closing: AfterDiscard,
+    closing: Discarding,
     window: &mut Window,
     cx: &mut App,
     then: Then,
@@ -265,11 +262,11 @@ fn ask_staged(
         return;
     }
     let (detail, discard) = match closing {
-        AfterDiscard::CloseWindow => (
+        Discarding::CloseWindow => (
             crate::t!(cx, "workspace-staged-close-window-detail"),
             crate::t!(cx, "workspace-staged-close-window"),
         ),
-        AfterDiscard::Quit => (
+        Discarding::Quit => (
             crate::t!(cx, "workspace-staged-quit-detail"),
             crate::t!(cx, "workspace-staged-quit"),
         ),

@@ -11,13 +11,14 @@ use gpui_kit::{
     SharedString, Subscription, TestSupportExt as _, Window, div, prelude::*,
 };
 use sextant_core::connection::ProfileId;
-use sextant_core::schema::{DEFAULT_PAGE_SIZE, SchemaObject};
+use sextant_core::schema::SchemaObject;
 use sextant_pg::{Connection, LostReason};
 
 use super::editor::encryption_message;
 use super::manager::{ConnectionManager, SessionState, manager};
 use super::{Disconnect, connection_tags, is_production, marker_color, production_band};
 use crate::schema_browser::{BrowserEvent, SchemaBrowser, SchemaSource};
+use crate::schema_model::schema_model;
 use crate::t;
 use crate::theme::{ActiveTokens as _, scale};
 use crate::transactions::{self, Closing};
@@ -92,8 +93,8 @@ impl ConnectionTab {
         match connection {
             Some(connection) if current != Some(Arc::as_ptr(&connection)) => {
                 let source: Rc<dyn SchemaSource> = Rc::new(connection.introspector());
-                let profile = self.id.clone();
-                let view = cx.new(|cx| SchemaBrowser::new(profile, source, DEFAULT_PAGE_SIZE, cx));
+                let model = schema_model(&self.id, cx);
+                let view = cx.new(|cx| SchemaBrowser::new(model, source, cx));
                 let events = cx.subscribe(&view, |this, _, event: &BrowserEvent, cx| {
                     let BrowserEvent::OpenData { object, sql } = event;
                     cx.emit(ConnectionTabEvent::OpenData {

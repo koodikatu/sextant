@@ -16,7 +16,7 @@ use sextant_core::schema::{
     TableKind,
 };
 use sextant_ui::schema_browser::go_to::{MAX_SHOWN, Ranking, Target, rank};
-use sextant_ui::schema_browser::{Container, Loaded, NodeId, SchemaTree};
+use sextant_ui::schema_browser::{Catalog, Container, Loaded, NodeId, SchemaTree};
 
 const TABLES: u32 = 100_000;
 const PAGE: u32 = 1_000;
@@ -35,11 +35,12 @@ fn table(oid: u32) -> SchemaObject {
     })
 }
 
-/// A tree with one schema whose [`TABLES`] tables are all loaded and shown.
-fn tree() -> SchemaTree {
-    let mut tree = SchemaTree::new(PAGE);
-    tree.start();
-    tree.finish(
+/// A tree with one schema whose [`TABLES`] tables are all loaded and shown, and the catalog
+/// it shows.
+fn tree() -> (SchemaTree, Catalog) {
+    let mut catalog = Catalog::default();
+    catalog.start_first(Container::Root, PAGE);
+    catalog.finish(
         Container::Root,
         Ok(Loaded::Schemas(Page {
             items: vec![Schema {
@@ -51,20 +52,24 @@ fn tree() -> SchemaTree {
             next: None,
         })),
     );
-    tree.expand(NodeId::Schema(SCHEMA));
+    let mut tree = SchemaTree::new();
+    tree.sync(&catalog);
+    tree.expand(NodeId::Schema(SCHEMA), &catalog);
     let folder = Container::Folder(SCHEMA, SchemaObjectKind::Table);
-    tree.expand(NodeId::Folder(SCHEMA, SchemaObjectKind::Table));
+    tree.expand(NodeId::Folder(SCHEMA, SchemaObjectKind::Table), &catalog);
+    catalog.start_first(folder, PAGE);
     for start in (0..TABLES).step_by(PAGE as usize) {
         let items: Vec<_> = (start..start + PAGE).map(table).collect();
         let last = start + PAGE == TABLES;
         let next = (!last).then(|| PageCursor::after(items[items.len() - 1].id()));
-        tree.finish(folder, Ok(Loaded::Objects(Page { items, next })));
+        catalog.finish(folder, Ok(Loaded::Objects(Page { items, next })));
         if !last {
-            tree.load_more(folder);
+            catalog.start_next(folder, PAGE);
         }
     }
+    tree.sync(&catalog);
     assert!(tree.rows().len() > TABLES as usize);
-    tree
+    (tree, catalog)
 }
 
 fn targets() -> Vec<Target> {
@@ -82,12 +87,12 @@ fn targets() -> Vec<Target> {
 }
 
 fn schema_tree(c: &mut Criterion) {
-    let mut tree = tree();
+    let (mut tree, catalog) = tree();
     c.bench_function("filter 100k tables by a typed name, then clear it", |b| {
         b.iter(|| {
-            tree.set_filter("t_04");
-            tree.set_filter("t_042");
-            tree.set_filter("");
+            tree.set_filter("t_04", &catalog);
+            tree.set_filter("t_042", &catalog);
+            tree.set_filter("", &catalog);
         })
     });
 

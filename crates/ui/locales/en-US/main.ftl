@@ -600,7 +600,7 @@ command-outdent = Outdent
 command-show-completions = Show suggestions
 # Loads the schema that autocomplete suggests tables, columns and functions from again, after
 # the database changed.
-command-refresh-completions = Refresh autocomplete
+command-refresh-completions = Refresh schema
 # Runs the selected SQL, or the statement the cursor is on when nothing is selected.
 command-run-statement = Run statement
 # Runs every statement of the editor's script, one after another.
@@ -818,6 +818,9 @@ connection-tag-staging = STAGING
 connection-tag-production = PROD
 # Shown next to the name of a connection marked read-only.
 connection-tag-read-only = READ-ONLY
+# Shown next to the name of a connection that asks before destructive statements without being
+# tagged production.
+connection-tag-protected = PROTECTED
 
 # Whether a connection is open, shown next to it in the list and in the status bar.
 connection-state-connecting = Connecting…
@@ -872,6 +875,8 @@ connection-field-options = Other parameters
 connection-field-sslmode = TLS (sslmode)
 connection-field-environment = Environment
 connection-field-read-only = Read-only
+# The switch that makes a connection ask before destructive statements run.
+connection-field-protected = Protected
 connection-field-save-password = Save password in the system keychain
 # The switch that turns the query history on or off for one connection.
 connection-field-keep-history = Keep query history
@@ -890,6 +895,13 @@ connection-advanced = Advanced
 
 # Shown in the form when the Production environment is chosen.
 connection-production-warning = Production: this connection will be marked in red everywhere it appears.
+
+# Shown under the switches: what the Protected switch means for the connection. DROP,
+# TRUNCATE, UPDATE, DELETE and WHERE are SQL and stay untranslated.
+connection-protection-production = Production connections are protected: you are asked before DROP, TRUNCATE, and UPDATE or DELETE without WHERE run. Turn Protected off to run them without asking.
+connection-protection-marked = Protected: you are asked before DROP, TRUNCATE, and UPDATE or DELETE without WHERE run on this connection.
+connection-protection-off = Turn Protected on to be asked before DROP, TRUNCATE, and UPDATE or DELETE without WHERE run. Production connections are protected unless you turn it off.
+connection-protection-production-off = Not protected: DROP, TRUNCATE, and UPDATE or DELETE without WHERE run on this production connection without asking.
 
 # Problems with a field, shown under it.
 connection-problem-required = Required.
@@ -1353,6 +1365,9 @@ transaction-disconnect-confirm = Roll back and disconnect
 # When the window closes. Confirming rolls the transaction back.
 transaction-close-window-description = Closing the window rolls the transaction back, and its changes are lost. To keep them, cancel and commit first.
 transaction-close-window-confirm = Roll back and close
+# When the app quits. Confirming rolls the transaction back.
+transaction-quit-description = Quitting rolls the transaction back, and its changes are lost. To keep them, cancel and commit first.
+transaction-quit-confirm = Roll back and quit
 
 ## Safety: the checks before statements run. $name holds a connection's name; $statement is the
 ## statement's number in what runs, from 1. Object and table names come from the SQL and are

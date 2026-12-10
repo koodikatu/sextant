@@ -1,0 +1,109 @@
+use super::*;
+use sextant_core::schema::{ObjectId, Persistence, Table, TableKind};
+
+const PUBLIC: Oid = Oid(2200);
+
+fn schema(oid: Oid, name: &str) -> Schema {
+    Schema {
+        id: ObjectId::new(oid.0, name),
+        owner: "app".into(),
+        is_system: false,
+        comment: None,
+    }
+}
+
+fn table(oid: u32, name: &str) -> SchemaObject {
+    SchemaObject::Table(Table {
+        id: ObjectId::new(oid, name),
+        schema: PUBLIC,
+        kind: TableKind::Ordinary,
+        persistence: Persistence::Permanent,
+        is_partition: false,
+        estimated_rows: None,
+        owner: "app".into(),
+        comment: None,
+    })
+}
+
+const TABLES: Container = Container::Folder(PUBLIC, SchemaObjectKind::Table);
+
+#[test]
+fn a_list_is_complete_once_its_last_page_loaded() {
+    let mut catalog = Catalog::default();
+    assert!(!catalog.is_complete(Container::Root));
+    assert_eq!(catalog.folders().count(), 0);
+    catalog.start_first(Container::Root, 10);
+    assert!(catalog.finish(
+        Container::Root,
+        Ok(Loaded::Schemas(Page {
+            items: vec![schema(PUBLIC, "public")],
+            next: None,
+        })),
+    ));
+    assert!(catalog.is_complete(Container::Root));
+    assert_eq!(
+        catalog.schema_named("public").map(|s| s.id.oid),
+        Some(PUBLIC)
+    );
+    assert!(catalog.schema_named("Public").is_none(), "names are exact");
+
+    let first = catalog.start_first(TABLES, 1);
+    assert_eq!(first.page, PageRequest::first(1));
+    assert_eq!(catalog.folders().collect::<Vec<_>>(), [TABLES]);
+    let orders = table(1, "orders");
+    catalog.finish(
+        TABLES,
+        Ok(Loaded::Objects(Page {
+            next: Some(PageCursor::after(orders.id())),
+            items: vec![orders],
+        })),
+    );
+    assert!(!catalog.is_complete(TABLES), "a page is left");
+    let next = catalog.start_next(TABLES, 1).unwrap();
+    assert!(next.page.after.is_some());
+    catalog.finish(
+        TABLES,
+        Ok(Loaded::Objects(Page {
+            items: vec![table(2, "refunds")],
+            next: None,
+        })),
+    );
+    assert!(catalog.is_complete(TABLES));
+    assert_eq!(catalog.objects(PUBLIC, SchemaObjectKind::Table).len(), 2);
+    assert_eq!(catalog.start_next(TABLES, 1), None, "no next page");
+
+    // A failure leaves what was loaded, and the list isn't complete any more.
+    catalog.start_first(TABLES, 1);
+    catalog.finish(TABLES, Err("gone".into()));
+    assert!(!catalog.is_complete(TABLES));
+    assert_eq!(catalog.objects(PUBLIC, SchemaObjectKind::Table).len(), 2);
+}
+
+#[test]
+fn results_for_lists_not_loading_or_of_the_wrong_kind_are_dropped() {
+    let mut catalog = Catalog::default();
+    let page = || Page {
+        items: vec![table(1, "orders")],
+        next: None,
+    };
+    assert!(
+        !catalog.finish(TABLES, Ok(Loaded::Objects(page()))),
+        "never asked for"
+    );
+    assert!(!catalog.finish(Container::Root, Ok(Loaded::Objects(page()))));
+    catalog.start_first(Container::Root, 10);
+    assert!(!catalog.finish(Container::Root, Ok(Loaded::Objects(page()))));
+    catalog.start_first(TABLES, 10);
+    assert!(!catalog.finish(
+        TABLES,
+        Ok(Loaded::Schemas(Page {
+            items: vec![],
+            next: None
+        }))
+    ));
+    assert!(catalog.cancel(TABLES));
+    assert!(!catalog.cancel(TABLES), "nothing loading");
+    assert!(!catalog.finish(TABLES, Ok(Loaded::Objects(page()))));
+    assert_eq!(catalog.state(TABLES), &LoadState::NotLoaded);
+    assert!(!catalog.cancel(Container::Folder(Oid(1), SchemaObjectKind::View)));
+}

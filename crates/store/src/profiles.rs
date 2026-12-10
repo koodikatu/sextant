@@ -352,6 +352,10 @@ struct RecordV1 {
     environment: Option<String>,
     #[serde(default)]
     read_only: bool,
+    /// The user's protected mark. Absent means it follows the environment, so files written
+    /// before the mark existed load unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    protected: Option<bool>,
     /// Written only when off, so files of users who never turn it off stay as they were.
     #[serde(default = "keep_history_default", skip_serializing_if = "is_true")]
     history: bool,
@@ -417,6 +421,7 @@ impl From<&SavedProfile> for RecordV1 {
             save_password: p.save_password,
             environment: p.environment.map(|env| env.key().to_owned()),
             read_only: p.read_only,
+            protected: p.protected,
             history: p.keep_history,
             color: p.color.map(|color| color.key().to_owned()),
             tls: TlsV1 {
@@ -464,6 +469,7 @@ impl TryFrom<RecordV1> for SavedProfile {
             },
             environment,
             read_only: record.read_only,
+            protected: record.protected,
             keep_history: record.history,
             color,
             options: record.options,

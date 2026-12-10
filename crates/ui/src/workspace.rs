@@ -43,7 +43,7 @@ use sextant_core::connection::ProfileId;
 use sextant_core::transaction::TransactionState;
 
 pub use area::Area;
-pub use closing::AfterDiscard;
+pub use closing::Discarding;
 pub(crate) use closing::quit_after_asking;
 pub use resize_mode::{RESIZE_MODE_TIMEOUT, ResizeModeKey};
 pub use tabs::TabSet;
@@ -1834,6 +1834,10 @@ impl Workspace {
         if profile.read_only {
             words.push(crate::t!(cx, "connection-tag-read-only").to_string());
         }
+        let protected = profile.is_protected_outside_production();
+        if protected {
+            words.push(crate::t!(cx, "connection-tag-protected").to_string());
+        }
         words.push(state.to_string());
         let transaction = manager
             .transaction(&id)
@@ -1882,6 +1886,13 @@ impl Workspace {
                     "workspace-status-read-only",
                     crate::t!(cx, "connection-tag-read-only"),
                     tag_color,
+                ))
+            })
+            .when(protected, |bar| {
+                bar.child(connections::tag(
+                    "workspace-status-protected",
+                    crate::t!(cx, "connection-tag-protected"),
+                    tokens.status_warning,
                 ))
             })
             .child(div().flex_1())
