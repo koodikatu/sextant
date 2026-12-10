@@ -1312,6 +1312,7 @@ schema-ddl-unsupported-partition = DDL for partitions isn't generated yet.
 schema-ddl-unsupported-foreign = DDL for foreign tables isn't generated yet.
 schema-ddl-unsupported-inheriting = DDL for tables that inherit from another table isn't generated yet.
 schema-ddl-unsupported-typed = DDL for tables of a composite type isn't generated yet.
+schema-ddl-unsupported-dependent-type = This type has no DDL of its own: it comes with another object or is built into PostgreSQL.
 schema-ddl-not-for-kind = DDL for this kind of object isn't generated yet.
 # The planner's estimate of a table's row count.
 schema-summary-rows = Estimated rows

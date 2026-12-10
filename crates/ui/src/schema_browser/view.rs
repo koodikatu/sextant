@@ -1200,13 +1200,6 @@ impl SchemaBrowser {
             Some(Ddl::Unsupported(reason)) => {
                 Some(muted(unsupported_ddl(*reason, cx), &tokens).into_any_element())
             }
-            None if matches!(
-                details.object,
-                SchemaObject::Function(_) | SchemaObject::Type(_)
-            ) =>
-            {
-                Some(muted(t!(cx, "schema-ddl-not-for-kind"), &tokens).into_any_element())
-            }
             None => None,
         };
         if let Some(ddl) = ddl {
@@ -1293,6 +1286,7 @@ fn unsupported_ddl(reason: Unsupported, cx: &App) -> SharedString {
         Unsupported::ForeignTable => t!(cx, "schema-ddl-unsupported-foreign"),
         Unsupported::InheritingTable => t!(cx, "schema-ddl-unsupported-inheriting"),
         Unsupported::TypedTable => t!(cx, "schema-ddl-unsupported-typed"),
+        Unsupported::DependentType => t!(cx, "schema-ddl-unsupported-dependent-type"),
         _ => t!(cx, "schema-ddl-not-for-kind"),
     }
 }

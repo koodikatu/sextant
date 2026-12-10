@@ -56,6 +56,22 @@ pub(crate) enum Query {
     DdlIndexes,
     /// For DDL: the sequences owned by the columns of table `$1`, or sequence `$1` itself.
     DdlSequences,
+    /// For DDL: function, procedure or aggregate `$1`, as `pg_dump` reads a function.
+    DdlFunction,
+    /// For DDL: what `pg_dump` reads about aggregate `$1`.
+    DdlAggregate,
+    /// For DDL: data type `$1`: its name, kind, comment and, for an enum, its labels.
+    DdlType,
+    /// For DDL: the attributes of composite type `$1`.
+    DdlCompositeAttributes,
+    /// For DDL: domain `$1`.
+    DdlDomain,
+    /// For DDL: the constraints of domain `$1`, as `pg_dump` reads them.
+    DdlDomainConstraints,
+    /// For DDL: range type `$1`.
+    DdlRange,
+    /// For DDL: base type `$1`.
+    DdlBase,
     /// For editing rows: what kind of relation `$1` is, its schema and its name.
     EditRelation,
     /// For editing rows: the unique keys of table `$1` that can find a row, primary key first.
@@ -65,7 +81,7 @@ pub(crate) enum Query {
 impl Query {
     /// Every query, for tests.
     #[cfg(test)]
-    pub(crate) const ALL: [Query; 20] = [
+    pub(crate) const ALL: [Query; 28] = [
         Query::Databases,
         Query::Schemas,
         Query::Tables,
@@ -84,6 +100,14 @@ impl Query {
         Query::DdlConstraints,
         Query::DdlIndexes,
         Query::DdlSequences,
+        Query::DdlFunction,
+        Query::DdlAggregate,
+        Query::DdlType,
+        Query::DdlCompositeAttributes,
+        Query::DdlDomain,
+        Query::DdlDomainConstraints,
+        Query::DdlRange,
+        Query::DdlBase,
         Query::EditRelation,
         Query::EditKeys,
     ];
@@ -124,6 +148,11 @@ impl Catalog {
         self.major() >= 18
     }
 
+    /// `NOT NULL` constraints of domains in `pg_constraint`: PostgreSQL 17 and later.
+    fn has_domain_not_null_constraints(self) -> bool {
+        self.major() >= 17
+    }
+
     /// The SQL of `query` for this server.
     pub(crate) fn sql(self, query: Query) -> String {
         let nulls_not_distinct = if self.has_nulls_not_distinct() {
@@ -162,6 +191,21 @@ impl Catalog {
             Query::DdlConstraints => DDL_CONSTRAINTS.to_owned(),
             Query::DdlIndexes => DDL_INDEXES.to_owned(),
             Query::DdlSequences => DDL_SEQUENCES.to_owned(),
+            Query::DdlFunction => DDL_FUNCTION.to_owned(),
+            Query::DdlAggregate => DDL_AGGREGATE.to_owned(),
+            Query::DdlType => DDL_TYPE.to_owned(),
+            Query::DdlCompositeAttributes => DDL_COMPOSITE_ATTRIBUTES.to_owned(),
+            Query::DdlDomain => DDL_DOMAIN.to_owned(),
+            Query::DdlDomainConstraints => {
+                let kinds = if self.has_domain_not_null_constraints() {
+                    "'c', 'n'"
+                } else {
+                    "'c'"
+                };
+                DDL_DOMAIN_CONSTRAINTS.replace("{kinds}", kinds)
+            }
+            Query::DdlRange => DDL_RANGE.to_owned(),
+            Query::DdlBase => DDL_BASE.to_owned(),
             Query::EditRelation => EDIT_RELATION.to_owned(),
             Query::EditKeys => EDIT_KEYS.to_owned(),
         }
@@ -463,6 +507,114 @@ WHERE c.relkind = 'S'
   AND (c.oid = $1 OR d.refobjid = $1)
 ORDER BY c.relname, c.oid";
 
+// Functions as `pg_dump` reads them. `prosrc` and `probin` only count for a function without an
+// SQL-standard body; `probin` is empty unless the function is in C.
+const DDL_FUNCTION: &str = "\
+SELECT n.nspname::text, p.proname::text, p.prokind::text, pg_get_function_arguments(p.oid),
+       pg_get_function_identity_arguments(p.oid), pg_get_function_result(p.oid),
+       l.lanname::text,
+       ARRAY(SELECT format_type(tr.type, NULL)
+             FROM unnest(p.protrftypes) WITH ORDINALITY AS tr(type, ord)
+             ORDER BY tr.ord),
+       p.provolatile::text, p.proisstrict, p.prosecdef, p.proleakproof, p.procost::text,
+       p.prorows::text, p.proretset, p.prosupport::text, p.proparallel::text,
+       coalesce(p.proconfig, '{}'), pg_get_function_sqlbody(p.oid), p.prosrc,
+       coalesce(p.probin, ''), obj_description(p.oid, 'pg_proc'), p.pronargs
+FROM pg_proc p
+JOIN pg_namespace n ON n.oid = p.pronamespace
+JOIN pg_language l ON l.oid = p.prolang
+WHERE p.oid = $1";
+
+// Functions and types as `regproc` and `regtype` print them: qualified unless they are in
+// `pg_catalog`, `-` where there is none.
+const DDL_AGGREGATE: &str = "\
+SELECT a.aggkind::text, a.aggtransfn::text, a.aggtranstype::regtype::text, a.aggtransspace,
+       a.agginitval, a.aggfinalfn::text, a.aggfinalextra, a.aggfinalmodify::text,
+       a.aggcombinefn::text, a.aggserialfn::text, a.aggdeserialfn::text, a.aggmtransfn::text,
+       a.aggminvtransfn::text, a.aggmtranstype::regtype::text, a.aggmtransspace,
+       a.aggminitval, a.aggmfinalfn::text, a.aggmfinalextra, a.aggmfinalmodify::text,
+       op_ns.nspname::text, op.oprname::text
+FROM pg_aggregate a
+LEFT JOIN pg_operator op ON op.oid = a.aggsortop
+LEFT JOIN pg_namespace op_ns ON op_ns.oid = op.oprnamespace
+WHERE a.aggfnoid = $1";
+
+// Array types, multiranges and the row types of relations other than composite types come
+// with the object they belong to.
+const DDL_TYPE: &str = "\
+SELECT n.nspname::text, t.typname::text, t.typtype::text, t.typisdefined,
+       EXISTS (SELECT 1 FROM pg_type elem WHERE elem.typarray = t.oid)
+           OR (t.typrelid <> 0 AND c.relkind <> 'c'),
+       obj_description(t.oid, 'pg_type'),
+       ARRAY(SELECT e.enumlabel::text
+             FROM pg_enum e
+             WHERE e.enumtypid = t.oid
+             ORDER BY e.enumsortorder)
+FROM pg_type t
+JOIN pg_namespace n ON n.oid = t.typnamespace
+LEFT JOIN pg_class c ON c.oid = t.typrelid
+WHERE t.oid = $1";
+
+// The collation is only written when it differs from the attribute type's.
+const DDL_COMPOSITE_ATTRIBUTES: &str = "\
+SELECT a.attname::text, format_type(a.atttypid, a.atttypmod), coll_ns.nspname::text,
+       coll.collname::text, col_description(a.attrelid, a.attnum)
+FROM pg_type ct
+JOIN pg_attribute a ON a.attrelid = ct.typrelid
+LEFT JOIN pg_type at ON at.oid = a.atttypid
+LEFT JOIN pg_collation coll ON coll.oid = a.attcollation AND a.attcollation <> at.typcollation
+LEFT JOIN pg_namespace coll_ns ON coll_ns.oid = coll.collnamespace
+WHERE ct.oid = $1
+  AND NOT a.attisdropped
+ORDER BY a.attnum";
+
+// A default kept only as text (`typdefault` without `typdefaultbin`) is written as a string.
+const DDL_DOMAIN: &str = "\
+SELECT format_type(t.typbasetype, t.typtypmod), coll_ns.nspname::text, coll.collname::text,
+       t.typnotnull, pg_get_expr(t.typdefaultbin, 'pg_type'::regclass), t.typdefault
+FROM pg_type t
+LEFT JOIN pg_type u ON u.oid = t.typbasetype
+LEFT JOIN pg_collation coll ON coll.oid = t.typcollation AND t.typcollation <> u.typcollation
+LEFT JOIN pg_namespace coll_ns ON coll_ns.oid = coll.collnamespace
+WHERE t.oid = $1";
+
+const DDL_DOMAIN_CONSTRAINTS: &str = "\
+SELECT con.conname::text, con.contype::text, pg_get_constraintdef(con.oid), con.convalidated,
+       obj_description(con.oid, 'pg_constraint')
+FROM pg_constraint con
+WHERE con.contypid = $1
+  AND con.contype IN ({kinds})
+ORDER BY con.conname, con.oid";
+
+// The operator class is only written when it isn't the subtype's default, and the collation
+// when it differs from the subtype's.
+const DDL_RANGE: &str = "\
+SELECT format_type(r.rngsubtype, NULL), format_type(r.rngmultitypid, NULL), opc.opcdefault,
+       opc_ns.nspname::text, opc.opcname::text, coll_ns.nspname::text, coll.collname::text,
+       r.rngcanonical::text, r.rngsubdiff::text
+FROM pg_range r
+JOIN pg_type st ON st.oid = r.rngsubtype
+JOIN pg_opclass opc ON opc.oid = r.rngsubopc
+JOIN pg_namespace opc_ns ON opc_ns.oid = opc.opcnamespace
+LEFT JOIN pg_collation coll ON coll.oid = r.rngcollation AND r.rngcollation <> st.typcollation
+LEFT JOIN pg_namespace coll_ns ON coll_ns.oid = coll.collnamespace
+WHERE r.rngtypid = $1";
+
+const DDL_BASE: &str = "\
+SELECT t.typlen, t.typinput::text, t.typoutput::text,
+       CASE WHEN t.typreceive::oid <> 0 THEN t.typreceive::text END,
+       CASE WHEN t.typsend::oid <> 0 THEN t.typsend::text END,
+       CASE WHEN t.typmodin::oid <> 0 THEN t.typmodin::text END,
+       CASE WHEN t.typmodout::oid <> 0 THEN t.typmodout::text END,
+       CASE WHEN t.typanalyze::oid <> 0 THEN t.typanalyze::text END,
+       t.typcollation <> 0, pg_get_expr(t.typdefaultbin, 0), t.typdefault,
+       CASE WHEN t.typsubscript::oid <> 0 THEN t.typsubscript::text END,
+       CASE WHEN t.typelem <> 0 THEN format_type(t.typelem, NULL) END,
+       t.typcategory::text, t.typispreferred, t.typdelim::text, t.typalign::text,
+       t.typstorage::text, t.typbyval
+FROM pg_type t
+WHERE t.oid = $1";
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -492,13 +644,16 @@ mod tests {
     }
 
     #[test]
-    fn only_indexes_constraints_and_ddl_columns_differ_between_versions() {
+    fn only_indexes_constraints_and_ddl_columns_and_domain_constraints_differ_by_version() {
         let [old, mid, new] = GENERATIONS.map(Catalog::new);
         for query in Query::ALL {
             let same = old.sql(query) == mid.sql(query) && mid.sql(query) == new.sql(query);
             let differs = matches!(
                 query,
-                Query::Indexes | Query::Constraints | Query::DdlColumns
+                Query::Indexes
+                    | Query::Constraints
+                    | Query::DdlColumns
+                    | Query::DdlDomainConstraints
             );
             assert_eq!(same, !differs, "{query:?}");
         }

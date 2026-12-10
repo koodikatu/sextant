@@ -1,37 +1,65 @@
-//! DDL for a relation, written the way `pg_dump` writes it, and quoting identifiers the way
-//! PostgreSQL does.
+//! DDL for a relation, function or data type, written the way `pg_dump` writes it, and quoting
+//! identifiers the way PostgreSQL does.
 //!
 //! [`Introspector::ddl`](crate::Introspector::ddl) loads what `pg_dump` reads from the catalogs
 //! for one table, view, materialized view or sequence, and this module turns it into the
 //! statements `pg_dump --schema-only --no-owner --no-privileges --table=…` prints for it: the
 //! same text, in the same order, without `pg_dump`'s comment headers and `SET` lines. Each
 //! statement ends with `;`, and statements are separated by a blank line.
+//! [`Introspector::function_ddl`](crate::Introspector::function_ddl) and
+//! [`Introspector::type_ddl`](crate::Introspector::type_ddl) do the same for a function,
+//! procedure or aggregate and for a data type: the statements `pg_dump --schema-only
+//! --no-owner --no-privileges` prints for that object and for the comments on it.
 //!
-//! Expressions, types, index and constraint definitions come from the server's own functions
-//! (`pg_get_expr`, `format_type`, `pg_get_indexdef`, `pg_get_constraintdef`,
-//! `pg_get_viewdef`), called as `pg_dump` calls them, so they match it exactly. Only the
-//! layout around them is assembled here.
+//! Expressions, types, index and constraint definitions, argument lists and SQL-standard
+//! function bodies come from the server's own functions (`pg_get_expr`, `format_type`,
+//! `pg_get_indexdef`, `pg_get_constraintdef`, `pg_get_viewdef`, `pg_get_function_arguments`,
+//! `pg_get_function_sqlbody`), called as `pg_dump` calls them, so they match it exactly. Only
+//! the layout around them is assembled here.
 //!
-//! Not every relation is covered yet: partitioned tables, partitions, foreign tables, tables
-//! that inherit from another table and typed tables come out as [`Ddl::Unsupported`]. Ownership
-//! and privileges are left out, as with `--no-owner --no-privileges`.
+//! Not every object is covered yet: partitioned tables, partitions, foreign tables, tables
+//! that inherit from another table and typed tables come out as [`Ddl::Unsupported`]. So do
+//! the types that have no DDL of their own, such as array types and built-in pseudo-types.
+//! Ownership and privileges are left out, as with `--no-owner --no-privileges`.
 
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fmt::Write as _;
 
-use sextant_core::schema::Identity;
+use sextant_core::schema::{Identity, Oid};
 
-/// The DDL of a relation.
+mod data_type;
+mod routine;
+
+pub(crate) use data_type::{
+    AttributeDef, BaseDef, DomainConstraintDef, DomainDef, RangeDef, TypeDef, TypeDefKind,
+    render_type,
+};
+pub(crate) use routine::{
+    AggregateDef, FunctionBody, FunctionDef, render_aggregate, render_function,
+};
+
+/// An object DDL is generated for. Relations, functions and types each have OIDs of their own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DdlObject {
+    /// A table, view, materialized view or sequence: an OID in `pg_class`.
+    Relation(Oid),
+    /// A function, procedure or aggregate: an OID in `pg_proc`.
+    Function(Oid),
+    /// A data type: an OID in `pg_type`.
+    Type(Oid),
+}
+
+/// The DDL of a relation, function or data type.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Ddl {
     /// The statements that create the relation, as `pg_dump` prints them.
     Sql(String),
-    /// DDL is not generated for this kind of relation yet.
+    /// DDL is not generated for this kind of object.
     Unsupported(Unsupported),
 }
 
-/// The relations [`Ddl`] is not generated for yet.
+/// The objects [`Ddl`] is not generated for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Unsupported {
@@ -47,6 +75,9 @@ pub enum Unsupported {
     TypedTable,
     /// A relation that is not a table, view, materialized view or sequence, such as an index.
     OtherRelation,
+    /// A data type that has no DDL of its own: an array or multirange type, the row type of a
+    /// table or view, or a pseudo-type built into PostgreSQL.
+    DependentType,
 }
 
 /// The keywords an identifier must be quoted for: every PostgreSQL keyword that is not

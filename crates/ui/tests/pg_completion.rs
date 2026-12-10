@@ -21,7 +21,7 @@ use sextant_core::schema::{
 };
 use sextant_core::secret::Secret;
 use sextant_pg::Introspector;
-use sextant_pg::ddl::{Ddl, Keywords};
+use sextant_pg::ddl::{Ddl, DdlObject, Keywords};
 use sextant_pg::test_support::TestDatabase;
 use sextant_store::keychain::{Keychain, KeychainError};
 use sextant_store::profiles::PROFILES_FILE;
@@ -439,8 +439,8 @@ impl SchemaSource for Counting {
         SchemaSource::indexes(&self.inner, table)
     }
 
-    fn ddl(&self, relation: Oid) -> Load<Option<Ddl>> {
-        SchemaSource::ddl(&self.inner, relation)
+    fn ddl(&self, object: DdlObject) -> Load<Option<Ddl>> {
+        SchemaSource::ddl(&self.inner, object)
     }
 }
 

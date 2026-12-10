@@ -12,7 +12,7 @@ use sextant_core::schema::{
     SchemaObject, SchemaObjectKind,
 };
 use sextant_pg::QueryError;
-use sextant_pg::ddl::{Ddl, Keywords};
+use sextant_pg::ddl::{Ddl, DdlObject, Keywords};
 use tokio::sync::oneshot;
 
 use super::{Load, SchemaSource};
@@ -28,7 +28,7 @@ pub(crate) enum Call {
     Columns(Oid),
     Constraints(Oid),
     Indexes(Oid),
-    Ddl(Oid),
+    Ddl(DdlObject),
 }
 
 impl Call {
@@ -47,7 +47,7 @@ pub(crate) struct Served {
     pub(crate) columns: HashMap<Oid, Vec<Column>>,
     pub(crate) constraints: HashMap<Oid, Vec<Constraint>>,
     pub(crate) indexes: HashMap<Oid, Vec<Index>>,
-    pub(crate) ddl: HashMap<Oid, Ddl>,
+    pub(crate) ddl: HashMap<DdlObject, Ddl>,
 }
 
 /// Which loads fail.
@@ -245,9 +245,9 @@ impl SchemaSource for Fake {
         })
     }
 
-    fn ddl(&self, relation: Oid) -> Load<Option<Ddl>> {
-        self.load(Call::Ddl(relation), move |catalog| {
-            catalog.ddl.get(&relation).cloned()
+    fn ddl(&self, object: DdlObject) -> Load<Option<Ddl>> {
+        self.load(Call::Ddl(object), move |catalog| {
+            catalog.ddl.get(&object).cloned()
         })
     }
 }
