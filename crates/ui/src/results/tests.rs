@@ -22,6 +22,7 @@ use super::*;
 use crate::workspace::{Area, Workspace};
 
 mod export;
+mod scrollbars;
 
 /// What the scripted query has sent and been asked.
 #[derive(Default)]
