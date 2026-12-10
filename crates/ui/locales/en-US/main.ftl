@@ -1559,3 +1559,13 @@ assistant-setup-turn-off-hint = Turn access off at any time with "Turn off AI as
 assistant-setup-copy-config = Copy configuration
 assistant-setup-copy-command = Copy command
 assistant-setup-close = Close
+
+## Prompts: the questions that ask before something is lost, such as whether to save changes
+
+# Accessible names of the icon that shows how serious the question is.
+prompt-level-warning = Warning
+prompt-level-critical = Error
+# Commands of an open question. Tab and Shift-Tab move between its answers; Escape cancels.
+command-prompt-next-answer = Question: move to the next answer
+command-prompt-previous-answer = Question: move to the previous answer
+command-prompt-cancel = Question: cancel
