@@ -19,6 +19,7 @@ mod area;
 mod closing;
 mod resize_mode;
 mod tabs;
+mod touring;
 
 use gpui_kit::base::ObservedElement;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -68,6 +69,9 @@ use crate::schema_browser::{GoToObject, SchemaBrowser, ShowDatabases};
 use crate::settings::{self, OpenSettings, SettingsView};
 use crate::sql_editor::{NewSqlEditor, OpenSqlFile, SqlEditor};
 use crate::theme::{ActiveTokens as _, scale};
+use crate::tour::{
+    self, Anchor, EndProductTour, NextTourStep, PreviousTourStep, ProductTour, StartProductTour,
+};
 use crate::transactions::{self, Attention, Closing, Commit, Rollback, ToggleAutoCommit};
 use sextant_pg::sql::Script;
 
@@ -332,6 +336,8 @@ pub struct Workspace {
     history_view: Option<WeakEntity<QueryHistoryView>>,
     /// The saved queries view, while its tab is open.
     saved_view: Option<WeakEntity<SavedQueriesView>>,
+    /// The product tour, while it runs.
+    tour: Option<ProductTour>,
     _subscriptions: Vec<Subscription>,
     _resize_mode_keys: Subscription,
 }
@@ -416,6 +422,7 @@ impl Workspace {
             query_search: None,
             history_view: None,
             saved_view: None,
+            tour: None,
             _subscriptions: subscriptions,
             _resize_mode_keys: resize_mode_keys,
         };
@@ -1514,7 +1521,7 @@ impl Render for Workspace {
                     .size_range(scale::SIZE_RESULTS_MIN..Pixels::MAX)
                     .visible(self.results_visible)
                     .p(scale::SPACE_XXS)
-                    .child(self.render_results(focused == Some(Area::Results), cx)),
+                    .child(self.render_results(focused == Some(Area::Results), window, cx)),
             );
 
         div()
@@ -1644,6 +1651,22 @@ impl Render for Workspace {
                 this.end_resize_mode(cx);
                 this.palette = crate::palette::open(window, cx).map(|palette| palette.downgrade());
             }))
+            .on_action(
+                cx.listener(|this, _: &StartProductTour, window, cx| this.start_tour(window, cx)),
+            )
+            // The tour's steps can be run from the palette wherever focus is, while it runs.
+            .when(self.tour.is_some(), |workspace| {
+                workspace
+                    .on_action(cx.listener(|this, _: &NextTourStep, window, cx| {
+                        this.next_tour_step(window, cx)
+                    }))
+                    .on_action(cx.listener(|this, _: &PreviousTourStep, window, cx| {
+                        this.previous_tour_step(window, cx)
+                    }))
+                    .on_action(cx.listener(|this, _: &EndProductTour, window, cx| {
+                        this.end_tour(tour::Ending::Dismissed, window, cx)
+                    }))
+            })
             .relative()
             .size_full()
             .flex()
@@ -1662,20 +1685,30 @@ impl Render for Workspace {
                                 .size_range(scale::SIZE_SIDEBAR_MIN..scale::SIZE_SIDEBAR_MAX)
                                 .visible(self.sidebar_visible)
                                 .p(scale::SPACE_XXS)
-                                .child(self.render_sidebar(focused == Some(Area::Sidebar), cx)),
+                                .child(self.render_sidebar(
+                                    focused == Some(Area::Sidebar),
+                                    window,
+                                    cx,
+                                )),
                         )
                         .child(resizable_panel().child(editor_and_results)),
                 ),
             )
-            .child(self.render_status_bar(cx))
+            .child(self.render_status_bar(window, cx))
             .when(self.resize_mode_active(), |workspace| {
                 workspace.child(self.render_resize_hint(cx))
             })
+            .children(self.render_tour_at(Anchor::Window, window, cx))
     }
 }
 
 impl Workspace {
-    fn render_sidebar(&self, focused: bool, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_sidebar(
+        &self,
+        focused: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let tokens = *cx.tokens();
         let content: AnyElement = if self.shows_connection_list(cx) {
             div()
@@ -1717,6 +1750,7 @@ impl Workspace {
                 ),
             )
             .child(content)
+            .children(self.render_tour_at(Anchor::Area(Area::Sidebar), window, cx))
             .children(focus_ring(focused, cx))
     }
 
@@ -1743,6 +1777,7 @@ impl Workspace {
                 pane.child(self.render_tab_bar(cx))
             })
             .child(content)
+            .children(self.render_tour_at(Anchor::Area(Area::Editor), window, cx))
             .children(focus_ring(focused, cx))
     }
 
@@ -1848,6 +1883,14 @@ impl Workspace {
                         )
                         .primary(),
                     )
+                    .when(tour::is_offered(cx) && self.tour.is_none(), |buttons| {
+                        buttons.child(action_button(
+                            "workspace-empty-take-tour",
+                            crate::t!(cx, "workspace-take-tour"),
+                            &StartProductTour,
+                            &self.editor_focus,
+                        ))
+                    })
                     .child(action_button(
                         "workspace-empty-command-palette",
                         crate::t!(cx, "workspace-command-palette"),
@@ -1874,13 +1917,19 @@ impl Workspace {
             )
     }
 
-    fn render_results(&self, focused: bool, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_results(
+        &self,
+        focused: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let tokens = *cx.tokens();
         pane("workspace-results", &self.results_focus, cx)
             .aria_label(crate::t!(cx, "workspace-results-title"))
             .bg(tokens.surface_pane)
             .overflow_hidden()
             .child(self.results.clone())
+            .children(self.render_tour_at(Anchor::Area(Area::Results), window, cx))
             .children(focus_ring(focused, cx))
     }
 }
@@ -1889,7 +1938,7 @@ impl Workspace {
     /// The status bar at the bottom of the window: the active tab's connection, with its
     /// environment, read-only mark and encryption. A production connection fills the bar with
     /// the production color.
-    fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_status_bar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = *cx.tokens();
         let manager = connections::manager(cx);
         let manager = manager.read(cx);
@@ -1900,13 +1949,15 @@ impl Workspace {
             .id("workspace-status-bar")
             .test_support()
             .role(Role::Status)
+            .relative()
             .flex_none()
             .h(scale::SIZE_STATUSBAR)
             .mt(scale::SPACE_XXS)
             .px(scale::SPACE_MD)
             .gap(scale::SPACE_SM)
             .rounded(scale::RADIUS_SM)
-            .text_xs();
+            .text_xs()
+            .children(self.render_tour_at(Anchor::StatusBar, window, cx));
         let Some((id, profile)) = active else {
             let text = crate::t!(cx, "workspace-status-no-connection");
             return bar

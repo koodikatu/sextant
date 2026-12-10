@@ -52,3 +52,19 @@ items goes in `$XDG_STATE_HOME`. Sextant's logs already live there (ADR 0007).
   problems don't interrupt them.
 - Changing the format needs a new version. An older file can be upgraded, or, since everything
   in it is disposable, forgotten; either way the change is tested (rules §9).
+
+## Update: version 2 and a shared model (#165)
+
+The product tour is the second kind of state: whether it was finished or dismissed, in
+`tour.status` (`"finished"` or `"dismissed"`; no value while it hasn't been seen). The format
+moves to version 2, and a version 1 file is upgraded as it is read: its recent commands are kept,
+and the tour counts as not seen, so people who used an earlier build are offered the tour once
+too. The next write saves version 2. An older build keeps a version 2 file as it is, as it does
+for any newer file.
+
+As planned above, the reads and writes moved out of the palette into a shared model,
+`sextant_ui::app_state`: it reads the file once at startup, hands each feature its part, and
+writes the whole state when any feature changes its part. What changes before the file is read
+wins over the file. The tour isn't offered until the file has been read, so a tour dismissed in an
+earlier run never flashes back on start.
+

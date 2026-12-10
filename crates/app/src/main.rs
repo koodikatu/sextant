@@ -58,10 +58,10 @@ fn main() {
                 None => tracing::warn!("no home directory: using the default shortcuts only"),
             }
             // Read in the background: the window doesn't wait for it, and commands run before it
-            // is read stay first.
-            match sextant_ui::palette::default_state_path() {
-                Some(path) => sextant_ui::palette::load_recent(path, cx).detach(),
-                None => tracing::warn!("no home directory: recent commands are not remembered"),
+            // is read stay first. The tour is offered once it is read.
+            match sextant_ui::app_state::default_path() {
+                Some(path) => sextant_ui::app_state::load(path, cx).detach(),
+                None => tracing::warn!("no home directory: the app's state is not remembered"),
             }
 
             cx.on_window_closed(|cx, _| {

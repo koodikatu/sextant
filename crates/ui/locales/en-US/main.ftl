@@ -68,6 +68,8 @@ workspace-empty-title = Welcome to { $app }. Connect to a database to get starte
 workspace-new-connection = New connection
 # Button that opens the command palette, which lists every action.
 workspace-command-palette = Command palette
+# Button that starts the product tour, shown until the tour was finished or skipped once.
+workspace-take-tour = Take the tour
 # Shortcut hints in the empty editor area, each followed by its key combination.
 workspace-shortcut-next-area = Move between areas
 workspace-shortcut-toggle-sidebar = Show or hide the sidebar
@@ -617,6 +619,14 @@ command-go-to-error = Go to error
 command-dismiss-error = Dismiss error
 # Opens a list of saved connections to choose the one the editor runs its SQL on.
 command-choose-connection = Choose connection
+# Starts the product tour, which shows the main areas of the window and their shortcuts.
+command-start-product-tour = Start product tour
+# Goes to the next step of the product tour, or finishes it on the last step.
+command-next-tour-step = Product tour: next step
+# Goes back to the previous step of the product tour.
+command-previous-tour-step = Product tour: previous step
+# Ends the product tour before its last step.
+command-end-product-tour = Product tour: skip the rest
 
 ## SQL editor
 
@@ -1569,3 +1579,34 @@ prompt-level-critical = Error
 command-prompt-next-answer = Question: move to the next answer
 command-prompt-previous-answer = Question: move to the previous answer
 command-prompt-cancel = Question: cancel
+
+## Product tour: a few steps, each pointing at one area of the window with its shortcuts. Each
+## step has a short title and one or two sentences. The shortcuts follow as a list of commands.
+
+# Where the tour is, shown next to the step's title.
+# Variables:
+#   $step (Number) - the step shown, from 1.
+#   $count (Number) - how many steps the tour has.
+tour-progress = { $step } of { $count }
+# Ends the tour before its last step.
+tour-skip = Skip tour
+# Goes back to the previous step.
+tour-back = Back
+# Goes on to the next step.
+tour-next = Next
+# Ends the tour on its last step.
+tour-done = Done
+tour-connections-title = Connections
+tour-connections-body = Your saved connections live in the sidebar. Create one, then open it to work on its databases.
+tour-safety-title = Environment and safety
+tour-safety-body = Tag a connection as development, staging or production, give it a color, or make it read-only. The status bar shows them for the tab you work in.
+tour-editor-title = SQL editor
+tour-editor-body = Write SQL in an editor tab. Run the statement at the cursor, the selected text, or the whole script.
+tour-results-title = Results
+tour-results-body = Rows appear here as they arrive. Copy any selection, or edit a cell and apply the changes.
+tour-transactions-title = Transactions
+tour-transactions-body = The status bar shows whether auto-commit is on and whether a transaction is open. A running query can be cancelled at any time.
+tour-palette-title = Command palette
+tour-palette-body = Every command is in the command palette, with its shortcut. Change any shortcut in the keyboard shortcuts view.
+tour-queries-title = History and saved queries
+tour-queries-body = Every query you run is kept in the history. Search it, run a query again, or save the ones you need often.
