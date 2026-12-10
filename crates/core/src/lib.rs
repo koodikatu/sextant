@@ -4,6 +4,7 @@
 
 pub mod connection;
 pub mod edit;
+pub mod folder;
 pub mod query;
 pub mod results;
 pub mod schema;

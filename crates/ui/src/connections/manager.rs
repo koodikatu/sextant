@@ -20,6 +20,7 @@ use gpui_kit::{
     Task,
 };
 use sextant_core::connection::{ConnectionProfile, ProfileId};
+use sextant_core::folder::FolderPath;
 use sextant_core::secret::Secret;
 use sextant_core::transaction::TransactionState;
 use sextant_pg::{
@@ -39,11 +40,16 @@ pub enum StoreFailure {
     Unavailable,
     /// The store reported an error. The text describes it and holds no secret.
     Failed(String),
+    /// Another folder already has the name, ignoring case: the folder named here.
+    FolderExists(String),
 }
 
 impl StoreFailure {
     fn from_error(err: &StoreError) -> Self {
-        Self::Failed(err.to_string())
+        match err {
+            StoreError::FolderExists(existing) => Self::FolderExists(existing.to_string()),
+            _ => Self::Failed(err.to_string()),
+        }
     }
 
     /// The failure described for the user.
@@ -51,6 +57,7 @@ impl StoreFailure {
         match self {
             Self::Unavailable => t!(cx, "connection-store-unavailable"),
             Self::Failed(detail) => t!(cx, "connection-store-failed", detail = detail.as_str()),
+            Self::FolderExists(name) => t!(cx, "connection-folder-exists", name = name.as_str()),
         }
     }
 }
@@ -185,6 +192,8 @@ struct OnDatabase {
 pub struct ConnectionManager {
     store: StoreState,
     profiles: Vec<SavedProfile>,
+    /// Every folder, sorted by name.
+    folders: Vec<FolderPath>,
     sessions: HashMap<ProfileId, SessionState>,
     runtime: Option<Arc<Runtime>>,
     /// Watches each open connection, and ends with it.
@@ -218,6 +227,7 @@ pub(crate) fn init(cx: &mut App) {
     let manager = cx.new(|_| ConnectionManager {
         store: StoreState::Missing,
         profiles: Vec::new(),
+        folders: Vec::new(),
         sessions: HashMap::new(),
         runtime: None,
         watchers: HashMap::new(),
@@ -286,6 +296,7 @@ pub fn load<K: Keychain + 'static>(
             match opened {
                 Ok(store) => {
                     manager.profiles = store.list().to_vec();
+                    manager.folders = store.folders().to_vec();
                     manager.store = StoreState::Ready(Arc::new(Mutex::new(store)));
                     tracing::info!(profiles = manager.profiles.len(), "connections loaded");
                 }
@@ -303,6 +314,11 @@ impl ConnectionManager {
     /// Every saved profile, in the order they were created.
     pub fn profiles(&self) -> &[SavedProfile] {
         &self.profiles
+    }
+
+    /// Every folder, sorted by name: those with connections and those without.
+    pub fn folders(&self) -> &[FolderPath] {
+        &self.folders
     }
 
     /// The profile `id`: a saved one, or a saved one opened on another database.
@@ -464,12 +480,13 @@ impl ConnectionManager {
         let running = cx.background_spawn(async move {
             let mut store = store.lock().unwrap_or_else(PoisonError::into_inner);
             let result = operation(&mut store).map_err(|err| StoreFailure::from_error(&err));
-            (result, store.list().to_vec())
+            (result, store.list().to_vec(), store.folders().to_vec())
         });
         cx.spawn(async move |this, cx| {
-            let (result, profiles) = running.await;
+            let (result, profiles, folders) = running.await;
             this.update(cx, |this, cx| {
                 this.profiles = profiles;
+                this.folders = folders;
                 this.sync_on_databases(cx);
                 cx.notify();
             })
@@ -589,6 +606,67 @@ impl ConnectionManager {
             }
             result
         })
+    }
+
+    /// Creates the empty folder `folder`. Fails when a folder has the same name, ignoring case.
+    pub fn create_folder(
+        &mut self,
+        folder: FolderPath,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<(), StoreFailure>> {
+        self.with_store(cx, move |store| store.create_folder(folder))
+    }
+
+    /// Renames the folder `from` to `to`, moving its connections along. Its collapsed state
+    /// follows it.
+    pub fn rename_folder(
+        &mut self,
+        from: FolderPath,
+        to: FolderPath,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<(), StoreFailure>> {
+        let renaming = self.with_store(cx, {
+            let (from, to) = (from.clone(), to.clone());
+            move |store| store.rename_folder(&from, to)
+        });
+        cx.spawn(async move |_, cx| {
+            let result = renaming.await;
+            if result.is_ok() {
+                cx.update(|cx| super::folders::renamed(&from, to, cx));
+            }
+            result
+        })
+    }
+
+    /// Deletes the folder `folder`, moving its connections to the top level. Returns how many
+    /// moved.
+    pub fn delete_folder(
+        &mut self,
+        folder: FolderPath,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<usize, StoreFailure>> {
+        let deleting = self.with_store(cx, {
+            let folder = folder.clone();
+            move |store| store.delete_folder(&folder)
+        });
+        cx.spawn(async move |_, cx| {
+            let result = deleting.await;
+            if result.is_ok() {
+                cx.update(|cx| super::folders::forget(&folder, cx));
+            }
+            result
+        })
+    }
+
+    /// Moves the profile `id` into `folder`, created if it is new, or to the top level with
+    /// `None`.
+    pub fn move_to_folder(
+        &mut self,
+        id: ProfileId,
+        folder: Option<FolderPath>,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<(), StoreFailure>> {
+        self.with_store(cx, move |store| store.move_to_folder(&id, folder))
     }
 
     /// The password saved for `id`, from this session or the keychain. A profile opened on

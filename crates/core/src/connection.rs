@@ -10,6 +10,8 @@ use std::fmt;
 use std::path::PathBuf;
 use std::str::FromStr;
 
+use crate::folder::FolderPath;
+
 /// The port PostgreSQL listens on unless told otherwise.
 pub const DEFAULT_PORT: u16 = 5432;
 
@@ -291,6 +293,8 @@ pub struct ConnectionProfile {
     pub keep_history: bool,
     /// A color that overrides the environment's color.
     pub color: Option<ProfileColor>,
+    /// The folder the connection is listed in, in the sidebar. `None` lists it at the top level.
+    pub folder: Option<FolderPath>,
     /// Further libpq connection parameters, such as `application_name` or `connect_timeout`.
     /// Never one of [`SECRET_OPTIONS`] or [`FIELD_OPTIONS`].
     pub options: BTreeMap<String, String>,
@@ -314,6 +318,7 @@ impl ConnectionProfile {
             protected: None,
             keep_history: true,
             color: None,
+            folder: None,
             options: BTreeMap::new(),
         }
     }
@@ -335,8 +340,8 @@ impl ConnectionProfile {
     /// Whether connecting with `other` opens the same session as connecting with this profile:
     /// the server, database, role, TLS settings, read-only mode and extra options are equal.
     ///
-    /// The other settings (name, environment, color, protection, query history and whether
-    /// the password is saved) don't change the session: an open connection follows them at
+    /// The other settings (name, environment, color, folder, protection, query history and
+    /// whether the password is saved) don't change the session: an open connection follows them at
     /// once. A connection opened with this profile needs to be opened again to use `other`
     /// only when this returns `false`.
     pub fn connects_like(&self, other: &Self) -> bool {
@@ -354,6 +359,7 @@ impl ConnectionProfile {
             protected: _,
             keep_history: _,
             color: _,
+            folder: _,
             options,
         } = self;
         *host == other.host
@@ -467,8 +473,9 @@ mod tests {
         }
 
         // These apply to the open connection at once.
-        let live_changes: [fn(&mut ConnectionProfile); 6] = [
+        let live_changes: [fn(&mut ConnectionProfile); 7] = [
             |p| p.name = "Shop (old)".into(),
+            |p| p.folder = crate::folder::FolderPath::new("Clients").ok(),
             |p| p.environment = Some(Environment::Production),
             |p| p.color = Some(ProfileColor::Teal),
             |p| p.protected = Some(true),

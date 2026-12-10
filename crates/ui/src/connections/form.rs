@@ -11,6 +11,7 @@ use sextant_core::connection::{
     ConnectionProfile, DEFAULT_PORT, Environment, FIELD_OPTIONS, ProfileColor, SECRET_OPTIONS,
     SslMode, TlsSettings,
 };
+use sextant_core::folder::{FolderError, FolderPath};
 use sextant_core::secret::Secret;
 use sextant_store::import::{ImportError, default_name, from_connection_string};
 use sextant_store::profiles::PasswordChange;
@@ -23,6 +24,8 @@ pub const DEFAULT_HOST: &str = "localhost";
 pub enum Field {
     /// The name the connection is listed under.
     Name,
+    /// The folder it is listed in; empty for the top level.
+    Folder,
     /// Server host name, IP address or Unix socket directory.
     Host,
     /// Server port.
@@ -47,8 +50,9 @@ pub enum Field {
 
 impl Field {
     /// Every text field, in the order the form shows them.
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::Name,
+        Self::Folder,
         Self::Host,
         Self::Port,
         Self::Database,
@@ -88,6 +92,8 @@ pub enum FieldError {
     SecretOption(String),
     /// A parameter that has its own field in the form.
     FieldOption(String),
+    /// The folder name holds a line break, a tab or another control character.
+    InvalidFolder,
 }
 
 /// A problem with one field. The form can't be saved or tested while it has any.
@@ -178,6 +184,11 @@ impl ConnectionForm {
         let mut form = Self::new();
         form.fill(profile);
         form.texts[Field::Name.index()] = profile.name.clone();
+        form.texts[Field::Folder.index()] = profile
+            .folder
+            .as_ref()
+            .map(|folder| folder.name().to_owned())
+            .unwrap_or_default();
         form.environment = profile.environment;
         form.read_only = profile.read_only;
         form.protected = profile.protected;
@@ -196,6 +207,15 @@ impl ConnectionForm {
     /// The text of `field`.
     pub fn text(&self, field: Field) -> &str {
         &self.texts[field.index()]
+    }
+
+    /// Starts a new connection in `folder`, such as the folder selected in the list.
+    #[must_use]
+    pub fn in_folder(mut self, folder: Option<&FolderPath>) -> Self {
+        self.texts[Field::Folder.index()] = folder
+            .map(|folder| folder.name().to_owned())
+            .unwrap_or_default();
+        self
     }
 
     /// Changes the text of `field`.
@@ -405,6 +425,14 @@ impl ConnectionForm {
                 BTreeMap::new()
             }
         };
+        let folder = match FolderPath::new(self.text(Field::Folder)) {
+            Ok(folder) => Some(folder),
+            Err(FolderError::EmptyName | FolderError::Depth) => None,
+            Err(FolderError::ControlCharacter) => {
+                problem(Field::Folder, FieldError::InvalidFolder);
+                None
+            }
+        };
         if !problems.is_empty() {
             return Err(problems);
         }
@@ -436,6 +464,7 @@ impl ConnectionForm {
             protected: self.protected,
             keep_history: self.keep_history,
             color: self.color,
+            folder,
             options,
         })
     }
@@ -550,6 +579,44 @@ mod tests {
             form.set_text(*field, *text);
         }
         form
+    }
+
+    #[test]
+    fn the_folder_field_names_the_connections_folder() {
+        let form = ConnectionForm::new();
+        assert_eq!(form.text(Field::Folder), "");
+        assert_eq!(form.profile().unwrap().folder, None);
+
+        let form = form_with(&[(Field::Folder, "  Clients ")]);
+        assert_eq!(
+            form.profile().unwrap().folder,
+            Some(FolderPath::new("Clients").unwrap())
+        );
+        let form = form_with(&[(Field::Folder, "   ")]);
+        assert_eq!(
+            form.profile().unwrap().folder,
+            None,
+            "blank is the top level"
+        );
+
+        let form = form_with(&[(Field::Folder, "two\tparts")]);
+        assert_eq!(form.problem(Field::Folder), Some(FieldError::InvalidFolder));
+
+        let clients = FolderPath::new("Clients").unwrap();
+        let form = ConnectionForm::new().in_folder(Some(&clients));
+        assert_eq!(form.text(Field::Folder), "Clients");
+        let mut profile = form.profile().unwrap();
+        assert_eq!(profile.folder.as_ref(), Some(&clients));
+        assert_eq!(
+            ConnectionForm::edit(&profile).text(Field::Folder),
+            "Clients"
+        );
+        profile.folder = None;
+        assert_eq!(ConnectionForm::edit(&profile).text(Field::Folder), "");
+        assert_eq!(
+            ConnectionForm::new().in_folder(None).text(Field::Folder),
+            ""
+        );
     }
 
     #[test]

@@ -1188,3 +1188,5 @@ async fn the_scrollbar_leaves_the_end_of_each_connection_free(cx: &mut TestAppCo
         "{checked} rows checked: the list scrolls"
     );
 }
+
+mod folders;

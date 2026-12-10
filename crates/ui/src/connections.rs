@@ -2,7 +2,9 @@
 //! and edits them, testing them, and opening them.
 //!
 //! - [`ConnectionManager`] (one per app) owns the saved profiles and the open connections.
-//! - [`ConnectionList`] is the searchable list in the sidebar.
+//! - [`ConnectionList`] is the searchable list in the sidebar, with the connections grouped in
+//!   folders. Its model is [`ConnectionTree`]; folders are named in a small dialog
+//!   ([`FolderDialog`]) and connections moved between them with a picker ([`FolderPicker`]).
 //! - [`ConnectionEditor`] is the form, shown in a dialog, with its model [`ConnectionForm`].
 //! - [`ConnectionTab`] is the tab an opened connection gets.
 //!
@@ -12,19 +14,27 @@
 //! band whatever the color, so it is never mistaken for anything else.
 
 mod editor;
+mod folder_dialog;
+mod folder_picker;
+pub mod folders;
 pub mod form;
 mod list;
 mod manager;
 mod problem;
 mod prompt;
 mod tab;
+mod tree;
 
 use gpui_kit::{App, Div, Role, SharedString, TestSupportExt as _, actions, div, prelude::*};
 use sextant_core::connection::{ConnectionProfile, Environment, ProfileColor};
 
-pub use editor::{ConnectionEditor, TestStatus, encryption_message, field_id, open_editor};
+pub use editor::{
+    ConnectionEditor, TestStatus, encryption_message, field_id, open_editor, open_new_editor,
+};
+pub use folder_dialog::{FolderDialog, FolderPurpose, NameProblem, check_name};
+pub use folder_picker::{FolderChoice, FolderPicker, choices as folder_choices};
 pub use form::ConnectionForm;
-pub use list::ConnectionList;
+pub use list::{ConnectionList, folder_scope};
 pub use manager::{
     ConnectionManager, Ending, ManagerEvent, SessionState, StoreFailure, TransactionStatus,
     default_path, load, load_with_os_keychain, manager,
@@ -32,6 +42,7 @@ pub use manager::{
 pub use problem::ConnectionFailure;
 pub use prompt::{PasswordPrompt, open_password_prompt};
 pub use tab::{ConnectionTab, ConnectionTabEvent, disconnect, reconnect};
+pub use tree::{Arrow, ConnectionTree, Entry, Row, RowState, Selection, matches};
 
 use crate::commands::{self, CommandSpec};
 use crate::t;
@@ -41,6 +52,9 @@ use crate::theme::{Color, Tokens, scale};
 pub const LIST_CONTEXT: &str = "ConnectionList";
 /// The key context of the connection form.
 pub const EDITOR_CONTEXT: &str = "ConnectionEditor";
+/// Where the arrows to the right and left collapse and expand folders: the connection list's
+/// search field, which leaves them to the text when they don't apply to a folder.
+pub const LIST_INPUT_CONTEXT: &str = "ConnectionList > Input";
 
 actions!(
     connections,
@@ -64,6 +78,19 @@ actions!(
         Disconnect,
         /// Open the connection of the active tab again, with its saved settings.
         Reconnect,
+        /// Create a folder in the connection list, asking for its name.
+        NewFolder,
+        /// Rename the selected folder, or the folder of the selected connection.
+        RenameFolder,
+        /// Delete the selected folder, or the folder of the selected connection. Its connections
+        /// move to the top level.
+        DeleteFolder,
+        /// Move the selected connection into a folder, out of one, or into a new one.
+        MoveToFolder,
+        /// Expand the selected folder, or move into it when it is expanded.
+        ExpandFolder,
+        /// Collapse the selected folder, or move from a connection to its folder.
+        CollapseFolder,
     ]
 );
 
@@ -97,6 +124,24 @@ pub(crate) fn init(cx: &mut App) {
             CommandSpec::new(TestConnection, |cx| t!(cx, "command-test-connection"))
                 .context(EDITOR_CONTEXT)
                 .default_keys(&["secondary-t"]),
+            CommandSpec::new(NewFolder, |cx| t!(cx, "command-new-folder"))
+                .context(LIST_CONTEXT)
+                .default_keys(&["secondary-alt-n"]),
+            CommandSpec::new(RenameFolder, |cx| t!(cx, "command-rename-folder"))
+                .context(LIST_CONTEXT)
+                .default_keys(&["shift-f2"]),
+            CommandSpec::new(DeleteFolder, |cx| t!(cx, "command-delete-folder"))
+                .context(LIST_CONTEXT)
+                .default_keys(&["secondary-alt-backspace"]),
+            CommandSpec::new(MoveToFolder, |cx| t!(cx, "command-move-to-folder"))
+                .context(LIST_CONTEXT)
+                .default_keys(&["secondary-shift-m"]),
+            CommandSpec::new(ExpandFolder, |cx| t!(cx, "command-expand-folder"))
+                .context(LIST_INPUT_CONTEXT)
+                .default_keys(&["right"]),
+            CommandSpec::new(CollapseFolder, |cx| t!(cx, "command-collapse-folder"))
+                .context(LIST_INPUT_CONTEXT)
+                .default_keys(&["left"]),
             CommandSpec::new(Disconnect, |cx| t!(cx, "command-disconnect"))
                 .context(crate::workspace::KEY_CONTEXT),
             CommandSpec::new(Reconnect, |cx| t!(cx, "command-reconnect"))

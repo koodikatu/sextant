@@ -1612,9 +1612,11 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &connections::Reconnect, window, cx| {
                 this.reconnect(window, cx)
             }))
-            .on_action(|_: &NewConnection, window, cx| {
-                connections::open_editor(None, window, cx);
-            })
+            .on_action(cx.listener(|this, _: &NewConnection, window, cx| {
+                // A new connection starts in the folder selected in the list.
+                let folder = this.connection_list.read(cx).current_folder(cx);
+                connections::open_new_editor(folder.as_ref(), window, cx);
+            }))
             .on_action(cx.listener(|_, _: &SetUpAssistantAccess, window, cx| {
                 crate::assistants::setup::open(window, cx);
             }))

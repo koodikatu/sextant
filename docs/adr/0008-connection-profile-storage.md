@@ -57,3 +57,19 @@ in `~/.pgpass` in plain text.
   `profiles.rs`.
 - A profile connects to one host. Multi-host connection strings are refused on import until
   there is a reason to support them.
+
+## Update: version 2 adds folders (#178)
+
+Connections can be grouped in folders. The file moves to version 2:
+
+- A folder is a path, an array of names (`folder = ["Clients"]`), so nesting can come later
+  without another format change. For now a path has exactly one name (`MAX_FOLDER_DEPTH` in
+  `sextant_core::folder`); a longer path is refused like any other invalid value.
+- Each connection has an optional `folder`; without it the connection is listed at the top level.
+- Folders are also listed on their own, as `[[folder]]` tables with a `path`, so an empty folder
+  survives a restart. A connection in a folder that isn't listed adds it. A folder listed twice,
+  a blank name or a name with control characters is refused.
+- Folder names are unique ignoring case. Renaming a folder moves its connections with it;
+  deleting one moves its connections to the top level and never deletes a connection.
+- A version 1 file loads with every connection at the top level, and the next write saves version
+  2. A version 1 file with a `folder` key is refused, because version 1 never had one.

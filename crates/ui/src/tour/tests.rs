@@ -578,7 +578,10 @@ async fn a_state_file_from_before_the_tour_is_upgraded(cx: &mut TestAppContext) 
     ws.press(cx, "escape");
 
     let text = fs::read_to_string(&path).unwrap();
-    assert!(text.contains("version = 2"), "{text}");
+    assert!(
+        text.contains(&format!("version = {}", state::FORMAT_VERSION)),
+        "{text}"
+    );
     let saved = state::parse(&text);
     assert_eq!(saved.problems, []);
     assert_eq!(saved.upgraded_from, None);
