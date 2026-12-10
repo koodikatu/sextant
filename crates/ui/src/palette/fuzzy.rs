@@ -43,30 +43,127 @@ impl FuzzyMatch {
 /// Matches `query` against `candidate`, ignoring case and the spaces in the query. `None` when
 /// some query character doesn't appear in order. An empty query matches everything with a
 /// score of 0.
+///
+/// To match one query against many candidates, prepare it once with [`FuzzyQuery`] and reuse a
+/// [`FuzzyMatcher`]: the result is the same, without allocating for each candidate.
 pub fn fuzzy_match(query: &str, candidate: &str) -> Option<FuzzyMatch> {
-    let query: Vec<char> = query
-        .chars()
-        .filter(|c| !c.is_whitespace())
-        .flat_map(char::to_lowercase)
-        .collect();
-    if query.is_empty() {
-        return Some(FuzzyMatch {
-            score: 0,
-            ranges: Vec::new(),
-        });
-    }
-    // (byte offset, lowercase char, original char) for each candidate character.
-    let chars: Vec<(usize, char, char)> = candidate
-        .char_indices()
-        .map(|(offset, c)| (offset, c.to_lowercase().next().unwrap_or(c), c))
-        .collect();
-    if chars.len() < query.len() {
-        return None;
+    FuzzyMatcher::default().find(&FuzzyQuery::new(query), candidate)
+}
+
+/// A query prepared for matching: lowercase, without its spaces.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FuzzyQuery {
+    chars: Vec<char>,
+}
+
+impl FuzzyQuery {
+    /// Prepares `query`.
+    pub fn new(query: &str) -> Self {
+        Self {
+            chars: query
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .flat_map(char::to_lowercase)
+                .collect(),
+        }
     }
 
-    // The word-start bonus of each candidate character.
-    let boundary: Vec<i32> = (0..chars.len())
-        .map(|j| {
+    /// Whether the query matches everything: it has no characters but spaces.
+    pub fn is_empty(&self) -> bool {
+        self.chars.is_empty()
+    }
+
+    /// Whether every candidate this query matches is also matched by `earlier`: true when the
+    /// characters of `earlier` appear in this query in order, as when more is typed. Then only
+    /// the matches of `earlier` need to be tried.
+    pub fn narrows(&self, earlier: &FuzzyQuery) -> bool {
+        let mut mine = self.chars.iter();
+        earlier.chars.iter().all(|c| mine.any(|m| m == c))
+    }
+}
+
+/// Matches prepared queries against candidates, reusing its buffers from one candidate to the
+/// next. Gives the same results as [`fuzzy_match`].
+#[derive(Debug, Default)]
+pub struct FuzzyMatcher {
+    /// (byte offset, lowercase char, original char) for each candidate character.
+    chars: Vec<(usize, char, char)>,
+    /// The word-start bonus of each candidate character.
+    boundary: Vec<i32>,
+    /// `best[i * n + j]`: the best score matching `query[..=i]` with `query[i]` at candidate
+    /// position `j`, for a candidate of `n` characters.
+    best: Vec<Option<i32>>,
+    /// `run[i * n + j]`: the boundary bonus of the run of consecutive matches that position
+    /// ends, which every character of the run earns, so a whole word matched in one piece beats
+    /// letters picked from several words. Only read where `best` is set.
+    run: Vec<i32>,
+    /// `from[i * n + j]`: the candidate position of `query[i - 1]`. Only read where `best` is
+    /// set.
+    from: Vec<usize>,
+}
+
+impl FuzzyMatcher {
+    /// The score of `candidate` for `query`, as [`FuzzyMatch::score`] gives it, without
+    /// working out what to highlight. `None` when it doesn't match.
+    pub fn score(&mut self, query: &FuzzyQuery, candidate: &str) -> Option<i32> {
+        if query.is_empty() {
+            return Some(0);
+        }
+        self.fill(query, candidate).map(|(_, score)| score)
+    }
+
+    /// Matches `query` against `candidate`, as [`fuzzy_match`] does.
+    pub fn find(&mut self, query: &FuzzyQuery, candidate: &str) -> Option<FuzzyMatch> {
+        if query.is_empty() {
+            return Some(FuzzyMatch {
+                score: 0,
+                ranges: Vec::new(),
+            });
+        }
+        let (end, score) = self.fill(query, candidate)?;
+        let n = self.chars.len();
+        let last = query.chars.len() - 1;
+        let mut positions = vec![end];
+        let mut j = end;
+        for i in (1..=last).rev() {
+            j = self.from[i * n + j];
+            positions.push(j);
+        }
+        positions.reverse();
+
+        let mut ranges: Vec<Range<usize>> = Vec::new();
+        for position in positions {
+            let (offset, _, original) = self.chars[position];
+            let range = offset..offset + original.len_utf8();
+            match ranges.last_mut() {
+                Some(last) if last.end == range.start => last.end = range.end,
+                _ => ranges.push(range),
+            }
+        }
+        Some(FuzzyMatch { score, ranges })
+    }
+
+    /// Scores every way `query` (not empty) can match `candidate`, and returns the candidate
+    /// position of the last query character in the best one, with its score.
+    fn fill(&mut self, query: &FuzzyQuery, candidate: &str) -> Option<(usize, i32)> {
+        let query = &query.chars;
+        // Most candidates don't match at all: find that out before building anything.
+        if !contains_in_order(query, candidate) {
+            return None;
+        }
+        let chars = &mut self.chars;
+        chars.clear();
+        chars.extend(
+            candidate
+                .char_indices()
+                .map(|(offset, c)| (offset, lowercase(c), c)),
+        );
+        let chars = &*chars;
+        let n = chars.len();
+
+        let boundary = &mut self.boundary;
+        boundary.clear();
+        boundary.extend((0..n).map(|j| {
             let current = chars[j].2;
             let starts_word = match j.checked_sub(1).map(|i| chars[i].2) {
                 None => true,
@@ -80,87 +177,212 @@ pub fn fuzzy_match(query: &str, candidate: &str) -> Option<FuzzyMatch> {
                 bonus += FIRST_CHAR;
             }
             bonus
-        })
-        .collect();
+        }));
+        let boundary = &*boundary;
 
-    // best[i][j]: the best score matching query[..=i] with query[i] at candidate position j;
-    // run[i][j]: the boundary bonus of the run of consecutive matches that position ends, which
-    // every character of the run earns, so a whole word matched in one piece beats letters
-    // picked from several words; from[i][j]: the candidate position of query[i - 1].
-    let n = chars.len();
-    let mut best = vec![vec![None::<i32>; n]; query.len()];
-    let mut run = vec![vec![0i32; n]; query.len()];
-    let mut from = vec![vec![0usize; n]; query.len()];
-    for (i, &q) in query.iter().enumerate() {
-        for j in i..n {
-            if chars[j].1 != q {
-                continue;
-            }
-            if i == 0 {
-                let leading = (j as i32 * LEADING_GAP).min(MAX_GAP);
-                best[0][j] = Some(MATCH + boundary[j] - leading);
-                run[0][j] = boundary[j];
-                continue;
-            }
-            let mut choice: Option<(i32, usize, i32)> = None;
-            for k in (i - 1)..j {
-                let Some(previous) = best[i - 1][k] else {
+        let cells = query.len() * n;
+        let best = &mut self.best;
+        best.clear();
+        best.resize(cells, None);
+        let run = &mut self.run;
+        run.resize(cells, 0);
+        let from = &mut self.from;
+        from.resize(cells, 0);
+        for (i, &q) in query.iter().enumerate() {
+            for j in i..n {
+                if chars[j].1 != q {
                     continue;
-                };
-                let gap = j - k - 1;
-                let (step, bonus) = if gap == 0 {
-                    (CONSECUTIVE, boundary[j].max(run[i - 1][k]))
-                } else {
-                    (-((gap as i32 * GAP).min(MAX_GAP)), boundary[j])
-                };
-                let score = previous + step + MATCH + bonus;
-                if choice.is_none_or(|(best_score, _, _)| score > best_score) {
-                    choice = Some((score, k, bonus));
+                }
+                let cell = i * n + j;
+                if i == 0 {
+                    let leading = (j as i32 * LEADING_GAP).min(MAX_GAP);
+                    best[cell] = Some(MATCH + boundary[j] - leading);
+                    run[cell] = boundary[j];
+                    continue;
+                }
+                let row = (i - 1) * n;
+                let mut choice: Option<(i32, usize, i32)> = None;
+                for k in (i - 1)..j {
+                    let Some(previous) = best[row + k] else {
+                        continue;
+                    };
+                    let gap = j - k - 1;
+                    let (step, bonus) = if gap == 0 {
+                        (CONSECUTIVE, boundary[j].max(run[row + k]))
+                    } else {
+                        (-((gap as i32 * GAP).min(MAX_GAP)), boundary[j])
+                    };
+                    let score = previous + step + MATCH + bonus;
+                    if choice.is_none_or(|(best_score, _, _)| score > best_score) {
+                        choice = Some((score, k, bonus));
+                    }
+                }
+                if let Some((score, k, bonus)) = choice {
+                    best[cell] = Some(score);
+                    run[cell] = bonus;
+                    from[cell] = k;
                 }
             }
-            if let Some((score, k, bonus)) = choice {
-                best[i][j] = Some(score);
-                run[i][j] = bonus;
-                from[i][j] = k;
-            }
+        }
+
+        let last = (query.len() - 1) * n;
+        best[last..last + n]
+            .iter()
+            .enumerate()
+            .filter_map(|(j, score)| score.map(|score| (j, score)))
+            // The earliest end wins a tie, so highlights stay to the left.
+            .fold(None, |acc: Option<(usize, i32)>, (j, score)| match acc {
+                Some((_, best)) if best >= score => acc,
+                _ => Some((j, score)),
+            })
+    }
+}
+
+/// How a candidate character compares with the query's: its first lowercase character.
+fn lowercase(c: char) -> char {
+    if c.is_ascii() {
+        c.to_ascii_lowercase()
+    } else {
+        c.to_lowercase().next().unwrap_or(c)
+    }
+}
+
+/// Whether the characters of `query` all appear in `candidate`, in order.
+fn contains_in_order(query: &[char], candidate: &str) -> bool {
+    let mut wanted = query.iter();
+    let mut next = wanted.next();
+    for c in candidate.chars() {
+        let Some(&q) = next else {
+            break;
+        };
+        if lowercase(c) == q {
+            next = wanted.next();
         }
     }
-
-    let last = query.len() - 1;
-    let (end, score) = best[last]
-        .iter()
-        .enumerate()
-        .filter_map(|(j, score)| score.map(|score| (j, score)))
-        // The earliest end wins a tie, so highlights stay to the left.
-        .fold(None, |acc: Option<(usize, i32)>, (j, score)| match acc {
-            Some((_, best)) if best >= score => acc,
-            _ => Some((j, score)),
-        })?;
-
-    let mut positions = vec![end];
-    let mut j = end;
-    for i in (1..=last).rev() {
-        j = from[i][j];
-        positions.push(j);
-    }
-    positions.reverse();
-
-    let mut ranges: Vec<Range<usize>> = Vec::new();
-    for position in positions {
-        let (offset, _, original) = chars[position];
-        let range = offset..offset + original.len_utf8();
-        match ranges.last_mut() {
-            Some(last) if last.end == range.start => last.end = range.end,
-            _ => ranges.push(range),
-        }
-    }
-    Some(FuzzyMatch { score, ranges })
+    next.is_none()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    /// The matcher as it was before [`FuzzyMatcher`]: matches `query` against `candidate`, ignoring case and the spaces in the query. `None` when
+    /// some query character doesn't appear in order. An empty query matches everything with a
+    /// score of 0.
+    fn reference(query: &str, candidate: &str) -> Option<FuzzyMatch> {
+        let query: Vec<char> = query
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .flat_map(char::to_lowercase)
+            .collect();
+        if query.is_empty() {
+            return Some(FuzzyMatch {
+                score: 0,
+                ranges: Vec::new(),
+            });
+        }
+        // (byte offset, lowercase char, original char) for each candidate character.
+        let chars: Vec<(usize, char, char)> = candidate
+            .char_indices()
+            .map(|(offset, c)| (offset, c.to_lowercase().next().unwrap_or(c), c))
+            .collect();
+        if chars.len() < query.len() {
+            return None;
+        }
+
+        // The word-start bonus of each candidate character.
+        let boundary: Vec<i32> = (0..chars.len())
+            .map(|j| {
+                let current = chars[j].2;
+                let starts_word = match j.checked_sub(1).map(|i| chars[i].2) {
+                    None => true,
+                    Some(previous) => {
+                        !previous.is_alphanumeric()
+                            || (previous.is_lowercase() && current.is_uppercase())
+                    }
+                };
+                let mut bonus = if starts_word { WORD_START } else { 0 };
+                if j == 0 {
+                    bonus += FIRST_CHAR;
+                }
+                bonus
+            })
+            .collect();
+
+        // best[i][j]: the best score matching query[..=i] with query[i] at candidate position j;
+        // run[i][j]: the boundary bonus of the run of consecutive matches that position ends, which
+        // every character of the run earns, so a whole word matched in one piece beats letters
+        // picked from several words; from[i][j]: the candidate position of query[i - 1].
+        let n = chars.len();
+        let mut best = vec![vec![None::<i32>; n]; query.len()];
+        let mut run = vec![vec![0i32; n]; query.len()];
+        let mut from = vec![vec![0usize; n]; query.len()];
+        for (i, &q) in query.iter().enumerate() {
+            for j in i..n {
+                if chars[j].1 != q {
+                    continue;
+                }
+                if i == 0 {
+                    let leading = (j as i32 * LEADING_GAP).min(MAX_GAP);
+                    best[0][j] = Some(MATCH + boundary[j] - leading);
+                    run[0][j] = boundary[j];
+                    continue;
+                }
+                let mut choice: Option<(i32, usize, i32)> = None;
+                for k in (i - 1)..j {
+                    let Some(previous) = best[i - 1][k] else {
+                        continue;
+                    };
+                    let gap = j - k - 1;
+                    let (step, bonus) = if gap == 0 {
+                        (CONSECUTIVE, boundary[j].max(run[i - 1][k]))
+                    } else {
+                        (-((gap as i32 * GAP).min(MAX_GAP)), boundary[j])
+                    };
+                    let score = previous + step + MATCH + bonus;
+                    if choice.is_none_or(|(best_score, _, _)| score > best_score) {
+                        choice = Some((score, k, bonus));
+                    }
+                }
+                if let Some((score, k, bonus)) = choice {
+                    best[i][j] = Some(score);
+                    run[i][j] = bonus;
+                    from[i][j] = k;
+                }
+            }
+        }
+
+        let last = query.len() - 1;
+        let (end, score) = best[last]
+            .iter()
+            .enumerate()
+            .filter_map(|(j, score)| score.map(|score| (j, score)))
+            // The earliest end wins a tie, so highlights stay to the left.
+            .fold(None, |acc: Option<(usize, i32)>, (j, score)| match acc {
+                Some((_, best)) if best >= score => acc,
+                _ => Some((j, score)),
+            })?;
+
+        let mut positions = vec![end];
+        let mut j = end;
+        for i in (1..=last).rev() {
+            j = from[i][j];
+            positions.push(j);
+        }
+        positions.reverse();
+
+        let mut ranges: Vec<Range<usize>> = Vec::new();
+        for position in positions {
+            let (offset, _, original) = chars[position];
+            let range = offset..offset + original.len_utf8();
+            match ranges.last_mut() {
+                Some(last) if last.end == range.start => last.end = range.end,
+                _ => ranges.push(range),
+            }
+        }
+        Some(FuzzyMatch { score, ranges })
+    }
 
     fn highlighted(query: &str, candidate: &str) -> Vec<String> {
         fuzzy_match(query, candidate)
@@ -192,6 +414,24 @@ mod tests {
         assert!(m.ranges().is_empty());
         assert_eq!(fuzzy_match("   ", "").map(|m| m.score()), Some(0));
         assert!(fuzzy_match("a", "").is_none());
+    }
+
+    #[test]
+    fn a_query_narrows_the_queries_it_extends() {
+        let query = |text| FuzzyQuery::new(text);
+        assert!(query("ord").narrows(&query("or")), "a character typed");
+        assert!(
+            query("shop.ord").narrows(&query("shop ord")),
+            "spaces ignored"
+        );
+        assert!(
+            query("Orders").narrows(&query("ors")),
+            "in order, ignoring case"
+        );
+        assert!(query("abc").narrows(&query("")));
+        assert!(!query("or").narrows(&query("ord")), "a character deleted");
+        assert!(!query("ord").narrows(&query("do")), "out of order");
+        assert!(query("   ").is_empty());
     }
 
     #[test]
@@ -258,6 +498,40 @@ mod tests {
                 }
                 prop_assert!(end <= candidate.len());
                 prop_assert_eq!(text.to_lowercase(), query.replace(' ', ""));
+            }
+        }
+
+        /// The reusable matcher gives exactly what the matcher it replaced gave, for queries and
+        /// candidates in any case and script, one matcher reused for every candidate.
+        #[test]
+        fn the_matcher_matches_as_before(
+            query in "[a-zA-Zé İß_. ]{0,6}",
+            candidates in prop::collection::vec("[a-zA-Zé İßẞ_.0-9-]{0,30}", 1..8),
+        ) {
+            let prepared = FuzzyQuery::new(&query);
+            let mut matcher = FuzzyMatcher::default();
+            for candidate in &candidates {
+                let before = reference(&query, candidate);
+                prop_assert_eq!(
+                    matcher.score(&prepared, candidate),
+                    before.as_ref().map(FuzzyMatch::score)
+                );
+                prop_assert_eq!(matcher.find(&prepared, candidate), before.clone());
+                prop_assert_eq!(fuzzy_match(&query, candidate), before);
+            }
+        }
+
+        /// A query that narrows an earlier one matches nothing the earlier one didn't.
+        #[test]
+        fn a_narrowing_query_matches_a_subset(
+            earlier in "[a-c ]{0,4}",
+            later in "[a-cA-C ]{0,6}",
+            candidate in "[a-dA-D _]{0,12}",
+        ) {
+            let (earlier, later) = (FuzzyQuery::new(&earlier), FuzzyQuery::new(&later));
+            let mut matcher = FuzzyMatcher::default();
+            if later.narrows(&earlier) && matcher.score(&later, &candidate).is_some() {
+                prop_assert!(matcher.score(&earlier, &candidate).is_some());
             }
         }
 
