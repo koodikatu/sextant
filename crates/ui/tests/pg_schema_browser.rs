@@ -533,6 +533,61 @@ async fn go_to_finds_an_object_and_shows_its_details_and_data(cx: &mut TestAppCo
     assert_eq!(value(cx, &results, Cell::new(0, 0)), Some(Value::Int4(7)));
 }
 
+#[gpui_kit::test]
+async fn functions_and_types_show_the_ddl_pg_dump_writes(cx: &mut TestAppContext) {
+    let db = Database::create_with(vec![
+        "CREATE SCHEMA shop;
+         CREATE FUNCTION shop.add_one(a integer) RETURNS integer
+             LANGUAGE sql IMMUTABLE AS $$SELECT a + 1$$;
+         COMMENT ON FUNCTION shop.add_one(integer) IS 'Adds one';
+         CREATE TYPE shop.mood AS ENUM ('sad', 'ok');"
+            .to_owned(),
+    ]);
+    let app = Harness::open(cx).await;
+    let id = app.connect(cx, db.profile("Shop")).await;
+    let browser = app.browser(cx, &id);
+    wait_for_loads(cx, &browser).await;
+
+    for (target, expected) in [
+        (
+            "shop.add_one",
+            "CREATE FUNCTION shop.add_one(a integer) RETURNS integer\n    \
+             LANGUAGE sql IMMUTABLE\n    AS $$SELECT a + 1$$;\n\n\
+             COMMENT ON FUNCTION shop.add_one(a integer) IS 'Adds one';\n",
+        ),
+        (
+            "shop.mood",
+            "CREATE TYPE shop.mood AS ENUM (\n    'sad',\n    'ok'\n);\n",
+        ),
+    ] {
+        app.press(cx, "secondary-p");
+        wait_for_loads(cx, &browser).await;
+        app.type_text(cx, target);
+        app.press(cx, "enter");
+        app.render(cx);
+        cx.executor().advance_clock(DETAILS_DELAY);
+        wait_until(cx, &browser, |b, _| {
+            matches!(
+                b.details(),
+                Some(DetailsState::Loaded(_) | DetailsState::Failed(..))
+            )
+        })
+        .await;
+        app.render(cx);
+        let Some(DetailsState::Loaded(details)) =
+            browser.read_with(cx, |b, _| b.details().cloned())
+        else {
+            panic!("the details of {target} loaded");
+        };
+        assert_eq!(details.ddl_text(), Some(expected), "{target}");
+        app.press(cx, "secondary-alt-c");
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
+            Some(expected)
+        );
+    }
+}
+
 /// How many rows the results panel's active result has fetched, and how many columns it has.
 fn rows_and_columns(
     cx: &mut TestAppContext,

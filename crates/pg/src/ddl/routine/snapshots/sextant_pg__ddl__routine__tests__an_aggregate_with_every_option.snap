@@ -1,0 +1,29 @@
+---
+source: crates/pg/src/ddl/routine/tests.rs
+expression: "render_aggregate(&a, &keywords())"
+---
+CREATE AGGREGATE shop."order"(integer) (
+    SFUNC = int4pl,
+    STYPE = integer,
+    SSPACE = 16,
+    INITCOND = '{0,''0''}',
+    FINALFUNC = shop.finish,
+    FINALFUNC_EXTRA,
+    FINALFUNC_MODIFY = SHAREABLE,
+    COMBINEFUNC = shop.combine,
+    SERIALFUNC = shop.serialize,
+    DESERIALFUNC = shop.deserialize,
+    MSFUNC = shop.add,
+    MINVFUNC = shop.remove,
+    MSTYPE = bigint[],
+    MSSPACE = 32,
+    MINITCOND = '{}',
+    MFINALFUNC = shop.finish,
+    MFINALFUNC_EXTRA,
+    MFINALFUNC_MODIFY = READ_WRITE,
+    SORTOP = OPERATOR("Shop".>),
+    SUPPORT = shop.agg_support,
+    PARALLEL = safe
+);
+
+COMMENT ON AGGREGATE shop."order"(integer) IS 'All of it';

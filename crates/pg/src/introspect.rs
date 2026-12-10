@@ -30,7 +30,7 @@ use tokio::sync::OnceCell;
 use tokio_postgres::types::ToSql;
 use tokio_postgres::{Client, Row};
 
-use crate::ddl::{Ddl, Keywords};
+use crate::ddl::{Ddl, DdlObject, Keywords};
 use crate::error::QueryError;
 use crate::operation::Operation;
 use crate::session::{Connection, Session, WorkError};
@@ -60,7 +60,8 @@ impl Connection {
 /// What a catalog query needs besides its SQL.
 enum Args {
     None,
-    Relation(Oid),
+    /// The OID of one object, as `$1`.
+    Object(Oid),
     Page {
         schema: Option<Oid>,
         request: PageRequest,
@@ -188,12 +189,12 @@ impl Introspector {
     /// The columns of a table, view, materialized view or composite type, in order. Empty if
     /// the relation does not exist (any more).
     pub fn columns(&self, relation: Oid) -> Operation<Vec<Column>, QueryError> {
-        self.rows(Query::Columns, Args::Relation(relation), decode::column)
+        self.rows(Query::Columns, Args::Object(relation), decode::column)
     }
 
     /// The indexes of a table or materialized view, ordered by name.
     pub fn indexes(&self, table: Oid) -> Operation<Vec<Index>, QueryError> {
-        self.rows(Query::Indexes, Args::Relation(table), move |row| {
+        self.rows(Query::Indexes, Args::Object(table), move |row| {
             decode::index(row, table)
         })
     }
@@ -201,7 +202,7 @@ impl Introspector {
     /// The constraints of a table, ordered by name. `NOT NULL` is a property of the
     /// [`Column`] instead.
     pub fn constraints(&self, table: Oid) -> Operation<Vec<Constraint>, QueryError> {
-        self.rows(Query::Constraints, Args::Relation(table), move |row| {
+        self.rows(Query::Constraints, Args::Object(table), move |row| {
             decode::constraint(row, table)
         })
     }
@@ -212,7 +213,7 @@ impl Introspector {
     pub fn edit_target(&self, relation: Oid) -> Operation<Option<EditTarget>, QueryError> {
         let catalog = self.catalog.clone();
         self.session.run(move |client| async move {
-            let args = Args::Relation(relation);
+            let args = Args::Object(relation);
             let rows = fetch(&client, &catalog, Query::EditRelation, &args).await?;
             let Some(row) = rows.first() else {
                 return Ok(None);
@@ -255,6 +256,32 @@ impl Introspector {
         let catalog = self.catalog.clone();
         self.session
             .run(move |client| async move { ddl::load(&client, &catalog, relation).await })
+    }
+
+    /// The DDL of a function, procedure or aggregate, as `pg_dump` prints it (see
+    /// [`crate::ddl`]). `None` if the function does not exist (any more).
+    pub fn function_ddl(&self, function: Oid) -> Operation<Option<Ddl>, QueryError> {
+        let catalog = self.catalog.clone();
+        self.session
+            .run(move |client| async move { ddl::load_function(&client, &catalog, function).await })
+    }
+
+    /// The DDL of a data type, as `pg_dump` prints it (see [`crate::ddl`]). `None` if the type
+    /// does not exist (any more).
+    pub fn type_ddl(&self, ty: Oid) -> Operation<Option<Ddl>, QueryError> {
+        let catalog = self.catalog.clone();
+        self.session
+            .run(move |client| async move { ddl::load_type(&client, &catalog, ty).await })
+    }
+
+    /// The DDL of `object`: [`Introspector::ddl`], [`Introspector::function_ddl`] or
+    /// [`Introspector::type_ddl`], depending on its kind.
+    pub fn object_ddl(&self, object: DdlObject) -> Operation<Option<Ddl>, QueryError> {
+        match object {
+            DdlObject::Relation(oid) => self.ddl(oid),
+            DdlObject::Function(oid) => self.function_ddl(oid),
+            DdlObject::Type(oid) => self.type_ddl(oid),
+        }
     }
 
     fn rows<T, D>(&self, query: Query, args: Args, decode: D) -> Operation<Vec<T>, QueryError>
@@ -311,7 +338,7 @@ async fn fetch(
     let sql = catalog.sql(query);
     let rows = match args {
         Args::None => client.query(&sql, &[]).await?,
-        Args::Relation(oid) => client.query(&sql, &[&oid.0]).await?,
+        Args::Object(oid) => client.query(&sql, &[&oid.0]).await?,
         Args::Page { schema, request } => {
             let after = request.after.clone().unwrap_or_default();
             // One more than the limit, to tell whether there is a next page.

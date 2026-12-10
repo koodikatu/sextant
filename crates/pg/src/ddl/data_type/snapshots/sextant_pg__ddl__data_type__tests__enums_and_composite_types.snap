@@ -1,0 +1,31 @@
+---
+source: crates/pg/src/ddl/data_type/tests.rs
+expression: "text.join(\"\\n-----\\n\")"
+---
+CREATE TYPE shop."Mood" AS ENUM (
+    'sad',
+    'it''s ok'
+);
+
+COMMENT ON TYPE shop."Mood" IS 'How it went';
+
+-----
+CREATE TYPE shop.empty AS ENUM (
+);
+
+-----
+CREATE TYPE shop.address AS (
+	street text COLLATE pg_catalog."C",
+	"order" integer
+);
+
+COMMENT ON TYPE shop.address IS 'Where';
+
+COMMENT ON COLUMN shop.address."order" IS 'Which one';
+
+-----
+CREATE TYPE shop.nothing AS (
+);
+
+-----
+CREATE TYPE shop.unfinished;

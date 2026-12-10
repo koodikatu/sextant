@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use sextant_core::schema::{Column, Constraint, ConstraintKind, Index, SchemaObject, TypeKind};
 use sextant_pg::QueryError;
-use sextant_pg::ddl::Ddl;
+use sextant_pg::ddl::{Ddl, DdlObject};
 
 use crate::schema_model::{Load, SchemaSource};
 
@@ -20,7 +20,7 @@ pub struct Details {
     pub constraints: Vec<Constraint>,
     /// Its indexes, for a table or materialized view.
     pub indexes: Vec<Index>,
-    /// Its DDL; `None` for objects DDL isn't generated for, or that are gone.
+    /// Its DDL; `None` for an object that is gone.
     pub ddl: Option<Ddl>,
 }
 
@@ -113,9 +113,27 @@ fn parts(object: &SchemaObject) -> Parts {
         },
         SchemaObject::Type(ty) => Parts {
             columns: matches!(ty.kind, TypeKind::Composite { .. }),
+            ddl: true,
             ..Parts::default()
         },
-        SchemaObject::Function(_) => Parts::default(),
+        SchemaObject::Function(_) => Parts {
+            ddl: true,
+            ..Parts::default()
+        },
+    }
+}
+
+/// What to load the DDL of for `object`: relations, functions and types each have OIDs of
+/// their own.
+fn ddl_object(object: &SchemaObject) -> DdlObject {
+    let oid = object.id().oid;
+    match object {
+        SchemaObject::Function(_) => DdlObject::Function(oid),
+        SchemaObject::Type(_) => DdlObject::Type(oid),
+        SchemaObject::Table(_)
+        | SchemaObject::View(_)
+        | SchemaObject::MaterializedView(_)
+        | SchemaObject::Sequence(_) => DdlObject::Relation(oid),
     }
 }
 
@@ -129,7 +147,7 @@ pub fn load(source: &dyn SchemaSource, object: SchemaObject) -> Load<Details> {
     let columns = optional(parts.columns).map(|relation| source.columns(relation));
     let constraints = parts.constraints.then(|| source.constraints(oid));
     let indexes = parts.indexes.then(|| source.indexes(oid));
-    let ddl = parts.ddl.then(|| source.ddl(oid));
+    let ddl = parts.ddl.then(|| source.ddl(ddl_object(&object)));
     let cancels: Vec<_> = [
         columns.as_ref().map(|l| l.cancel.clone()),
         constraints.as_ref().map(|l| l.cancel.clone()),

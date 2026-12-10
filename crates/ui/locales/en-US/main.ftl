@@ -1322,6 +1322,7 @@ schema-constraint-check = check
 schema-constraint-exclusion = exclusion
 # A constraint added with NOT VALID, which existing rows may break.
 schema-constraint-not-validated = not validated
+schema-ddl-unsupported-dependent-type = This type has no DDL of its own: it comes with another object or is built into PostgreSQL.
 schema-ddl-not-for-kind = DDL for this kind of object isn't generated yet.
 # The planner's estimate of a table's row count.
 schema-summary-rows = Estimated rows

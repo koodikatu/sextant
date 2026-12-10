@@ -1,0 +1,19 @@
+---
+source: crates/pg/src/ddl/data_type/tests.rs
+expression: text
+---
+CREATE TYPE shop.text_range AS RANGE (
+    subtype = text,
+    multirange_type_name = shop.text_ranges,
+    subtype_opclass = pg_catalog.text_pattern_ops,
+    collation = pg_catalog."C",
+    canonical = shop.text_range_canonical,
+    subtype_diff = shop.text_diff
+);
+
+COMMENT ON TYPE shop.text_range IS 'Words';
+
+-----
+CREATE TYPE shop.float_range AS RANGE (
+    subtype = double precision
+);

@@ -9,7 +9,7 @@ use sextant_core::schema::{
     Column, Constraint, Database, Index, Oid, Page, PageRequest, Schema, SchemaObject,
     SchemaObjectKind,
 };
-use sextant_pg::ddl::{Ddl, Keywords};
+use sextant_pg::ddl::{Ddl, DdlObject, Keywords};
 use sextant_pg::{Introspector, Operation, QueryError};
 
 /// A load in progress: its result, and how to cancel it.
@@ -74,8 +74,8 @@ pub trait SchemaSource: 'static {
     fn constraints(&self, table: Oid) -> Load<Vec<Constraint>>;
     /// The indexes of a table or materialized view.
     fn indexes(&self, table: Oid) -> Load<Vec<Index>>;
-    /// The DDL of a relation.
-    fn ddl(&self, relation: Oid) -> Load<Option<Ddl>>;
+    /// The DDL of a relation, function or data type.
+    fn ddl(&self, object: DdlObject) -> Load<Option<Ddl>>;
 }
 
 fn objects<T: Send + 'static>(
@@ -142,7 +142,7 @@ impl SchemaSource for Introspector {
         Load::from_operation(Introspector::indexes(self, table), |indexes| indexes)
     }
 
-    fn ddl(&self, relation: Oid) -> Load<Option<Ddl>> {
-        Load::from_operation(Introspector::ddl(self, relation), |ddl| ddl)
+    fn ddl(&self, object: DdlObject) -> Load<Option<Ddl>> {
+        Load::from_operation(Introspector::object_ddl(self, object), |ddl| ddl)
     }
 }

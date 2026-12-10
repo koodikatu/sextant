@@ -11,11 +11,11 @@ use gpui_kit::{
 };
 use sextant_core::connection::ProfileId;
 use sextant_core::schema::{
-    Column, Constraint, ConstraintKind, Database, Index, MaterializedView, ObjectId, Oid,
-    PageCursor, PageRequest, Persistence, Schema, SchemaObject, SchemaObjectKind, Sequence, Table,
-    TableKind, View,
+    Column, Constraint, ConstraintKind, DataType, Database, Function, FunctionKind, Index,
+    MaterializedView, ObjectId, Oid, PageCursor, PageRequest, Persistence, Schema, SchemaObject,
+    SchemaObjectKind, Sequence, Table, TableKind, TypeKind, View, Volatility,
 };
-use sextant_pg::ddl::{Ddl, Unsupported};
+use sextant_pg::ddl::{Ddl, DdlObject, Unsupported};
 use std::rc::Rc;
 
 use super::go_to::{self, GoToObject as GoToDialog, Target};
@@ -40,10 +40,19 @@ const MATVIEW: Oid = Oid(16_530);
 const PARTITIONED: Oid = Oid(16_540);
 const PG_CLASS: Oid = Oid(1259);
 const NOTES: Oid = Oid(16_600);
+const ADD_ONE: Oid = Oid(16_700);
+const MOOD: Oid = Oid(16_710);
+const ADDRESS: Oid = Oid(16_720);
+const ADDRESS_RELATION: Oid = Oid(16_721);
+const ANYTHING: Oid = Oid(16_730);
 
 const ORDERS_DDL: &str = "CREATE TABLE shop.orders (\n    id integer NOT NULL\n);\n";
 const EVENTS_DDL: &str =
     "CREATE TABLE shop.events (\n    at date NOT NULL\n)\nPARTITION BY RANGE (at);\n";
+const ADD_ONE_DDL: &str = "CREATE FUNCTION shop.add_one(a integer) RETURNS integer\n    \
+                           LANGUAGE sql IMMUTABLE\n    AS $$SELECT a + 1$$;\n";
+const MOOD_DDL: &str = "CREATE TYPE shop.mood AS ENUM (\n    'sad',\n    'ok'\n);\n";
+const ADDRESS_DDL: &str = "CREATE TYPE shop.address AS (\n\tstreet text\n);\n";
 
 fn database(oid: Oid, name: &str) -> Database {
     Database {
@@ -248,12 +257,82 @@ fn served() -> Served {
             comment: None,
         }],
     );
-    catalog.ddl.insert(ORDERS, Ddl::Sql(ORDERS_DDL.into()));
-    catalog.ddl.insert(PARTITIONED, Ddl::Sql(EVENTS_DDL.into()));
-    // As if the table had been replaced by another kind of relation since the list loaded.
     catalog
         .ddl
-        .insert(ITEMS, Ddl::Unsupported(Unsupported::OtherRelation));
+        .insert(DdlObject::Relation(ORDERS), Ddl::Sql(ORDERS_DDL.into()));
+    catalog.ddl.insert(
+        DdlObject::Relation(PARTITIONED),
+        Ddl::Sql(EVENTS_DDL.into()),
+    );
+    // As if the table had been replaced by another kind of relation since the list loaded.
+    catalog.ddl.insert(
+        DdlObject::Relation(ITEMS),
+        Ddl::Unsupported(Unsupported::OtherRelation),
+    );
+    catalog
+}
+
+/// [`served`], with a function and types in `shop`.
+fn served_with_functions_and_types() -> Served {
+    let mut catalog = served();
+    catalog.objects.insert(
+        (SHOP, SchemaObjectKind::Function),
+        vec![SchemaObject::Function(Function {
+            id: ObjectId::new(ADD_ONE.0, "add_one"),
+            schema: SHOP,
+            kind: FunctionKind::Function,
+            arguments: "a integer".into(),
+            result: Some("integer".into()),
+            language: "sql".into(),
+            volatility: Volatility::Immutable,
+            security_definer: false,
+            owner: "app".into(),
+            comment: None,
+        })],
+    );
+    let data_type = |oid: Oid, name: &str, kind: TypeKind| {
+        SchemaObject::Type(DataType {
+            id: ObjectId::new(oid.0, name),
+            schema: SHOP,
+            kind,
+            owner: "app".into(),
+            comment: None,
+        })
+    };
+    catalog.objects.insert(
+        (SHOP, SchemaObjectKind::Type),
+        vec![
+            data_type(
+                ADDRESS,
+                "address",
+                TypeKind::Composite {
+                    relation: ADDRESS_RELATION,
+                },
+            ),
+            data_type(ANYTHING, "anything", TypeKind::Pseudo),
+            data_type(
+                MOOD,
+                "mood",
+                TypeKind::Enum {
+                    labels: vec!["sad".into(), "ok".into()],
+                },
+            ),
+        ],
+    );
+    catalog
+        .columns
+        .insert(ADDRESS_RELATION, vec![column(1, "street", "text", true)]);
+    for (object, ddl) in [
+        (DdlObject::Function(ADD_ONE), ADD_ONE_DDL),
+        (DdlObject::Type(MOOD), MOOD_DDL),
+        (DdlObject::Type(ADDRESS), ADDRESS_DDL),
+    ] {
+        catalog.ddl.insert(object, Ddl::Sql(ddl.into()));
+    }
+    catalog.ddl.insert(
+        DdlObject::Type(ANYTHING),
+        Ddl::Unsupported(Unsupported::DependentType),
+    );
     catalog
 }
 
@@ -866,7 +945,7 @@ async fn details_load_once_the_selection_rests(cx: &mut TestAppContext) {
             Call::Columns(ORDERS),
             Call::Constraints(ORDERS),
             Call::Indexes(ORDERS),
-            Call::Ddl(ORDERS)
+            Call::Ddl(DdlObject::Relation(ORDERS))
         ],
         "a table's columns, keys, indexes and DDL load together"
     );
@@ -918,6 +997,80 @@ async fn details_load_once_the_selection_rests(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+async fn functions_and_types_show_their_ddl_and_copy_it(cx: &mut TestAppContext) {
+    let fake = Fake::new(served_with_functions_and_types());
+    let h = Harness::open_with(cx, fake, 100, false).await;
+    let details_calls = |h: &Harness| {
+        h.fake
+            .calls()
+            .into_iter()
+            .filter(|c| matches!(c, Call::Columns(_) | Call::Ddl(_)))
+            .collect::<Vec<_>>()
+    };
+    h.select(cx, "shop");
+    h.press(cx, "right");
+    h.select(cx, "Functions");
+    h.press(cx, "right");
+    h.release(cx);
+    h.select(cx, "add_one(a integer)");
+    h.rest(cx);
+    assert_eq!(
+        details_calls(&h),
+        [Call::Ddl(DdlObject::Function(ADD_ONE))],
+        "a function loads its DDL, by its OID among the functions"
+    );
+    assert!(h.has_label(cx, "DDL") && h.has_label(cx, ADD_ONE_DDL));
+    h.press(cx, "secondary-alt-c");
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
+        Some(ADD_ONE_DDL)
+    );
+
+    h.select(cx, "Types");
+    h.press(cx, "right");
+    h.release(cx);
+    // A composite type loads its attributes too.
+    h.select(cx, "address");
+    h.rest(cx);
+    assert_eq!(
+        details_calls(&h)[1..],
+        [
+            Call::Columns(ADDRESS_RELATION),
+            Call::Ddl(DdlObject::Type(ADDRESS))
+        ]
+    );
+    assert!(h.has_label(cx, ADDRESS_DDL));
+    h.select(cx, "mood");
+    h.rest(cx);
+    assert_eq!(
+        details_calls(&h).last(),
+        Some(&Call::Ddl(DdlObject::Type(MOOD)))
+    );
+    h.press(cx, "secondary-alt-c");
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
+        Some(MOOD_DDL)
+    );
+
+    // A type without DDL of its own says so, and there is nothing to copy.
+    h.select(cx, "anything");
+    h.rest(cx);
+    let Some(DetailsState::Loaded(details)) = h.details(cx) else {
+        panic!("details loaded");
+    };
+    assert_eq!(
+        details.ddl,
+        Some(Ddl::Unsupported(Unsupported::DependentType))
+    );
+    assert!(h.has_label(cx, "DDL") && !h.has_label(cx, MOOD_DDL));
+    h.press(cx, "secondary-alt-c");
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
+        Some(MOOD_DDL)
+    );
+}
+
+#[gpui_kit::test]
 async fn a_new_selection_cancels_the_details_still_loading(cx: &mut TestAppContext) {
     let h = Harness::open(cx, 100, false).await;
     h.open_shop_tables(cx);
@@ -934,7 +1087,7 @@ async fn a_new_selection_cancels_the_details_still_loading(cx: &mut TestAppConte
         [
             Call::Columns(ORDERS),
             Call::Constraints(ORDERS),
-            Call::Ddl(ORDERS),
+            Call::Ddl(DdlObject::Relation(ORDERS)),
             Call::Indexes(ORDERS)
         ]
     );

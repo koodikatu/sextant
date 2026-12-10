@@ -1,5 +1,11 @@
-//! Loading what `pg_dump` reads about a relation, for [`crate::ddl`]. The column order matches
-//! the DDL queries in [`super::catalog`].
+//! Loading what `pg_dump` reads about a relation, function or data type, for [`crate::ddl`].
+//! The column order matches the DDL queries in [`super::catalog`].
+
+mod data_type;
+mod routine;
+
+pub(super) use data_type::load as load_type;
+pub(super) use routine::load as load_function;
 
 use sextant_core::schema::{Identity, Oid};
 use tokio::sync::OnceCell;
@@ -19,7 +25,7 @@ pub(super) async fn load(
     catalog: &OnceCell<Catalog>,
     oid: Oid,
 ) -> Result<Option<Ddl>, LoadError> {
-    let args = Args::Relation(oid);
+    let args = Args::Object(oid);
     let rows = fetch(client, catalog, Query::DdlRelation, &args).await?;
     let Some(row) = rows.first() else {
         return Ok(None);

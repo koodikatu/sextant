@@ -1,12 +1,14 @@
 //! Generated DDL against the real `pg_dump`: for every kind of relation DDL is generated for,
 //! the statements match what `pg_dump --schema-only --no-owner --no-privileges --table=…`
-//! prints, on every supported major version. Relations it isn't generated for say so.
+//! prints, and for every kind of function and data type, what `pg_dump --schema-only
+//! --no-owner --no-privileges` prints for the object and the comments on it, on every
+//! supported major version. Objects it isn't generated for say so.
 //!
 //! `pg_dump` runs inside the server's container, so this test starts a server of its own
 //! rather than using the shared one.
 
 use sextant_core::schema::Oid;
-use sextant_pg::ddl::{Ddl, Unsupported};
+use sextant_pg::ddl::{Ddl, DdlObject, Unsupported};
 use sextant_pg::test_support::{self, TestDatabase, TestServer};
 use sextant_pg::{Connection, Runtime};
 
@@ -168,6 +170,220 @@ const REGENERATED: &str = "CREATE TABLE shop.regenerated (
     total numeric GENERATED ALWAYS AS (id * 3) STORED
 ) INHERITS (shop.base);";
 
+/// Functions, procedures, aggregates and data types of every kind, in the schema `shop`, with
+/// every clause the generator writes. Needs the superuser, for functions in `internal` and C.
+/// Synthetic data.
+const ROUTINES_AND_TYPES: &str = r#"
+COMMENT ON TYPE shop.mood IS 'How it went';
+CREATE TYPE shop."Odd ""name""" AS ENUM ();
+COMMENT ON COLUMN shop.address_type.city IS 'Town';
+CREATE TYPE shop.labelled AS (name text COLLATE "C", "order" integer);
+COMMENT ON TYPE shop.labelled IS 'A label';
+
+CREATE DOMAIN shop.positive AS numeric(10,2) DEFAULT 1 NOT NULL
+    CONSTRAINT positive_check CHECK (VALUE > 0) CONSTRAINT below_max CHECK (VALUE < 1000);
+COMMENT ON DOMAIN shop.positive IS 'Above zero';
+COMMENT ON CONSTRAINT positive_check ON DOMAIN shop.positive IS 'Strictly';
+ALTER DOMAIN shop.positive ADD CONSTRAINT not_round CHECK (VALUE <> 100) NOT VALID;
+COMMENT ON CONSTRAINT not_round ON DOMAIN shop.positive IS 'Checked later';
+CREATE DOMAIN shop.code AS text COLLATE "C" CONSTRAINT code_required NOT NULL DEFAULT 'x';
+CREATE DOMAIN shop.plain AS integer;
+
+CREATE TYPE shop.float_range AS RANGE (subtype = float8, subtype_diff = float8mi);
+COMMENT ON TYPE shop.float_range IS 'Real numbers';
+CREATE TYPE shop.text_range AS RANGE (
+    subtype = text, subtype_opclass = text_pattern_ops, collation = "C",
+    multirange_type_name = shop.text_ranges);
+CREATE TYPE shop.unfinished;
+
+CREATE TYPE shop.int_like;
+CREATE FUNCTION shop.int_like_in(cstring) RETURNS shop.int_like
+    LANGUAGE internal IMMUTABLE STRICT AS 'int4in';
+CREATE FUNCTION shop.int_like_out(shop.int_like) RETURNS cstring
+    LANGUAGE internal IMMUTABLE STRICT AS 'int4out';
+CREATE FUNCTION shop.int_like_recv(internal) RETURNS shop.int_like
+    LANGUAGE internal IMMUTABLE STRICT AS 'int4recv';
+CREATE FUNCTION shop.int_like_send(shop.int_like) RETURNS bytea
+    LANGUAGE internal IMMUTABLE STRICT AS 'int4send';
+CREATE TYPE shop.int_like (
+    INPUT = shop.int_like_in, OUTPUT = shop.int_like_out, RECEIVE = shop.int_like_recv,
+    SEND = shop.int_like_send, INTERNALLENGTH = 4, PASSEDBYVALUE, ALIGNMENT = int4,
+    STORAGE = plain, CATEGORY = 'N', DEFAULT = '0', DELIMITER = ';');
+COMMENT ON TYPE shop.int_like IS 'Four bytes';
+
+CREATE FUNCTION shop.add_one(a integer) RETURNS integer
+    LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE AS $$SELECT a + 1$$;
+COMMENT ON FUNCTION shop.add_one(integer) IS 'Adds one, doesn''t it';
+CREATE FUNCTION shop.add_one(a numeric, b numeric DEFAULT 1) RETURNS numeric
+    LANGUAGE sql RETURN a + b;
+CREATE FUNCTION shop.totals(VARIADIC amounts integer[], OUT total bigint, OUT n bigint)
+    LANGUAGE sql STABLE
+    BEGIN ATOMIC
+        SELECT sum(x), count(*) FROM unnest(amounts) AS x;
+    END;
+CREATE FUNCTION shop.quoted("from" text) RETURNS SETOF text
+    LANGUAGE plpgsql SECURITY DEFINER LEAKPROOF COST 10 ROWS 5
+    SET search_path = shop, pg_temp SET work_mem = '64MB'
+    AS $body$
+BEGIN
+    RETURN NEXT 'it''s $$ here';
+    RETURN NEXT "from";
+END
+$body$;
+CREATE PROCEDURE shop.archive(IN days integer DEFAULT 30)
+    LANGUAGE plpgsql AS $$BEGIN PERFORM days; END$$;
+COMMENT ON PROCEDURE shop.archive(integer) IS 'Moves old orders';
+CREATE FUNCTION shop.running() RETURNS bigint
+    LANGUAGE internal WINDOW IMMUTABLE AS 'window_row_number';
+CREATE FUNCTION shop.supported(text, text) RETURNS boolean
+    LANGUAGE internal IMMUTABLE STRICT SUPPORT textlike_support AS 'textlike';
+CREATE FUNCTION shop.handler() RETURNS language_handler
+    LANGUAGE c AS '$libdir/plpgsql', 'plpgsql_call_handler';
+
+CREATE AGGREGATE shop.total(integer) (
+    SFUNC = int4pl, STYPE = integer, INITCOND = '0', PARALLEL = SAFE);
+COMMENT ON AGGREGATE shop.total(integer) IS 'Adds up';
+CREATE AGGREGATE shop.biggest(numeric) (
+    SFUNC = numeric_larger, STYPE = numeric, SORTOP = >, COMBINEFUNC = numeric_larger);
+CREATE AGGREGATE shop.everything(*) (SFUNC = int8inc, STYPE = bigint, INITCOND = '0');
+COMMENT ON AGGREGATE shop.everything(*) IS 'Counts';
+CREATE AGGREGATE shop.mean(integer) (
+    SFUNC = int4_avg_accum, STYPE = bigint[], SSPACE = 16, INITCOND = '{0,0}',
+    FINALFUNC = int8_avg, FINALFUNC_MODIFY = SHAREABLE, COMBINEFUNC = int4_avg_combine,
+    MSFUNC = int4_avg_accum, MINVFUNC = int4_avg_accum_inv, MSTYPE = bigint[],
+    MSSPACE = 16, MINITCOND = '{0,0}', MFINALFUNC = int8_avg, PARALLEL = RESTRICTED);
+CREATE AGGREGATE shop.median_of(float8 ORDER BY float8) (
+    SFUNC = ordered_set_transition, STYPE = internal,
+    FINALFUNC = percentile_cont_float8_final, FINALFUNC_MODIFY = SHAREABLE);
+CREATE AGGREGATE shop.rank_of(VARIADIC "any" ORDER BY VARIADIC "any") (
+    SFUNC = ordered_set_transition_multi, STYPE = internal, FINALFUNC = rank_final,
+    FINALFUNC_EXTRA, HYPOTHETICAL);
+"#;
+
+/// Comments on domain `NOT NULL` constraints: PostgreSQL 17 and later, where they are
+/// constraints.
+const DOMAIN_NOT_NULL_COMMENT: &str =
+    "COMMENT ON CONSTRAINT code_required ON DOMAIN shop.code IS 'Never empty';";
+
+/// The functions and types whose DDL must match `pg_dump`: how to find the object, and the
+/// archive entries of a whole-schema dump that make up its DDL, as the `Type` and `Name` of
+/// their headers. Entries that don't exist on a version are skipped.
+const MATCHING_OBJECTS: [(&str, &[(&str, &str)]); 26] = [
+    (
+        "type shop.mood",
+        &[("TYPE", "mood"), ("COMMENT", "TYPE mood")],
+    ),
+    (
+        "type shop.\"Odd \"\"name\"\"\"",
+        &[("TYPE", "Odd \"name\"")],
+    ),
+    (
+        "type shop.address_type",
+        &[
+            ("TYPE", "address_type"),
+            ("COMMENT", "COLUMN address_type.city"),
+        ],
+    ),
+    (
+        "type shop.labelled",
+        &[("TYPE", "labelled"), ("COMMENT", "TYPE labelled")],
+    ),
+    (
+        "type shop.positive",
+        &[
+            ("DOMAIN", "positive"),
+            ("COMMENT", "DOMAIN positive"),
+            ("COMMENT", "CONSTRAINT positive_check ON DOMAIN positive"),
+            ("CHECK CONSTRAINT", "positive not_round"),
+            ("COMMENT", "CONSTRAINT not_round ON DOMAIN positive"),
+        ],
+    ),
+    (
+        "type shop.code",
+        &[
+            ("DOMAIN", "code"),
+            ("COMMENT", "CONSTRAINT code_required ON DOMAIN code"),
+        ],
+    ),
+    ("type shop.plain", &[("DOMAIN", "plain")]),
+    (
+        "type shop.float_range",
+        &[("TYPE", "float_range"), ("COMMENT", "TYPE float_range")],
+    ),
+    ("type shop.text_range", &[("TYPE", "text_range")]),
+    ("type shop.unfinished", &[("TYPE", "unfinished")]),
+    (
+        "type shop.int_like",
+        &[("TYPE", "int_like"), ("COMMENT", "TYPE int_like")],
+    ),
+    (
+        "function shop.int_like_in(cstring)",
+        &[("FUNCTION", "int_like_in(cstring)")],
+    ),
+    (
+        "function shop.add_one(integer)",
+        &[
+            ("FUNCTION", "add_one(integer)"),
+            ("COMMENT", "FUNCTION add_one(a integer)"),
+        ],
+    ),
+    (
+        "function shop.add_one(numeric, numeric)",
+        &[("FUNCTION", "add_one(numeric, numeric)")],
+    ),
+    (
+        "function shop.totals(integer[])",
+        &[("FUNCTION", "totals(integer[])")],
+    ),
+    (
+        "function shop.quoted(text)",
+        &[("FUNCTION", "quoted(text)")],
+    ),
+    (
+        "function shop.archive(integer)",
+        &[
+            ("PROCEDURE", "archive(integer)"),
+            ("COMMENT", "PROCEDURE archive(IN days integer)"),
+        ],
+    ),
+    ("function shop.running()", &[("FUNCTION", "running()")]),
+    (
+        "function shop.supported(text, text)",
+        &[("FUNCTION", "supported(text, text)")],
+    ),
+    ("function shop.handler()", &[("FUNCTION", "handler()")]),
+    (
+        "function shop.total(integer)",
+        &[
+            ("AGGREGATE", "total(integer)"),
+            ("COMMENT", "AGGREGATE total(integer)"),
+        ],
+    ),
+    (
+        "function shop.biggest(numeric)",
+        &[("AGGREGATE", "biggest(numeric)")],
+    ),
+    (
+        "function shop.everything()",
+        &[
+            ("AGGREGATE", "everything(*)"),
+            ("COMMENT", "AGGREGATE everything(*)"),
+        ],
+    ),
+    (
+        "function shop.mean(integer)",
+        &[("AGGREGATE", "mean(integer)")],
+    ),
+    (
+        "function shop.median_of(float8, float8)",
+        &[("AGGREGATE", "median_of(double precision, double precision)")],
+    ),
+    (
+        "function shop.rank_of(\"any\")",
+        &[("AGGREGATE", "rank_of(\"any\")")],
+    ),
+];
+
 /// The relations whose DDL must match `pg_dump`, as `pg_dump --table` patterns.
 const MATCHING: [&str; 28] = [
     "shop.customers",
@@ -229,6 +445,10 @@ impl Fixture {
         }
         if major >= 18 {
             admin.batch_execute(VIRTUAL).await?;
+        }
+        admin.batch_execute(ROUTINES_AND_TYPES).await?;
+        if major >= 17 {
+            admin.batch_execute(DOMAIN_NOT_NULL_COMMENT).await?;
         }
         let runtime = Runtime::new()?;
         let connection = runtime.connect(db.connect_params()).await?;
@@ -296,6 +516,100 @@ impl Fixture {
         let oid = self.oid(relation).await?;
         Ok(self.connection.introspector().ddl(oid).await?)
     }
+
+    /// The function or type `object`, written `function shop.f(integer)` or `type shop.t`.
+    async fn object(&self, object: &str) -> TestResult<DdlObject> {
+        let (kind, name) = object.split_once(' ').ok_or("no kind")?;
+        // `regtype` refuses shell types, so they are looked up by name.
+        let (sql, wrap): (_, fn(Oid) -> DdlObject) = match kind {
+            "function" => ("SELECT $1::text::regprocedure::oid", DdlObject::Function),
+            "type" => (
+                "SELECT coalesce(
+                     (SELECT t.oid
+                      FROM pg_type t
+                      JOIN pg_namespace n ON n.oid = t.typnamespace
+                      WHERE NOT t.typisdefined
+                        AND ARRAY[n.nspname::text, t.typname::text] = parse_ident($1, false)),
+                     $1::text::regtype::oid)",
+                DdlObject::Type,
+            ),
+            _ => return Err(format!("kind of {object}").into()),
+        };
+        let row = self.admin.query_one(sql, &[&name]).await?;
+        Ok(wrap(Oid(row.try_get(0)?)))
+    }
+
+    async fn object_ddl(&self, object: DdlObject) -> TestResult<Option<Ddl>> {
+        Ok(self.connection.introspector().object_ddl(object).await?)
+    }
+
+    /// The archive entries of `pg_dump --schema=shop`, in order: the `Type` and `Name` of each
+    /// entry's header, and its statements without the comment lines and `SET` statements
+    /// around them.
+    async fn pg_dump_entries(&self) -> TestResult<Vec<DumpEntry>> {
+        let args = [
+            "--schema-only",
+            "--no-owner",
+            "--no-privileges",
+            "--schema=shop",
+        ];
+        let (server, database) = self
+            .dumps
+            .as_ref()
+            .ok_or("no pg_dump on the shared server")?;
+        let dump = server.pg_dump(database, &args).await?;
+        Ok(dump_entries(&dump))
+    }
+}
+
+/// One archive entry of a plain-format dump.
+#[derive(Debug)]
+struct DumpEntry {
+    kind: String,
+    name: String,
+    text: String,
+}
+
+/// The entries of a plain-format dump. Each starts with a header such as
+/// `-- Name: f(integer); Type: FUNCTION; Schema: shop; Owner: -` between two `--` lines; the
+/// lines up to the next header are its statements, followed by blank lines, `SET` statements
+/// and `pg_dump`'s closing lines.
+fn dump_entries(dump: &str) -> Vec<DumpEntry> {
+    let lines: Vec<&str> = dump.lines().collect();
+    let is_header = |at: usize| {
+        lines[at].starts_with("-- Name: ")
+            && at > 0
+            && lines[at - 1] == "--"
+            && lines.get(at + 1) == Some(&"--")
+    };
+    let headers: Vec<usize> = (0..lines.len()).filter(|&at| is_header(at)).collect();
+    let mut entries = Vec::new();
+    for (index, &at) in headers.iter().enumerate() {
+        let header = &lines[at]["-- Name: ".len()..];
+        let Some((name, rest)) = header.split_once("; Type: ") else {
+            continue;
+        };
+        let kind = rest.split("; ").next().unwrap_or_default();
+        let end = headers.get(index + 1).map_or(lines.len(), |next| next - 1);
+        let mut body: Vec<&str> = lines[at + 2..end].to_vec();
+        while body.first().is_some_and(|line| line.trim().is_empty()) {
+            body.remove(0);
+        }
+        while body.last().is_some_and(|line| {
+            line.trim().is_empty()
+                || line.starts_with("SET ")
+                || line.starts_with("--")
+                || line.starts_with('\\')
+        }) {
+            body.pop();
+        }
+        entries.push(DumpEntry {
+            kind: kind.to_owned(),
+            name: name.to_owned(),
+            text: body.join("\n"),
+        });
+    }
+    entries
 }
 
 #[tokio::test]
@@ -330,6 +644,105 @@ async fn generated_ddl_matches_pg_dump() -> TestResult<()> {
         fixture.major,
         differences.join("\n")
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn function_and_type_ddl_matches_pg_dump() -> TestResult<()> {
+    let fixture = Fixture::new(true).await?;
+    let entries = fixture.pg_dump_entries().await?;
+    for (object, wanted) in MATCHING_OBJECTS {
+        let picked: Vec<&str> = entries
+            .iter()
+            .filter(|entry| {
+                wanted
+                    .iter()
+                    .any(|(kind, name)| entry.kind == *kind && entry.name == *name)
+            })
+            .map(|entry| entry.text.as_str())
+            .collect();
+        let headers: Vec<String> = entries
+            .iter()
+            .map(|entry| format!("{}: {}", entry.kind, entry.name))
+            .collect();
+        assert!(
+            picked
+                .first()
+                .is_some_and(|first| first.starts_with("CREATE ")),
+            "no pg_dump entry for {object} among {headers:#?}"
+        );
+        let expected = picked.join("\n\n") + "\n";
+        let Some(Ddl::Sql(generated)) = fixture.object_ddl(fixture.object(object).await?).await?
+        else {
+            return Err(format!("no DDL for {object}").into());
+        };
+        assert_eq!(
+            generated, expected,
+            "DDL of {object} differs from pg_dump {}",
+            fixture.major
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn built_in_functions_and_types_have_ddl_too() -> TestResult<()> {
+    let fixture = Fixture::new(false).await?;
+    for (object, start) in [
+        (
+            "function pg_catalog.lower(text)",
+            "CREATE FUNCTION pg_catalog.lower(text) RETURNS text\n    LANGUAGE internal",
+        ),
+        (
+            "function pg_catalog.count()",
+            "CREATE AGGREGATE pg_catalog.count(*) (\n",
+        ),
+        (
+            "type pg_catalog.int4",
+            "CREATE TYPE pg_catalog.int4 (\n    INTERNALLENGTH = 4,",
+        ),
+        (
+            "type pg_catalog.int4range",
+            "CREATE TYPE pg_catalog.int4range AS RANGE (\n    subtype = integer,",
+        ),
+        (
+            "type information_schema.cardinal_number",
+            "CREATE DOMAIN information_schema.cardinal_number AS integer",
+        ),
+    ] {
+        let ddl = fixture.object_ddl(fixture.object(object).await?).await?;
+        let Some(Ddl::Sql(sql)) = ddl else {
+            return Err(format!("no DDL for {object}: {ddl:?}").into());
+        };
+        assert!(sql.starts_with(start), "{object}: {sql}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn types_without_ddl_of_their_own_say_so() -> TestResult<()> {
+    let fixture = Fixture::new(false).await?;
+    for object in [
+        "type shop.mood[]",
+        "type shop.text_ranges",
+        "type shop.customers",
+        "type pg_catalog.anyelement",
+    ] {
+        assert_eq!(
+            fixture.object_ddl(fixture.object(object).await?).await?,
+            Some(Ddl::Unsupported(Unsupported::DependentType)),
+            "{object}"
+        );
+    }
+    // A function or type that is gone has no DDL.
+    let function = fixture.object("function shop.add_one(integer)").await?;
+    let ty = fixture.object("type shop.plain").await?;
+    fixture
+        .admin
+        .batch_execute("DROP FUNCTION shop.add_one(integer); DROP DOMAIN shop.plain")
+        .await?;
+    assert_eq!(fixture.object_ddl(function).await?, None);
+    assert_eq!(fixture.object_ddl(ty).await?, None);
     Ok(())
 }
 

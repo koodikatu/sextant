@@ -1,0 +1,25 @@
+---
+source: crates/pg/src/ddl/data_type/tests.rs
+expression: "render_type(&thing, &keywords())"
+---
+CREATE TYPE shop.thing (
+    INTERNALLENGTH = variable,
+    INPUT = shop.thing_in,
+    OUTPUT = shop.thing_out,
+    RECEIVE = shop.thing_recv,
+    SEND = shop.thing_send,
+    TYPMOD_IN = shop.thing_typmod_in,
+    TYPMOD_OUT = shop.thing_typmod_out,
+    ANALYZE = shop.thing_analyze,
+    COLLATABLE = true,
+    DEFAULT = 'none',
+    SUBSCRIPT = raw_array_subscript_handler,
+    ELEMENT = integer,
+    CATEGORY = 'S',
+    PREFERRED = true,
+    DELIMITER = ';',
+    ALIGNMENT = double,
+    STORAGE = extended
+);
+
+COMMENT ON TYPE shop.thing IS 'Anything';

@@ -1,0 +1,15 @@
+---
+source: crates/pg/src/ddl/routine/tests.rs
+expression: "render_function(&f, &keywords())"
+---
+CREATE FUNCTION shop."user"("from" text, n integer DEFAULT 1) RETURNS SETOF text
+    LANGUAGE plpgsql TRANSFORM FOR TYPE hstore, FOR TYPE shop."Mood" STABLE STRICT SECURITY DEFINER LEAKPROOF COST 2.5 ROWS 20 SUPPORT shop.planner_support PARALLEL RESTRICTED
+    SET search_path TO 'shop', '$user', 'Odd "one"'
+    SET "Work_Mem" TO '64MB'
+    SET temp_tablespaces TO NULL
+    SET statement_timeout TO 'it''s'
+    AS $_X$BEGIN
+    RETURN NEXT 'a $$ b $_ c';
+END$_X$;
+
+COMMENT ON FUNCTION shop."user"("from" text, n integer) IS 'Doesn''t matter';

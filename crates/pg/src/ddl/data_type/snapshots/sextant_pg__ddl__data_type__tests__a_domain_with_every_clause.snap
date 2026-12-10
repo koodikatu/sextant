@@ -1,0 +1,18 @@
+---
+source: crates/pg/src/ddl/data_type/tests.rs
+expression: "render_type(&domain, &keywords())"
+---
+CREATE DOMAIN shop.amount AS numeric(10,2) CONSTRAINT required NOT NULL DEFAULT 1
+	CONSTRAINT below_max CHECK ((VALUE < 1000))
+	CONSTRAINT positive_check CHECK ((VALUE > 0));
+
+COMMENT ON DOMAIN shop.amount IS 'Money';
+
+COMMENT ON CONSTRAINT positive_check ON DOMAIN shop.amount IS 'Strictly';
+
+COMMENT ON CONSTRAINT required ON DOMAIN shop.amount IS 'Always';
+
+ALTER DOMAIN shop.amount
+    ADD CONSTRAINT not_round CHECK ((VALUE <> 100)) NOT VALID;
+
+COMMENT ON CONSTRAINT not_round ON DOMAIN shop.amount IS 'Later';
