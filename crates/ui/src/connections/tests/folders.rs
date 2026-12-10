@@ -450,3 +450,22 @@ async fn profiles_from_before_folders_load_at_the_top_level(cx: &mut TestAppCont
     assert_eq!(app.outline(cx), ["Shop"]);
     assert!(app.folders(cx).is_empty());
 }
+
+#[gpui_kit::test]
+async fn the_scrollbar_leaves_the_end_of_each_folder_free(cx: &mut TestAppContext) {
+    let app = Harness::open(cx).await;
+    for i in 0..20 {
+        let name = format!("Client {i:02}");
+        app.create(cx, in_folder(&format!("Shop {i:02}"), &name), None)
+            .await;
+    }
+    assert_eq!(app.outline(cx).len(), 40);
+
+    let checked = app.window(cx, |window, _| {
+        crate::list_gutter::assert_rows_clear_the_scrollbar(window, list::ROWS, list::ROWS)
+    });
+    assert!(
+        (5..40).contains(&checked),
+        "{checked} rows checked: the list scrolls"
+    );
+}

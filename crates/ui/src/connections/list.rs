@@ -29,8 +29,12 @@ use super::{
     ExpandFolder, LIST_CONTEXT, MoveToFolder, NewFolder, OpenConnection, RenameFolder,
     connection_tags, environment_name, marker, marker_color,
 };
+use crate::list_gutter;
 use crate::t;
 use crate::theme::{ActiveTokens as _, scale};
+
+/// The id of the area the list's rows scroll in.
+pub(crate) const ROWS: &str = "connection-list-rows";
 
 /// The list's rows: the tree model, and whether the profile file is still loading.
 pub struct ConnectionRows {
@@ -76,9 +80,10 @@ impl ConnectionRows {
         ListItem::new(ElementId::Name(scope.clone().into()))
             .accessibility_label(label)
             .selected(selected)
-            .child(
+            .child(list_gutter::row_content(
                 h_flex()
-                    .w_full()
+                    .flex_1()
+                    .min_w_0()
                     .gap(scale::SPACE_SM)
                     .child(
                         Icon::new(chevron)
@@ -107,7 +112,7 @@ impl ConnectionRows {
                                     .child(connections),
                             ),
                     ),
-            )
+            ))
     }
 
     fn render_connection(row: &Row, nested: bool, selected: bool, cx: &App) -> ListItem {
@@ -141,9 +146,10 @@ impl ConnectionRows {
         ListItem::new(ElementId::Name(scope.clone().into()))
             .accessibility_label(label)
             .selected(selected)
-            .child(
+            .child(list_gutter::row_content(
                 h_flex()
-                    .w_full()
+                    .flex_1()
+                    .min_w_0()
                     .gap(scale::SPACE_SM)
                     // Inside a folder, the connection lines up under the folder's name.
                     .when(nested, |row| row.pl(scale::SPACE_XL))
@@ -184,7 +190,7 @@ impl ConnectionRows {
                             })
                             .child(Icon::new(icon).small().text_color(color))
                     })),
-            )
+            ))
     }
 }
 
@@ -704,6 +710,8 @@ impl Render for ConnectionList {
             }))
             .child(
                 div()
+                    .id(ROWS)
+                    .test_support()
                     .flex_1()
                     .min_h_0()
                     .child(

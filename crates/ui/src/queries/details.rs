@@ -14,6 +14,7 @@ use sextant_core::connection::ProfileId;
 use sextant_store::queries::{HistoryEntry, Status};
 
 use crate::connections::manager;
+use crate::list_gutter;
 use crate::sql_editor::run::duration_text;
 use crate::t;
 use crate::theme::{ActiveTokens as _, Color, Tokens, scale};
@@ -117,35 +118,37 @@ pub fn list_row(
     };
     let text = StyledText::new(label)
         .with_highlights(highlights.iter().map(|range| (range.clone(), emphasis)));
-    h_flex()
-        .flex_1()
-        .min_w_0()
-        .gap(scale::SPACE_SM)
-        .children(mark.map(|color| {
-            div()
-                .flex_none()
-                .size(scale::SIZE_DOT)
-                .rounded_full()
-                .bg(color)
-        }))
-        .child(
-            v_flex()
-                .flex_1()
-                .min_w_0()
-                .child(
-                    div()
-                        .truncate()
-                        .font_family(cx.theme().mono_font_family.clone())
-                        .child(text),
-                )
-                .child(
-                    div()
-                        .truncate()
-                        .text_xs()
-                        .text_color(tokens.text_muted)
-                        .child(note),
-                ),
-        )
+    list_gutter::row_content(
+        h_flex()
+            .flex_1()
+            .min_w_0()
+            .gap(scale::SPACE_SM)
+            .children(mark.map(|color| {
+                div()
+                    .flex_none()
+                    .size(scale::SIZE_DOT)
+                    .rounded_full()
+                    .bg(color)
+            }))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .truncate()
+                            .font_family(cx.theme().mono_font_family.clone())
+                            .child(text),
+                    )
+                    .child(
+                        div()
+                            .truncate()
+                            .text_xs()
+                            .text_color(tokens.text_muted)
+                            .child(note),
+                    ),
+            ),
+    )
 }
 
 /// A query's full text, in the editor's font, wrapped and selectable by eye.

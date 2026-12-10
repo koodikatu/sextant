@@ -8,13 +8,14 @@
 //! instead of replacing it, so no question is dropped without an answer, and each one gives
 //! focus back to the element that had it when the question showed, which is still there.
 //! Closing the window and quitting ask nothing while a question is open ([`is_asking`]): the
-//! open question is answered first.
+//! open question is answered first. That holds wherever the question shows: in Sextant's prompt,
+//! or in the platform's own dialog, which macOS keeps for its native alert.
 //!
 //! The answers sit in a row on the end edge, in the order desktop guidelines use: answers that
 //! lose something first, then Cancel, then the default answer last. [`Question`] holds that
 //! order and which answer Enter, Escape and Tab reach; [`PromptView`] only draws it.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use futures_channel::oneshot;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -110,14 +111,23 @@ pub fn ask(
     answer
 }
 
-/// Whether `window` is asking a question: one shows in its prompt, or waits its turn.
+/// Whether `window` is asking a question: one shows, in its prompt or in the platform's own
+/// dialog, or waits its turn.
 pub fn is_asking(window: &Window, cx: &App) -> bool {
     let id = window.window_handle().window_id();
-    window.has_active_prompt()
+    shows_question(window, cx)
         || cx
             .try_global::<Waiting>()
             .and_then(|waiting| waiting.0.get(&id))
             .is_some_and(|questions| !questions.is_empty())
+}
+
+/// Whether `window` shows a question: in its prompt, or in the platform's own dialog.
+fn shows_question(window: &Window, cx: &App) -> bool {
+    window.has_active_prompt()
+        || cx
+            .try_global::<NativeQuestions>()
+            .is_some_and(|native| native.0.contains(&window.window_handle().window_id()))
 }
 
 /// The first window that is asking a question ([`is_asking`]), if any.
@@ -129,7 +139,8 @@ pub fn window_asking(cx: &mut App) -> Option<AnyWindowHandle> {
     })
 }
 
-/// Shows a question in `window`'s prompt at once, replacing the one it shows, if any.
+/// Shows a question in `window` at once: in its prompt, replacing the one it shows, if any, or
+/// in the platform's own dialog when gpui leaves the question to the platform.
 // The one place that shows a question: everything else asks through `ask`, which waits for the
 // question already open.
 #[allow(clippy::disallowed_methods)]
@@ -141,8 +152,35 @@ fn show(
     window: &mut Window,
     cx: &mut App,
 ) -> oneshot::Receiver<usize> {
-    window.prompt(level, message, detail, answers, cx)
+    let answer = window.prompt(level, message, detail, answers, cx);
+    if window.has_active_prompt() {
+        return answer;
+    }
+    // The platform's own dialog, such as macOS's alert: gpui doesn't keep track of it as it does
+    // of its prompt, so this does until it is answered or dropped.
+    let handle = window.window_handle();
+    let id = handle.window_id();
+    cx.default_global::<NativeQuestions>().0.insert(id);
+    let (reply, forwarded) = oneshot::channel();
+    cx.spawn(async move |cx| {
+        let answered = answer.await;
+        cx.update(|cx| {
+            cx.default_global::<NativeQuestions>().0.remove(&id);
+            if let Ok(index) = answered {
+                reply.send(index).ok();
+            }
+            show_next(handle, cx);
+        });
+    })
+    .detach();
+    forwarded
 }
+
+/// The windows that show a question in the platform's own dialog.
+#[derive(Default)]
+struct NativeQuestions(HashSet<WindowId>);
+
+impl Global for NativeQuestions {}
 
 /// A question asked while its window was asking another.
 struct WaitingQuestion {
@@ -160,13 +198,13 @@ struct Waiting(HashMap<WindowId, VecDeque<WaitingQuestion>>);
 
 impl Global for Waiting {}
 
-/// Shows the next question waiting in `handle`'s window, unless its prompt shows one. Skips the
+/// Shows the next question waiting in `handle`'s window, unless it shows one. Skips the
 /// questions whose answer nobody waits for any more. Once the window has closed, drops the
 /// questions that waited in it, which cancels their answers.
 fn show_next(handle: AnyWindowHandle, cx: &mut App) {
     let id = handle.window_id();
     let open = handle.update(cx, |_, window, cx| {
-        while !window.has_active_prompt() {
+        while !shows_question(window, cx) {
             let Some(next) = cx
                 .default_global::<Waiting>()
                 .0

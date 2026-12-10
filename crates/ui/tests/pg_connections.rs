@@ -24,6 +24,7 @@ use sextant_pg::{ConnectParams, ConnectProblem, Connection, Encryption, Event};
 use sextant_store::keychain::{Keychain, KeychainError};
 use sextant_store::profiles::{PROFILES_FILE, PasswordChange};
 use sextant_ui::connections::{self, SessionState, TestStatus};
+use sextant_ui::prompts;
 use sextant_ui::sql_editor::SqlEditor;
 use sextant_ui::workspace::{Area, Workspace};
 use tempfile::TempDir;
@@ -150,7 +151,11 @@ impl Harness {
     async fn open(cx: &mut TestAppContext) -> Self {
         // Connections run on the pg crate's own threads; the test waits for them.
         cx.executor().allow_parking();
-        cx.update(sextant_ui::init);
+        cx.update(|cx| {
+            sextant_ui::init(cx);
+            // Questions show in Sextant's prompt, as on Linux.
+            sextant_ui::prompts::use_themed_prompts(cx);
+        });
         let dir = tempfile::tempdir().unwrap();
         let keychain = FakeKeychain::default();
         let shared = keychain.clone();
@@ -202,6 +207,22 @@ impl Harness {
                 .try_find(id)
                 .and_then(|found| found.label().map(str::to_owned))
         })
+    }
+
+    /// The answer that rolls back, of the warning about an open transaction that the window's
+    /// prompt shows, if it shows one.
+    fn warning(&self, cx: &mut TestAppContext) -> Option<String> {
+        self.window(cx, |window, _| {
+            window
+                .try_find(prompts::answer_id(0))
+                .and_then(|found| found.label().map(str::to_owned))
+        })
+    }
+
+    /// Answers the warning about an open transaction by rolling back.
+    fn roll_back(&self, cx: &mut TestAppContext) {
+        self.window(cx, |window, cx| window.click(prompts::answer_id(0), cx));
+        self.render(cx);
     }
 
     fn shows(&self, cx: &mut TestAppContext, id: &str) -> bool {
@@ -666,7 +687,7 @@ async fn editing_an_open_connection_offers_to_reconnect_with_the_new_settings(
     // The notification's action reconnects with the saved settings, at once: no transaction
     // is open.
     app.click(cx, "connection-outdated-reconnect");
-    assert!(!app.shows(cx, "ok"), "nothing to warn about");
+    assert!(app.warning(cx).is_none(), "nothing to warn about");
     let after = wait_for_reconnect(cx, &id, before.user().process_id()).await;
     app.render(cx);
     assert!(after.user().is_read_only());
@@ -707,12 +728,9 @@ async fn reconnecting_for_new_settings_asks_before_closing_an_open_transaction(
     app.edit(cx, &id, "secondary-enter", |editor, _, cx| {
         editor.set_read_only(true, cx)
     });
-    assert_eq!(
-        app.label(cx, "ok").as_deref(),
-        Some("Roll back and reconnect")
-    );
+    assert_eq!(app.warning(cx).as_deref(), Some("Roll back and reconnect"));
     app.press(cx, "escape");
-    assert!(!app.shows(cx, "ok"));
+    assert!(app.warning(cx).is_none());
     assert!(
         matches!(app.state(cx, &id), Some(SessionState::Open(open)) if Arc::ptr_eq(&open, &before))
     );
@@ -728,11 +746,8 @@ async fn reconnecting_for_new_settings_asks_before_closing_an_open_transaction(
     })
     .unwrap();
     app.press(cx, "secondary-shift-r");
-    assert_eq!(
-        app.label(cx, "ok").as_deref(),
-        Some("Roll back and reconnect")
-    );
-    app.click(cx, "ok");
+    assert_eq!(app.warning(cx).as_deref(), Some("Roll back and reconnect"));
+    app.roll_back(cx);
     let after = wait_for_reconnect(cx, &id, before.user().process_id()).await;
     app.render(cx);
     assert!(after.user().is_read_only());
@@ -762,12 +777,9 @@ async fn disconnect_closes_the_active_tabs_connection_wherever_focus_is(cx: &mut
     assert_eq!(app.focused_area(cx), Some(Area::Editor));
     assert_eq!(app.active_connection(cx), Some(id.clone()));
     app.run_command(cx, "Disconnect");
-    assert_eq!(
-        app.label(cx, "ok").as_deref(),
-        Some("Roll back and disconnect")
-    );
+    assert_eq!(app.warning(cx).as_deref(), Some("Roll back and disconnect"));
     app.press(cx, "escape");
-    assert!(!app.shows(cx, "ok"));
+    assert!(app.warning(cx).is_none());
     assert!(
         matches!(app.state(cx, &id), Some(SessionState::Open(open)) if Arc::ptr_eq(&open, &connection))
     );
@@ -778,7 +790,7 @@ async fn disconnect_closes_the_active_tabs_connection_wherever_focus_is(cx: &mut
 
     // Confirming rolls back and disconnects.
     app.run_command(cx, "Disconnect");
-    app.click(cx, "ok");
+    app.roll_back(cx);
     let manager = cx.update(|cx| connections::manager(cx));
     wait_until(cx, &manager, |manager, _| manager.state(&id).is_none()).await;
     app.render(cx);
@@ -797,7 +809,7 @@ async fn disconnect_closes_the_active_tabs_connection_wherever_focus_is(cx: &mut
     assert_eq!(app.focused_area(cx), Some(Area::Sidebar));
     assert_eq!(app.active_connection(cx), Some(id.clone()));
     app.run_command(cx, "Disconnect");
-    assert!(!app.shows(cx, "ok"), "nothing to warn about");
+    assert!(app.warning(cx).is_none(), "nothing to warn about");
     wait_until(cx, &manager, |manager, _| manager.state(&id).is_none()).await;
     drop(connection);
 }

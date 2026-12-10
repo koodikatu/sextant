@@ -6,7 +6,7 @@
 use std::cell::Cell;
 
 use gpui_kit::component::command::{Command, CommandItem, CommandState};
-use gpui_kit::component::{Sizable as _, WindowExt as _, h_flex};
+use gpui_kit::component::{Icon, IconName, Sizable as _, WindowExt as _, h_flex};
 use gpui_kit::{
     App, AppContext as _, Context, Entity, Focusable as _, IntoElement, Render, Role, SharedString,
     TestSupportExt as _, WeakEntity, Window, div, prelude::*,
@@ -15,6 +15,7 @@ use sextant_core::connection::{ConnectionProfile, ProfileId};
 
 use super::SqlEditor;
 use crate::connections::{connection_tags, manager, marker_color};
+use crate::list_gutter;
 use crate::t;
 use crate::theme::{ActiveTokens as _, scale};
 
@@ -79,11 +80,13 @@ impl Render for ConnectionPicker {
             let label = SharedString::from(profile.name.clone());
             let row_profile = profile.clone();
             let row_label = label.clone();
+            // The row draws the mark of the current connection itself: the list's own mark
+            // sits under the scrollbar.
+            let current = current.as_ref() == Some(id);
             CommandItem::new()
                 .label(label)
                 .keywords([target.clone()])
-                .checked(current.as_ref() == Some(id))
-                .child(move |_, cx| picker_row(&row_profile, &row_label, &target, cx))
+                .child(move |_, cx| picker_row(&row_profile, &row_label, &target, current, cx))
         });
         let on_confirm = cx.entity().downgrade();
         div().id("connection-picker").test_support().child(
@@ -114,33 +117,51 @@ impl Render for ConnectionPicker {
     }
 }
 
-/// A row of the picker: the connection's color, its name and tags, and where it connects.
+/// The id of the mark on the editor's current connection.
+pub(super) const CURRENT_MARK: &str = "connection-picker-current";
+
+/// A row of the picker: the connection's color, its name and tags, where it connects, and a
+/// check mark when it is the editor's `current` connection.
 fn picker_row(
     profile: &ConnectionProfile,
     name: &SharedString,
     target: &str,
+    current: bool,
     cx: &App,
 ) -> impl IntoElement + use<> {
     let tokens = *cx.tokens();
-    h_flex()
-        .flex_1()
-        .gap(scale::SPACE_SM)
-        .child(
-            div()
-                .flex_none()
-                .size(scale::SIZE_DOT)
-                .rounded_full()
-                .bg(marker_color(profile, &tokens)),
-        )
-        .child(div().flex_none().child(name.clone()))
-        .children(connection_tags("connection-picker", profile, &tokens, cx))
-        .child(
-            div()
-                .flex_1()
-                .truncate()
-                .text_color(tokens.text_muted)
-                .child(target.to_owned()),
-        )
+    list_gutter::row_content(
+        h_flex()
+            .flex_1()
+            .min_w_0()
+            .gap(scale::SPACE_SM)
+            .child(
+                div()
+                    .flex_none()
+                    .size(scale::SIZE_DOT)
+                    .rounded_full()
+                    .bg(marker_color(profile, &tokens)),
+            )
+            .child(div().flex_none().child(name.clone()))
+            .children(connection_tags("connection-picker", profile, &tokens, cx))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(tokens.text_muted)
+                    .child(target.to_owned()),
+            )
+            .when(current, |row| {
+                row.child(
+                    div()
+                        .id(CURRENT_MARK)
+                        .test_support()
+                        .flex_none()
+                        .child(Icon::new(IconName::Check).xsmall()),
+                )
+            }),
+    )
 }
 
 /// Opens the connection picker for `editor` over `window`, and returns it.
