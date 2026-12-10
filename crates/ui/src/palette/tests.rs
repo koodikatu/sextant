@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{AnyWindowHandle, TestAppContext};
+use sextant_store::state::{self, STATE_FILE};
 
 use super::*;
 use crate::keymap::{self, KeymapProblem, POLL_INTERVAL};
@@ -139,7 +140,7 @@ impl Harness {
     /// at `path`, and waits until the file has been read.
     async fn open_with_state(cx: &mut TestAppContext, path: &Path) -> Self {
         cx.update(crate::init);
-        let loaded = cx.update(|cx| load_recent(path.to_path_buf(), cx));
+        let loaded = cx.update(|cx| crate::app_state::load(path.to_path_buf(), cx));
         cx.run_until_parked();
         loaded.await;
         Self::open_window(cx).await
@@ -294,6 +295,8 @@ async fn every_command_that_applies_is_listed_with_its_shortcut(cx: &mut TestApp
                 !name.starts_with("results::")
                     || matches!(*name, "results::ExportResults" | "results::CancelExport")
             })
+            // The tour's steps apply only while it runs.
+            .filter(|name| !name.starts_with("tour::") || *name == "tour::StartProductTour")
             .collect()
     });
     let mut sorted = listed.clone();
@@ -629,8 +632,7 @@ async fn a_corrupted_state_file_gives_an_empty_list_and_is_logged(cx: &mut TestA
     assert!(!ws.shows_anything(cx), "no warning is shown");
     let logged = logs.text();
     assert!(
-        logged.contains("recently run commands not restored")
-            && logged.contains("isn't valid TOML"),
+        logged.contains("state not restored") && logged.contains("isn't valid TOML"),
         "{logged}"
     );
     // Nothing from the file reaches the log.
@@ -673,8 +675,7 @@ async fn an_unreadable_state_file_gives_an_empty_list_and_is_logged(cx: &mut Tes
     );
     assert!(!ws.shows_anything(cx));
     assert!(
-        logs.text()
-            .contains("cannot save the recently run commands"),
+        logs.text().contains("cannot save the state file"),
         "{}",
         logs.text()
     );
@@ -730,7 +731,7 @@ async fn commands_run_before_the_file_is_read_stay_first(cx: &mut TestAppContext
     .unwrap();
     cx.update(crate::init);
 
-    let loaded = cx.update(|cx| load_recent(path.clone(), cx));
+    let loaded = cx.update(|cx| crate::app_state::load(path.clone(), cx));
     // Not read yet: this command is neither saved nor lost.
     cx.update(|cx| remember("workspace::ToggleSidebar", cx));
     cx.run_until_parked();
@@ -769,12 +770,4 @@ fn without_a_state_file_commands_are_remembered_for_the_session(cx: &mut TestApp
         cx.update(|cx| recent(cx).to_vec()),
         ["workspace::ToggleSidebar"]
     );
-}
-
-#[test]
-fn the_state_file_lives_in_the_state_directory() {
-    if let (Some(path), Some(dir)) = (default_state_path(), sextant_store::fs::default_state_dir())
-    {
-        assert_eq!(path, dir.join(STATE_FILE));
-    }
 }

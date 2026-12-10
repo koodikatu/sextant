@@ -3,6 +3,7 @@
 //! Keep behavior in models that can be tested headlessly; `render` only maps state to elements.
 
 pub mod app_icon;
+pub mod app_state;
 pub mod assistants;
 pub mod commands;
 pub mod connections;
@@ -20,6 +21,7 @@ pub mod settings;
 pub mod sql_editor;
 pub mod system_quit;
 pub mod theme;
+pub mod tour;
 pub mod transactions;
 pub mod workspace;
 
@@ -78,6 +80,7 @@ pub fn init(cx: &mut App) {
     queries::init(cx);
     assistants::init(cx);
     prompts::init(cx);
+    tour::init(cx);
     keymap::init(cx);
 }
 

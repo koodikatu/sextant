@@ -7,17 +7,15 @@
 //! gives focus back, and dispatches the action from the element that had focus, exactly as its
 //! shortcut would.
 //!
-//! The recently run commands are kept across restarts in the state file
-//! ([`sextant_store::state`]): [`load_recent`] reads it off the UI thread at startup, and every
-//! command run from the palette saves the list in the background. Only the actions' names are
-//! stored. A file that is missing or can't be understood gives an empty list; the problem is
-//! logged, never shown.
+//! The recently run commands are kept across restarts in the state file ([`crate::app_state`]):
+//! it is read off the UI thread at startup, and every command run from the palette saves the
+//! list in the background. Only the actions' names are stored. A file that is missing or can't
+//! be understood gives an empty list; the problem is logged, never shown.
 
 mod fuzzy;
 
 use std::cell::Cell;
 use std::ops::Range;
-use std::path::PathBuf;
 use std::rc::Rc;
 
 use gpui_kit::component::command::{Command, CommandItem, CommandState};
@@ -26,9 +24,9 @@ use gpui_kit::component::{Sizable as _, WindowExt as _, h_flex};
 use gpui_kit::{
     Action, App, AppContext as _, Context, ElementId, Entity, FocusHandle, Focusable as _,
     FontWeight, Global, HighlightStyle, IntoElement, Keystroke, Render, Role, SharedString,
-    StyledText, Task, TestSupportExt as _, Window, div, prelude::*,
+    StyledText, TestSupportExt as _, Window, div, prelude::*,
 };
-use sextant_store::state::{self, AppState, LoadedState, RECENT_COMMANDS_LIMIT, STATE_FILE};
+use sextant_store::state::RECENT_COMMANDS_LIMIT;
 
 pub use fuzzy::{FuzzyMatch, FuzzyMatcher, FuzzyQuery, fuzzy_match};
 
@@ -45,18 +43,10 @@ const RECENT_BONUS: i32 = 24;
 /// How much less bonus each older command gets.
 const RECENT_BONUS_STEP: i32 = 2;
 
-/// The commands run from the palette, most recent first, and the state file that keeps them
-/// across restarts.
+/// The commands run from the palette, most recent first.
 #[derive(Default)]
 struct RecentCommands {
     names: Vec<&'static str>,
-    /// The state file, once [`load_recent`] is called.
-    file: Option<PathBuf>,
-    /// Whether changes are saved to the file: once it has been read, unless a newer build wrote
-    /// it.
-    can_save: bool,
-    /// The last write started. The next one waits for it, so the last list run always wins.
-    writing: Option<Task<()>>,
 }
 
 impl Global for RecentCommands {}
@@ -73,40 +63,13 @@ fn remember(name: &'static str, cx: &mut App) {
     recent.retain(|other| *other != name);
     recent.insert(0, name);
     recent.truncate(RECENT_LIMIT);
-    save_recent(cx);
+    crate::app_state::save(cx);
 }
 
-/// Where the state file lives on this machine: [`STATE_FILE`] in the state directory. `None`
-/// when the home directory is unknown.
-pub fn default_state_path() -> Option<PathBuf> {
-    sextant_store::fs::default_state_dir().map(|dir| dir.join(STATE_FILE))
-}
-
-/// Starts keeping the recently run commands in the state file at `path`: reads it off the UI
-/// thread, restores the commands it names that still exist, and saves the list there from now
-/// on. Call once, after [`crate::init`].
-///
-/// Commands run before the file is read stay first. The returned task finishes once the file
-/// has been read.
-pub fn load_recent(path: PathBuf, cx: &mut App) -> Task<()> {
-    cx.default_global::<RecentCommands>().file = Some(path.clone());
-    cx.spawn(async move |cx| {
-        let loaded = cx
-            .background_spawn(async move {
-                state::load(sextant_store::fs::read_optional(&path).map_err(|err| err.to_string()))
-            })
-            .await;
-        cx.update(|cx| restore(loaded, cx));
-    })
-}
-
-/// Takes in the state read from the file: its commands that still exist follow the ones run
-/// since startup.
-fn restore(loaded: LoadedState, cx: &mut App) {
-    for problem in &loaded.problems {
-        tracing::warn!(%problem, "recently run commands not restored");
-    }
-    let stored = loaded.state.recent_commands();
+/// Takes in the commands the state file remembers, most recent first: those that still exist
+/// follow the ones run since startup. Returns whether commands ran before the file was read, so
+/// the list differs from the file's.
+pub(crate) fn restore(stored: &[String], cx: &mut App) -> bool {
     let restored: Vec<&'static str> = stored
         .iter()
         .filter_map(|name| commands::find(cx, name).map(commands::CommandSpec::name))
@@ -127,39 +90,8 @@ fn restore(loaded: LoadedState, cx: &mut App) {
             recent.names.push(name);
         }
     }
-    recent.can_save = loaded.can_save();
     tracing::debug!(count = recent.names.len(), "recently run commands restored");
-    if ran_meanwhile {
-        save_recent(cx);
-    }
-}
-
-/// Writes the recently run commands to the state file in the background, once the writes before
-/// have finished. Does nothing before the file has been read, or when it must be kept.
-fn save_recent(cx: &mut App) {
-    let header = crate::t!(cx, "state-file-header", app = sextant_core::APP_NAME).to_string();
-    let recent = cx.default_global::<RecentCommands>();
-    let Some(path) = recent.file.clone().filter(|_| recent.can_save) else {
-        return;
-    };
-    let remembered = AppState::with_recent_commands(recent.names.iter().copied());
-    let previous = recent.writing.take();
-    let task = cx.spawn(async move |cx| {
-        if let Some(previous) = previous {
-            previous.await;
-        }
-        let written = cx
-            .background_spawn(async move {
-                let text = state::to_toml(&remembered, &header);
-                sextant_store::fs::write_atomic(&path, text.as_bytes())
-            })
-            .await;
-        match written {
-            Ok(()) => tracing::debug!("recently run commands saved"),
-            Err(err) => tracing::warn!(%err, "cannot save the recently run commands"),
-        }
-    });
-    cx.global_mut::<RecentCommands>().writing = Some(task);
+    ran_meanwhile
 }
 
 /// A command as the palette ranks it: its name and its label.
