@@ -3,15 +3,21 @@
 //! The table draws only the rows and columns in view, so a million rows cost what a screenful
 //! does. Selection and the keyboard are Sextant's own (see [`super::selection`]); the table
 //! provides scrolling, column resizing and sort clicks on the headers.
+//!
+//! gpui-kit draws a table's scrollbars over the edges of its rows and takes no room from them,
+//! so the end of a result could stay under them. The grid keeps room for both (see
+//! [`render_grid`]): the last column and the last row can always be scrolled clear of the
+//! scrollbars, and moving the cursor reveals its cell clear of them.
 
-use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::input::{Input, InputState};
-use gpui_kit::component::table::{Column, ColumnSort, TableDelegate, TableState};
+use gpui_kit::component::scroll::Scrollbar;
+use gpui_kit::component::table::{Column, ColumnSort, DataTable, TableDelegate, TableState};
+use gpui_kit::component::{ActiveTheme as _, FocusableExt as _, h_flex, v_flex};
 use gpui_kit::{
     App, Context, ElementId, Entity, FocusHandle, InteractiveElement as _, IntoElement,
     MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement as _, Pixels, Role, SharedString,
     StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window, div,
-    prelude::FluentBuilder as _,
+    prelude::FluentBuilder as _, px,
 };
 use sextant_core::edit::{NewValue, RowState};
 use sextant_core::results::{SortDirection, SortKey};
@@ -27,6 +33,11 @@ use crate::theme::{ActiveTokens as _, scale};
 const CELL_MAX_CHARS: usize = 256;
 /// How many rows are measured to size the columns when the first rows arrive.
 const SAMPLE_ROWS: usize = 100;
+
+/// The id of the element that holds the table, by which tests find its bounds.
+pub(super) const GRID_TABLE: &str = "results-table";
+/// The id of the strip below the table that holds its horizontal scrollbar.
+pub(super) const GRID_HSCROLL: &str = "results-hscroll";
 
 /// Types whose values are numbers, right-aligned so their digits line up.
 const NUMERIC_TYPES: &[&str] = &[
@@ -167,14 +178,19 @@ impl ResultGrid {
             .max(header);
         // Room for the sort icon next to the header.
         let chars = widest as f32 + 2.;
+        // Whole pixels: the table lays out each header cell rounded but places the cells of the
+        // rows at the sum of the exact widths, so fractions would drift the rows out of line
+        // with the header and the end of the scroll range, across many columns.
         (self.char_width * chars + scale::SPACE_SM * 2.)
+            .ceil()
             .clamp(scale::SIZE_GRID_COLUMN_MIN, scale::SIZE_GRID_COLUMN_MAX)
     }
 
     /// The width of the row number column, for the largest row number.
     fn row_number_width(&self) -> Pixels {
         let digits = self.set.shown().max(1).to_string().len().max(3);
-        self.char_width * digits as f32 + scale::SPACE_SM * 2.
+        // Whole pixels, as the columns (see `content_width`).
+        (self.char_width * digits as f32 + scale::SPACE_SM * 2.).ceil()
     }
 
     fn is_numeric(&self, column: usize) -> bool {
@@ -448,6 +464,10 @@ impl TableDelegate for ResultGrid {
             .and_then(|column| self.set.columns().get(column))
             .map_or_else(String::new, |c| c.name.clone());
         div()
+            .id(col_ix
+                .checked_sub(1)
+                .map_or_else(|| ElementId::from("results-header-rows"), header_id))
+            .test_support()
             .w_full()
             .px(scale::SPACE_SM)
             .overflow_hidden()
@@ -505,6 +525,17 @@ impl TableDelegate for ResultGrid {
         }
     }
 
+    /// The room after the last column, as wide as the vertical scrollbar that gpui-kit draws
+    /// over the trailing edge of the rows, so the last column and the end of the header can be
+    /// scrolled clear of it.
+    fn render_last_empty_col(
+        &mut self,
+        _: &mut Window,
+        _: &mut Context<TableState<Self>>,
+    ) -> impl IntoElement {
+        h_flex().w(scale::SIZE_SCROLLBAR).h_full().flex_shrink_0()
+    }
+
     fn render_empty(
         &mut self,
         _: &mut Window,
@@ -526,6 +557,85 @@ impl TableDelegate for ResultGrid {
             .justify_center()
             .text_color(cx.tokens().text_muted)
             .child(text)
+    }
+}
+
+/// The results grid of `table`, labeled `label` for assistive technology: the table, and
+/// below it the table's horizontal scrollbar.
+///
+/// gpui-kit draws a table's horizontal scrollbar over the bottom edge of its rows, where it
+/// would cover the last row at the end of a tall result. The grid draws that scrollbar itself,
+/// in a strip of its own below the rows, so no row is ever under it. The strip is kept whether
+/// or not the result is wider than the panel, so nothing moves when it becomes so. The
+/// vertical scrollbar is gpui-kit's, over the trailing edge of the rows; the room the grid keeps
+/// after the last column (`render_last_empty_col`) is as wide as it.
+pub(super) fn render_grid(
+    table: &Entity<TableState<ResultGrid>>,
+    label: SharedString,
+    cx: &App,
+) -> impl IntoElement {
+    let state = table.read(cx);
+    // The scrollbar spans the scrolling columns, after the fixed row numbers, as gpui-kit's.
+    let row_numbers = state.col_width(0).unwrap_or_default();
+    let scroll = state.horizontal_scroll_handle.clone();
+    v_flex()
+        .size_full()
+        .child(
+            div()
+                .id(GRID_TABLE)
+                .test_support()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .child(
+                    DataTable::new(table)
+                        .stripe(true)
+                        .bordered(false)
+                        .focus_ring(false)
+                        .scrollbar_visible(true, false)
+                        .accessibility_label(label),
+                ),
+        )
+        .child(
+            div()
+                .id(GRID_HSCROLL)
+                .test_support()
+                .relative()
+                .flex_shrink_0()
+                .w_full()
+                .h(scale::SIZE_SCROLLBAR)
+                .child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .left(row_numbers)
+                        .right_0()
+                        .child(Scrollbar::horizontal(&scroll).viewport_from_layout()),
+                ),
+        )
+}
+
+/// Scrolls `table` back, when needed, so its column `col_ix` (0 is the row numbers) ends
+/// before the vertical scrollbar, which gpui-kit draws over the trailing edge of the rows. Its
+/// `scroll_to_col` reveals a column at the edge of the rows, under the scrollbar. A column too
+/// wide for the room keeps its start in view.
+pub(super) fn clear_vertical_scrollbar(table: &mut TableState<ResultGrid>, col_ix: usize) {
+    let viewport = table.horizontal_scroll_handle.bounds().size.width;
+    let (Some(width), true) = (table.col_width(col_ix), viewport > px(0.)) else {
+        // Before the first layout the table reveals the column itself once it knows its width.
+        return;
+    };
+    // The row numbers are fixed; the scrolling columns start at 1.
+    let left = (1..col_ix)
+        .filter_map(|ix| table.col_width(ix))
+        .fold(px(0.), |left, width| left + width);
+    let right = left + width;
+    let room = viewport - scale::SIZE_SCROLLBAR;
+    let mut offset = table.horizontal_scroll_handle.offset();
+    if right + offset.x > room {
+        offset.x = (room - right).max(-left);
+        table.horizontal_scroll_handle.set_offset(offset);
     }
 }
 
@@ -558,6 +668,11 @@ pub(super) fn cell_id(cell: Cell) -> ElementId {
         "results-cell".into(),
         ((cell.row as u64) << 16) | cell.column as u64,
     )
+}
+
+/// The element id of a column's header, unique in the grid.
+pub(super) fn header_id(column: usize) -> ElementId {
+    ElementId::NamedInteger("results-header".into(), column as u64)
 }
 
 /// The element id of a row's number, unique in the grid.

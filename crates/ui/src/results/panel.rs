@@ -15,8 +15,8 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::notification::{Notification, NotificationType};
 use gpui_kit::component::tab::{Tab, TabBar};
-use gpui_kit::component::table::{DataTable, TableEvent, TableState};
-use gpui_kit::component::{ActiveTheme as _, FocusableExt as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::table::{TableEvent, TableState};
+use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
     App, AppContext as _, AsyncApp, ClipboardItem, Context, Entity, FocusHandle, Focusable,
     InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render, Role, ScrollStrategy,
@@ -1729,6 +1729,7 @@ fn reveal(
         .vertical_scroll_handle
         .scroll_to_item(after.row, strategy);
     table.scroll_to_col(after.column + 1, cx);
+    super::grid::clear_vertical_scrollbar(table, after.column + 1);
     cx.notify();
 }
 
@@ -1966,11 +1967,7 @@ impl Render for ResultsPanel {
             });
 
         let body = match self.active_tab() {
-            Some(tab) => DataTable::new(&tab.table)
-                .stripe(true)
-                .bordered(false)
-                .focus_ring(false)
-                .accessibility_label(crate::t!(cx, "results-title"))
+            Some(tab) => super::grid::render_grid(&tab.table, crate::t!(cx, "results-title"), cx)
                 .into_any_element(),
             None => div()
                 .p(scale::SPACE_MD)
