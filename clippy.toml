@@ -17,4 +17,12 @@ disallowed-methods = [
     # Questions are asked through `prompts::ask`, which waits for a question already open (#167).
     { path = "gpui::Window::prompt", reason = "ask with `prompts::ask`, which never replaces an open question" },
     { path = "gpui::AsyncWindowContext::prompt", reason = "ask with `prompts::ask`, which never replaces an open question" },
+    # gpui-kit draws a notification's icon at a fixed offset, below the first line of text at Sextant's
+    # font size. `notice::notice` lays out the icon and the text itself (#197).
+    { path = "gpui_component::notification::Notification::with_type", reason = "the icon of gpui-kit's notification types sits below the first line of text: build notifications with an icon with `notice::notice` (#197)" },
+    { path = "gpui_component::notification::Notification::icon", reason = "the icon of gpui-kit's notification types sits below the first line of text: build notifications with an icon with `notice::notice` (#197)" },
+    { path = "gpui_component::notification::Notification::info", reason = "the icon of gpui-kit's notification types sits below the first line of text: build notifications with an icon with `notice::notice` (#197)" },
+    { path = "gpui_component::notification::Notification::success", reason = "the icon of gpui-kit's notification types sits below the first line of text: build notifications with an icon with `notice::notice` (#197)" },
+    { path = "gpui_component::notification::Notification::warning", reason = "the icon of gpui-kit's notification types sits below the first line of text: build notifications with an icon with `notice::notice` (#197)" },
+    { path = "gpui_component::notification::Notification::error", reason = "the icon of gpui-kit's notification types sits below the first line of text: build notifications with an icon with `notice::notice` (#197)" },
 ]

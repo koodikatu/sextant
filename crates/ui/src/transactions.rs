@@ -6,7 +6,7 @@
 //! [`TransactionStatus`]. Nothing here guesses it from SQL.
 
 use gpui_kit::component::WindowExt as _;
-use gpui_kit::component::notification::{Notification, NotificationType};
+use gpui_kit::component::notification::NotificationType;
 use gpui_kit::{App, PromptButton, PromptLevel, SharedString, Window, actions};
 use sextant_core::connection::ProfileId;
 use sextant_core::transaction::TransactionState;
@@ -14,6 +14,7 @@ use sextant_pg::QueryError;
 
 use crate::commands::{self, CommandSpec};
 use crate::connections::{ConnectionManager, Ending, TransactionStatus, manager};
+use crate::notice::notice;
 use crate::workspace::KEY_CONTEXT;
 use crate::{prompts, t};
 
@@ -136,12 +137,7 @@ fn show_failure(ending: Ending, err: &QueryError, window: &mut Window, cx: &mut 
 }
 
 fn notify_error(message: SharedString, window: &mut Window, cx: &mut App) {
-    window.push_notification(
-        Notification::new()
-            .with_type(NotificationType::Error)
-            .message(message),
-        cx,
-    );
+    window.push_notification(notice(NotificationType::Error).message(message), cx);
 }
 
 /// What is about to happen to a connection whose transaction is open.

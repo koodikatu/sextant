@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use gpui_kit::component::WindowExt as _;
-use gpui_kit::component::notification::{Notification, NotificationType};
+use gpui_kit::component::notification::NotificationType;
 use gpui_kit::{App, AppContext as _, Global, SharedString, Task, Window, actions};
 use sextant_store::settings::{
     FileComments, FileRead, PendingWrite, SETTINGS_FILE, SettingKey, SettingKind, Settings,
@@ -28,6 +28,7 @@ pub use search::matches;
 pub use view::SettingsView;
 
 use crate::commands::{self, CommandSpec};
+use crate::notice;
 use crate::t;
 
 /// How often [`watch`] checks the settings file for changes.
@@ -303,13 +304,9 @@ pub fn show_problems(window: &mut Window, cx: &mut App) {
         return;
     }
     let title = t!(cx, "settings-problems-title", file = SETTINGS_FILE);
-    let note = Notification::new()
-        .with_type(NotificationType::Warning)
+    let note = notice::with_lines(NotificationType::Warning, title, "settings-problems", lines)
         .id::<SettingsWarning>();
-    window.push_notification(
-        crate::keymap::notice(note, title, "settings-problems", lines),
-        cx,
-    );
+    window.push_notification(note, cx);
 }
 
 /// The problems described for the user, one line each, followed by a line saying that changes
@@ -512,9 +509,8 @@ fn open_settings_file(cx: &mut App) {
                 let title = t!(cx, "settings-create-failed-title", file = SETTINGS_FILE);
                 let message = t!(cx, "settings-create-failed", detail = detail);
                 for window in cx.windows() {
-                    let note = Notification::new().with_type(NotificationType::Error);
-                    let note = crate::keymap::notice(
-                        note,
+                    let note = notice::with_lines(
+                        NotificationType::Error,
                         title.clone(),
                         "settings-create-failed",
                         vec![message.clone()],

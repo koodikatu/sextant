@@ -3,7 +3,7 @@
 
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::notification::{Notification, NotificationType};
+use gpui_kit::component::notification::NotificationType;
 use gpui_kit::component::{Sizable as _, h_flex, v_flex};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -19,6 +19,7 @@ use sextant_pg::{Connection, LostReason};
 use super::editor::encryption_message;
 use super::manager::{ConnectionManager, SessionState, manager};
 use super::{connection_tags, is_production, marker_color, production_band};
+use crate::notice::notice;
 use crate::schema_browser::{BrowserEvent, SchemaBrowser, SchemaSource};
 use crate::schema_model::schema_model;
 use crate::t;
@@ -403,11 +404,11 @@ pub(crate) fn offer_reconnect(id: &ProfileId, window: &mut Window, cx: &mut App)
     };
     let label = t!(cx, "connection-reconnect-now");
     let id = id.clone();
-    let note = Notification::new()
-        .with_type(NotificationType::Warning)
-        .id1::<OutdatedNotice>(SharedString::from(id.as_str().to_owned()))
+    let note = notice(NotificationType::Warning)
         .title(t!(cx, "connection-outdated-title", name = name.as_str()))
         .message(t!(cx, "connection-outdated-message"))
+        .build()
+        .id1::<OutdatedNotice>(SharedString::from(id.as_str().to_owned()))
         .action(move |_, _, cx| {
             let id = id.clone();
             Button::new("connection-outdated-reconnect")

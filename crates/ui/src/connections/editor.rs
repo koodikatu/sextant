@@ -11,7 +11,7 @@ use std::collections::HashSet;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::form::{Field as FormField, Form};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::notification::{Notification, NotificationType};
+use gpui_kit::component::notification::NotificationType;
 use gpui_kit::component::radio::{Radio, RadioGroup};
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::switch::Switch;
@@ -35,6 +35,7 @@ use super::{
     EDITOR_CONTEXT, SaveAndConnect, SaveConnection, TestConnection, color_name, environment_color,
     environment_name, is_production, production_band,
 };
+use crate::notice::notice;
 use crate::t;
 use crate::theme::{ActiveTokens as _, scale};
 
@@ -586,12 +587,7 @@ pub fn encryption_message(encryption: Encryption, cx: &App) -> SharedString {
 
 /// Shows `message` as an error notification in `window`.
 pub(crate) fn notify_error(message: SharedString, window: &mut Window, cx: &mut App) {
-    window.push_notification(
-        Notification::new()
-            .with_type(NotificationType::Error)
-            .message(message),
-        cx,
-    );
+    window.push_notification(notice(NotificationType::Error).message(message), cx);
 }
 
 impl ConnectionEditor {

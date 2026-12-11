@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::notification::{Notification, NotificationType};
+use gpui_kit::component::notification::NotificationType;
 use gpui_kit::component::radio::{Radio, RadioGroup};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{WindowExt as _, h_flex, v_flex};
@@ -16,6 +16,7 @@ use gpui_kit::{
 use sextant_core::results::{CsvDelimiter, CsvOptions, JsonStyle};
 
 use super::form::{ExportForm, ExportProblem, ExportRows, FormatKind, MAX_BATCH_ROWS};
+use crate::notice::notice;
 use crate::results::ResultsPanel;
 use crate::t;
 use crate::theme::{ActiveTokens as _, scale};
@@ -151,13 +152,11 @@ impl ExportDialog {
             this.update_in(cx, |this, window, cx| match chosen {
                 Ok(Ok(Some(path))) => this.set_path(&path, window, cx),
                 Ok(Err(error)) => window.push_notification(
-                    Notification::new()
-                        .with_type(NotificationType::Error)
-                        .message(t!(
-                            cx,
-                            "results-export-browse-failed",
-                            reason = error.to_string()
-                        )),
+                    notice(NotificationType::Error).message(t!(
+                        cx,
+                        "results-export-browse-failed",
+                        reason = error.to_string()
+                    )),
                     cx,
                 ),
                 // Canceled.
