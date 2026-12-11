@@ -12,7 +12,7 @@ use std::time::Duration;
 use gpui_kit::base::input::{Copy as InputCopy, Enter as InputEnter, Escape as InputEscape};
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::notification::{Notification, NotificationType};
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::table::{TableEvent, TableState};
@@ -738,24 +738,46 @@ impl ResultsPanel {
         .detach();
     }
 
-    /// Opens the cell viewer on the value under the cursor.
-    pub fn open_cell_viewer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((column, value, time_zone)) = self
+    /// Opens the value dialog on the cell under the cursor: it shows the whole value, and
+    /// edits it when the cell can be edited. `Enter`, a double-click and `Shift+F2` open it.
+    pub fn open_value_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.commit_edit(window, cx);
+        let Some((statement, cell, dialog)) = self
             .read_active(cx, |grid| {
                 let set = grid.set();
-                let cursor = set
+                let cell = set
                     .selection()
                     .clamped(set.shown(), set.columns().len())
                     .cursor();
-                let column = set.columns().get(cursor.column)?.clone();
-                let value = set.value(cursor)?.clone();
-                Some((column, value, grid.display().time_zone().clone()))
+                let reason = set.editability().reason(cx);
+                let dialog =
+                    viewer::ValueDialog::new(set, cell, grid.display().time_zone(), reason)?;
+                Some((set.statement(), cell, dialog))
             })
             .flatten()
         else {
             return;
         };
-        viewer::open(&column, &value, &time_zone, window, cx);
+        let panel = cx.weak_entity();
+        let on_save = move |value: NewValue, window: &mut Window, cx: &mut App| {
+            panel
+                .update(cx, |this, cx| {
+                    let time_zone = this.time_zone();
+                    if let Some(index) = this.tab_index(statement, cx) {
+                        this.tabs[index].table.update(cx, |table, cx| {
+                            table
+                                .delegate_mut()
+                                .set_mut()
+                                .stage(cell, value, &time_zone);
+                            cx.notify();
+                        });
+                    }
+                    this.focus_handle.focus(window, cx);
+                    cx.notify();
+                })
+                .ok();
+        };
+        viewer::open(dialog, on_save, window, cx);
     }
 
     /// What the export dialog needs to know about the result shown.
@@ -1146,31 +1168,36 @@ impl ResultsPanel {
         self.editor.as_ref().map(|editor| &editor.input)
     }
 
-    /// Starts editing the cell under the cursor: in place, or in a larger editor for values
-    /// on several lines, or with `in_editor`.
-    pub fn edit_cell(&mut self, in_editor: bool, window: &mut Window, cx: &mut Context<Self>) {
+    /// Starts editing the cell under the cursor in place, or in the value dialog for values on
+    /// several lines.
+    pub fn edit_cell(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.commit_edit(window, cx);
         if !self.ensure_editable(window, cx) {
             return;
         }
         let time_zone = self.time_zone();
-        let Some((statement, cell, text, editable)) = self.read_active(cx, |grid| {
+        let Some((statement, cell, text, lock)) = self.read_active(cx, |grid| {
             let set = grid.set();
             let cell = set
                 .selection()
                 .clamped(set.shown(), set.columns().len())
                 .cursor();
             let text = set.edit_text(cell, &time_zone);
-            (set.statement(), cell, text, set.can_edit(cell))
+            (
+                set.statement(),
+                cell,
+                text,
+                viewer::Lock::of(set, cell, None),
+            )
         }) else {
             return;
         };
-        if !editable {
-            let message = crate::t!(cx, "results-edit-cell-read-only");
+        if let Some(lock) = lock {
+            let message = lock.message(cx);
             return self.notify_edit(message, window, cx);
         }
-        if in_editor || text.contains(['\n', '\r']) {
-            return self.open_value_editor(cell, text, window, cx);
+        if text.contains(['\n', '\r']) {
+            return self.open_value_dialog(window, cx);
         }
         let input = cx.new(|cx| InputState::new(window, cx).default_value(text));
         let events =
@@ -1235,110 +1262,6 @@ impl ResultsPanel {
             self.focus_handle.focus(window, cx);
             cx.notify();
         }
-    }
-
-    /// Opens a larger editor for `cell`, holding `text`. Saving stages its text.
-    fn open_value_editor(
-        &mut self,
-        cell: Cell,
-        text: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some((statement, column)) = self.read_active(cx, |grid| {
-            let set = grid.set();
-            (set.statement(), set.columns().get(cell.column).cloned())
-        }) else {
-            return;
-        };
-        let Some(column) = column else {
-            return;
-        };
-        let panel = cx.weak_entity();
-        let editor: Entity<TextareaState> = cx.new(|cx| {
-            TextareaState::new(window, cx)
-                .soft_wrap(true)
-                .default_value(text)
-        });
-        let save = {
-            let panel = panel.clone();
-            let editor = editor.clone();
-            move |window: &mut Window, cx: &mut App| {
-                let text = editor.read(cx).value().to_string();
-                panel
-                    .update(cx, |this, cx| {
-                        let time_zone = this.time_zone();
-                        if let Some(index) = this.tab_index(statement, cx) {
-                            this.tabs[index].table.update(cx, |table, cx| {
-                                table.delegate_mut().set_mut().stage(
-                                    cell,
-                                    NewValue::Text(text),
-                                    &time_zone,
-                                );
-                                cx.notify();
-                            });
-                        }
-                        this.focus_handle.focus(window, cx);
-                        cx.notify();
-                    })
-                    .ok();
-            }
-        };
-        let save = Rc::new(save);
-        let on_submit = save.clone();
-        // Not tied to the panel: saving updates it.
-        let submit = window.subscribe(&editor, cx, move |_, event: &InputEvent, window, cx| {
-            if let InputEvent::PressEnter {
-                secondary: true, ..
-            } = event
-            {
-                on_submit(window, cx);
-                window.close_dialog(cx);
-            }
-        });
-        let focus = editor.read(cx).focus_handle(cx);
-        let title = crate::t!(
-            cx,
-            "results-value-editor-title",
-            column = column.name.clone(),
-            type = column.type_name.clone()
-        );
-        let hint = crate::t!(cx, "results-value-editor-hint");
-        let ok = crate::t!(cx, "results-value-editor-save");
-        let cancel = crate::t!(cx, "connection-cancel");
-        let subscription = Rc::new(std::cell::RefCell::new(Some(submit)));
-        window.open_alert_dialog(cx, move |alert, _, cx| {
-            let save = save.clone();
-            let subscription = subscription.clone();
-            let tokens = *cx.tokens();
-            alert
-                .width(scale::SIZE_VIEWER_WIDTH)
-                .title(title.clone())
-                .description(
-                    v_flex()
-                        .id("results-value-editor")
-                        .test_support()
-                        .gap(scale::SPACE_SM)
-                        .child(
-                            Textarea::new(&editor)
-                                .accessibility_id("results-value-editor-text")
-                                .h(scale::SIZE_VIEWER_HEIGHT),
-                        )
-                        .child(div().text_color(tokens.text_muted).child(hint.clone())),
-                )
-                .ok_text(ok.clone())
-                .cancel_text(cancel.clone())
-                .show_cancel(true)
-                .on_ok(move |_, window, cx| {
-                    save(window, cx);
-                    true
-                })
-                .on_close(move |_, _, _| {
-                    subscription.borrow_mut().take();
-                })
-        });
-        // After opening, so closing the dialog brings focus back to the grid.
-        window.focus(&focus, cx);
     }
 
     /// Sets the editable cells of the selection to `NULL`.
@@ -2087,7 +2010,7 @@ impl Render for ResultsPanel {
                         this.copy(CopyFormat::SqlValues, cx)
                     }))
                     .on_action(cx.listener(|this, _: &OpenCellViewer, window, cx| {
-                        this.open_cell_viewer(window, cx)
+                        this.open_value_dialog(window, cx)
                     }))
                     .on_action(
                         cx.listener(|this, _: &SortByColumn, _, cx| this.sort_by_cursor_column(cx)),
@@ -2123,7 +2046,7 @@ impl Render for ResultsPanel {
                     }))
                     .on_action(cx.listener(|this, _: &InputEnter, window, cx| {
                         // The cell editor's input passes on its enter: it ends the edit
-                        // here, and must not go on to open the cell viewer.
+                        // here, and must not go on to open the value dialog.
                         if !this.commit_edit(window, cx) {
                             cx.propagate();
                         }
@@ -2136,11 +2059,11 @@ impl Render for ResultsPanel {
                             cx.propagate();
                         }
                     }))
-                    .on_action(cx.listener(|this, _: &EditCell, window, cx| {
-                        this.edit_cell(false, window, cx)
-                    }))
+                    .on_action(
+                        cx.listener(|this, _: &EditCell, window, cx| this.edit_cell(window, cx)),
+                    )
                     .on_action(cx.listener(|this, _: &EditCellInEditor, window, cx| {
-                        this.edit_cell(true, window, cx)
+                        this.open_value_dialog(window, cx)
                     }))
                     .on_action(
                         cx.listener(|this, _: &SetCellNull, window, cx| this.set_null(window, cx)),

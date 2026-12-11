@@ -97,7 +97,8 @@ actions!(
         CopyAsJson,
         /// Copy the selection as SQL values.
         CopyAsSqlValues,
-        /// Show the value under the cursor in full.
+        /// Show the value under the cursor in full, in a dialog that also edits it when the cell
+        /// can be edited.
         OpenCellViewer,
         /// Sort by the cursor's column: ascending, descending, then unsorted.
         SortByColumn,
@@ -119,7 +120,8 @@ actions!(
         CancelQuery,
         /// Edit the value under the cursor in place.
         EditCell,
-        /// Edit the value under the cursor in a larger editor, for long or multi-line values.
+        /// Edit the value under the cursor in the value dialog, for long or multi-line values.
+        /// It opens the same dialog as [`OpenCellViewer`].
         EditCellInEditor,
         /// Set the selected cells to NULL.
         SetCellNull,

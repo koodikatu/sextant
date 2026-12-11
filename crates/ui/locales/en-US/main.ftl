@@ -233,13 +233,7 @@ results-edit-key-not-shown = To edit { $table }, select its key columns too: { $
 #   $reason (String) - why, one of the messages above.
 results-edit-unavailable = Can't edit: { $reason }
 results-edit-cell-read-only = This column can't be edited: it is computed, generated or shown twice.
-# The editor for long values.
-# Variables:
-#   $column (String) - the column's name.
-#   $type (String) - the column's type.
-results-value-editor-title = Edit { $column } ({ $type })
-results-value-editor-hint = The text is saved exactly as written. To store NULL, use “Set the value to NULL” instead.
-results-value-editor-save = Save
+results-edit-row-deleted = This row is marked for deletion. Discard its change to edit it.
 # The review of staged changes.
 # Variables:
 #   $table (String) - the table, as schema.name.
@@ -307,19 +301,28 @@ results-duration-ms = { $ms } ms
 #   $seconds (String) - seconds with one decimal, such as "1.5".
 results-duration-s = { $seconds } s
 
-# The title of the cell viewer, which shows one value in full.
+# The title of the value dialog, which shows one value in full and edits it where the cell can be
+# edited.
 # Variables:
 #   $column (String) - the column's name.
 #   $type (String) - the column's type, such as "jsonb".
 results-viewer-title = { $column } ({ $type })
-# Shown in the cell viewer for a NULL value.
+# Shown in the value dialog for a NULL value that can't be edited.
 results-viewer-null = NULL: no value
-# Shown in the cell viewer under a value too long to show whole.
+# Shown in the value dialog under the empty text of a NULL value that can be edited.
+results-viewer-null-editable = The value is NULL. Text you type replaces it.
+# Shown in the value dialog under a value too long to show whole.
 # Variables:
 #   $chars (Number) - how many characters are shown.
 results-viewer-truncated = Showing the first { $chars } characters. Copy value copies all of it.
-# Button in the cell viewer that copies the whole value.
+# Shown in the value dialog under a value it can't edit because it was cut.
+results-viewer-too-long = This value is too long to edit here: saving it would drop the rest.
+# Button in the value dialog that copies the whole value.
 results-viewer-copy = Copy value
+# Shown in the value dialog under a value that can be edited.
+results-viewer-hint = The text is saved exactly as written. To store NULL, use “Set the value to NULL” instead.
+# Button in the value dialog that stages the edited value.
+results-viewer-save = Save
 
 ## Exporting results to a file.
 
@@ -581,7 +584,7 @@ command-results-fetch-more = Results: fetch more rows
 # Cancels the running query with a cancel request to the server.
 command-results-cancel-query = Results: cancel the query
 command-results-edit-cell = Results: edit the value
-# Edits the value in a larger editor, for long values or values on several lines.
+# Edits the value in the value dialog, for long values or values on several lines.
 command-results-edit-cell-in-editor = Results: edit the value in an editor
 command-results-set-null = Results: set the value to NULL
 command-results-add-row = Results: add a row
