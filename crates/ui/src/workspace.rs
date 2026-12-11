@@ -2030,8 +2030,15 @@ impl Workspace {
         pane("workspace-results", &self.results_focus, cx)
             .aria_label(crate::t!(cx, "workspace-results-title"))
             .bg(tokens.surface_pane)
-            .overflow_hidden()
-            .child(self.results.clone())
+            // The results are clipped inside the pane's edge, not by the pane itself: a clip
+            // on the pane would also cut away the focus outline drawn on that edge.
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .child(self.results.clone()),
+            )
             .children(self.render_tour_at(Anchor::Area(Area::Results), window, cx))
             .children(focus_ring(focused, cx))
     }
@@ -2508,6 +2515,51 @@ mod tests {
             })
             .unwrap()
         }
+
+        /// The sides of the focus outline that are not painted: none when it is drawn whole.
+        ///
+        /// gpui paints a bordered quad as several pieces, each clipped by its own content
+        /// mask, and the clip of every ancestor that hides its overflow narrows those masks.
+        /// A side is painted when some piece's mask holds the middle of that side's border.
+        fn focus_ring_unpainted_sides(&self, cx: &mut TestAppContext) -> Vec<&'static str> {
+            cx.update_window(self.window, |_, window, cx| {
+                let color: gpui_kit::Hsla = cx.tokens().border_focus_pane.into();
+                let pieces: Vec<_> = window
+                    .painted_quads()
+                    .into_iter()
+                    .filter(|quad| quad.border_color == color)
+                    .collect();
+                let Some(ring) = pieces.first() else {
+                    return vec!["top", "right", "bottom", "left"];
+                };
+                assert!(
+                    pieces.iter().all(|piece| piece.bounds == ring.bounds),
+                    "one focus outline is drawn"
+                );
+                let (bounds, widths) = (ring.bounds, ring.border_widths);
+                let (x, y) = (bounds.origin.x.0, bounds.origin.y.0);
+                let (w, h) = (bounds.size.width.0, bounds.size.height.0);
+                let sides = [
+                    ("top", x + w / 2., y + widths.top.0 / 2.),
+                    ("right", x + w - widths.right.0 / 2., y + h / 2.),
+                    ("bottom", x + w / 2., y + h - widths.bottom.0 / 2.),
+                    ("left", x + widths.left.0 / 2., y + h / 2.),
+                ];
+                sides
+                    .into_iter()
+                    .filter(|&(_, px, py)| {
+                        !pieces.iter().any(|piece| {
+                            let mask = piece.content_mask.bounds;
+                            let (mx, my) = (mask.origin.x.0, mask.origin.y.0);
+                            (mx..mx + mask.size.width.0).contains(&px)
+                                && (my..my + mask.size.height.0).contains(&py)
+                        })
+                    })
+                    .map(|(side, _, _)| side)
+                    .collect()
+            })
+            .unwrap()
+        }
     }
 
     #[gpui_kit::test]
@@ -2539,6 +2591,27 @@ mod tests {
         ws.press(cx, "secondary-2");
         assert_eq!(ws.focused(cx), Some(Area::Editor));
         assert_eq!(ws.focus_ring_in(cx, "workspace-editor"), (1, true));
+    }
+
+    /// The results pane clips its content; that clip must not cut away the focus outline,
+    /// which lies on the pane's own edge (#212).
+    #[gpui_kit::test]
+    async fn every_area_paints_its_focus_ring_whole(cx: &mut TestAppContext) {
+        let ws = Harness::open(cx).await;
+
+        for (key, area) in [
+            ("secondary-1", Area::Sidebar),
+            ("secondary-2", Area::Editor),
+            ("secondary-3", Area::Results),
+        ] {
+            ws.press(cx, key);
+            assert_eq!(ws.focused(cx), Some(area));
+            assert_eq!(
+                ws.focus_ring_unpainted_sides(cx),
+                Vec::<&str>::new(),
+                "{area:?}"
+            );
+        }
     }
 
     #[gpui_kit::test]
