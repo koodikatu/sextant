@@ -173,7 +173,7 @@ fn gate_reads_the_jobs_again_when_a_finished_leg_is_still_listed_as_running() {
         out.contains("still lists jobs as not completed (test (macos-arm64): in_progress)"),
         "{out}"
     );
-    assert!(out.contains("(read 2 of 6)"), "{out}");
+    assert!(out.contains("(read 2 of 19)"), "{out}");
     assert!(out.contains("All 2 jobs of this run succeeded"), "{out}");
     assert!(!out.contains("::error::"), "{out}");
 }

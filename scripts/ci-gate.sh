@@ -9,8 +9,10 @@
 #
 # The jobs API can lag behind the `needs` context: right after a job finishes, the API may still
 # list it as running (#198). Every job the gate needs is done by the time it runs, so a job listed
-# as not completed is usually a stale read. The gate then reads the jobs again, a few times with a
-# short wait, and only fails if a job is still not completed after the last read.
+# as not completed is usually a stale read. The gate then reads the jobs again, for up to three
+# minutes, and only fails if a job is still not completed after the last read. The lag has been
+# seen to last more than 45 seconds for a macOS leg, so the bound is generous; it costs nothing
+# when the listing is current.
 #
 # Usage: ci-gate.sh <needs-json> [<jobs-json>...]
 #   <needs-json>  the `needs` context as JSON (`toJSON(needs)` in the workflow)
@@ -21,8 +23,8 @@
 #                 (all set in GitHub Actions).
 #
 # Environment:
-#   CI_GATE_READS       how often the jobs are read at most while a job is not completed (default 6)
-#   CI_GATE_READ_DELAY  seconds to wait between two reads (default 5)
+#   CI_GATE_READS       how often the jobs are read at most while a job is incomplete (default 19)
+#   CI_GATE_READ_DELAY  seconds to wait between two reads (default 10)
 set -euo pipefail
 
 gate_name="CI passed"
@@ -32,8 +34,8 @@ if [ $# -lt 1 ]; then
   exit 2
 fi
 
-reads=${CI_GATE_READS:-6}
-read_delay=${CI_GATE_READ_DELAY:-5}
+reads=${CI_GATE_READS:-19}
+read_delay=${CI_GATE_READ_DELAY:-10}
 if ! [[ $reads =~ ^[1-9][0-9]*$ ]] || ! [[ $read_delay =~ ^[0-9]+$ ]]; then
   echo "CI_GATE_READS must be a positive integer and CI_GATE_READ_DELAY a whole number of" \
     "seconds" >&2
