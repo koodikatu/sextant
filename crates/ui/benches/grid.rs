@@ -47,6 +47,7 @@ fn events() -> Vec<Event> {
             type_name: type_name.into(),
             table_oid: None,
             column_id: None,
+            enum_labels: None,
         })
         .collect();
     let mut events = vec![

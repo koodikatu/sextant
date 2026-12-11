@@ -435,6 +435,57 @@ async fn rows_edited_from_the_keyboard_are_saved_in_one_transaction(cx: &mut Tes
 }
 
 #[gpui_kit::test]
+async fn enum_values_are_picked_from_their_labels_and_saved(cx: &mut TestAppContext) {
+    let db = Database::create();
+    let app = Harness::open(cx).await;
+    let (id, connection) = app.connect(cx, &db, db.profile("Shop")).await;
+    app.run(
+        cx,
+        &id,
+        &connection,
+        "CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy');
+        ALTER TYPE mood ADD VALUE 'meh' BEFORE 'ok';
+        CREATE DOMAIN cheerful AS mood CHECK (VALUE <> 'sad');
+        CREATE TABLE days (id int PRIMARY KEY, feeling mood, cheer cheerful DEFAULT 'happy');
+        INSERT INTO days VALUES (1, 'ok', 'ok'), (2, NULL, NULL)",
+    )
+    .await;
+    app.show(cx, &id, &connection, "SELECT * FROM days ORDER BY id")
+        .await;
+    assert_eq!(app.label(cx, "results-read-only"), None, "it can be edited");
+
+    // Row 1: the enum by filtering, the domain over it with the arrow keys, from `ok`, which
+    // the labels in their sort order (sad, meh, ok, happy) follow with `happy`.
+    app.press(cx, "right f2");
+    assert!(app.has_dialog(cx), "the picker is open");
+    app.type_text(cx, "hap");
+    app.press(cx, "enter right f2");
+    app.press(cx, "down enter");
+    // Row 2: from NULL, the first label is highlighted; `meh` follows it.
+    app.press(cx, "down f2");
+    app.press(cx, "down enter");
+    // A new row picks its feeling and keeps the default of its cheer.
+    app.press(cx, "alt-n");
+    app.edit(cx, "3");
+    app.press(cx, "right f2");
+    app.type_text(cx, "meh");
+    app.press(cx, "enter");
+    assert!(!app.has_dialog(cx));
+    assert_eq!(app.pending(cx), 3);
+
+    app.apply(cx).await;
+    assert_eq!(app.label(cx, "results-error"), None);
+    assert_eq!(
+        db.rows("SELECT id::text, feeling::text, cheer::text FROM days ORDER BY id"),
+        [
+            text(&["1", "happy", "happy"]),
+            text(&["2", "NULL", "meh"]),
+            text(&["3", "meh", "happy"]),
+        ]
+    );
+}
+
+#[gpui_kit::test]
 async fn a_failing_change_rolls_back_to_the_savepoint_in_an_open_transaction(
     cx: &mut TestAppContext,
 ) {

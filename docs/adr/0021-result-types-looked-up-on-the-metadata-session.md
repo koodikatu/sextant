@@ -62,3 +62,7 @@ driver, or have the driver report raw OIDs and decode from those ourselves. The 
   need a lookup as parameters (inline edits) and inside composites.
 - The vendored driver's patch grows, and has to be re-applied on every upgrade until upstream
   offers an equivalent API: proposing it is #123, next to #76 for the result formats.
+- The labels of an enum come with its type, in their sort order, so result columns carry them
+  (`sextant_core::query::Column::enum_labels`) and the grid offers them when an enum cell is
+  edited (#203), with no query of its own. Since types are remembered by OID, labels added or
+  renamed after a session first saw the type show only once the user reconnects (#207).

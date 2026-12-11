@@ -70,6 +70,7 @@ fn result_columns() -> Arc<[Column]> {
             type_name: "text".into(),
             table_oid: Some(TABLE),
             column_id: Some(position),
+            enum_labels: None,
         })
         .collect();
     columns.push(Column {
@@ -78,6 +79,7 @@ fn result_columns() -> Arc<[Column]> {
         type_name: "int4".into(),
         table_oid: None,
         column_id: None,
+        enum_labels: None,
     });
     columns.into()
 }

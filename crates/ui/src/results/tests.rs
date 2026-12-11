@@ -99,13 +99,14 @@ fn viewer_text(window: &mut gpui_kit::Window) -> Option<String> {
         .find_map(|element| element.value().map(String::from))
 }
 
-fn column(name: &str, type_name: &str) -> Column {
+pub(crate) fn column(name: &str, type_name: &str) -> Column {
     Column {
         name: name.into(),
         type_oid: 0,
         type_name: type_name.into(),
         table_oid: None,
         column_id: None,
+        enum_labels: None,
     }
 }
 

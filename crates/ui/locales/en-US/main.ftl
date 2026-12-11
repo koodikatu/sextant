@@ -327,6 +327,17 @@ results-viewer-hint = The text is saved exactly as written. To store NULL, use â
 # Button in the value dialog that stages the edited value.
 results-viewer-save = Save
 
+## Picking the value of an enum cell from its type's labels.
+
+# Placeholder of the search field of the enum picker, which lists the labels of a cell's enum type.
+results-enum-picker-placeholder = Filter labelsâ€¦
+# Accessible name of the list of labels in the enum picker.
+# Variables:
+#   $column (String) - the column's name.
+results-enum-picker-label = Labels for { $column }
+# Shown in the enum picker when no label has what was typed.
+results-enum-picker-empty = No matching labels
+
 ## Exporting results to a file.
 
 # Title of the export dialog.

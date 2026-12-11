@@ -20,6 +20,7 @@ fn column(name: &str) -> Column {
         type_name: "text".into(),
         table_oid: None,
         column_id: None,
+        enum_labels: None,
     }
 }
 

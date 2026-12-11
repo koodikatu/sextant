@@ -298,6 +298,7 @@ fn int_column() -> Arc<[Column]> {
         type_name: "int4".into(),
         table_oid: None,
         column_id: None,
+        enum_labels: None,
     }]
     .into()
 }

@@ -18,6 +18,10 @@ pub struct Column {
     pub table_oid: Option<u32>,
     /// The column's attribute number in that table, when it is a plain table column.
     pub column_id: Option<i16>,
+    /// The labels of the column's type, in their sort order, when it is an enum or a domain over
+    /// one. `None` for every other type, arrays of enums included, and for a type the server's
+    /// catalog wasn't asked about.
+    pub enum_labels: Option<Vec<String>>,
 }
 
 /// One row of a result: a value for each column, in column order.

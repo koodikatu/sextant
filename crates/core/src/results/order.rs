@@ -386,6 +386,7 @@ mod tests {
                 type_name: String::new(),
                 table_oid: None,
                 column_id: None,
+                enum_labels: None,
             })
             .collect();
         let mut buffer = RowBuffer::new(columns);

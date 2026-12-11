@@ -74,6 +74,7 @@ fn column(name: &str, position: Option<i16>) -> Column {
         type_name: "int4".into(),
         table_oid: position.map(|_| TABLE),
         column_id: position,
+        enum_labels: None,
     }
 }
 
