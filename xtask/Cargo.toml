@@ -13,7 +13,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json.workspace = true
 # Starts the PostgreSQL server shared by a test run. `watchdog` removes it on Ctrl-C.
 testcontainers-modules = { workspace = true, features = ["blocking", "watchdog"] }
-toml = "0.9"
+toml = "1.2"
 
 [dev-dependencies]
 tempfile.workspace = true
