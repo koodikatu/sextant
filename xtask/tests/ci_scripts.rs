@@ -6,9 +6,8 @@
 // The helpers below are test code too: a failure to run a script should fail the test loudly.
 #![allow(clippy::expect_used)]
 
-use std::io::Write;
 use std::path::PathBuf;
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, Output};
 
 use serde_json::{Value, json};
 
@@ -50,26 +49,44 @@ fn never_started(name: &str) -> Value {
 
 /// Runs `ci-gate.sh` with every needed job successful and `jobs` as the run's jobs.
 fn gate(jobs: &[Value], event: &str) -> Output {
-    let needs = json!({"test": {"result": "success"}, "lint": {"result": "success"}});
-    let mut child = Command::new("bash")
-        .arg(script("ci-gate.sh"))
-        .arg(needs.to_string())
-        .arg("/dev/stdin")
-        .env("GITHUB_EVENT_NAME", event)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("bash runs");
-    let input = json!({ "jobs": jobs }).to_string();
-    child
-        .stdin
-        .take()
-        .expect("stdin is piped")
-        .write_all(input.as_bytes())
-        .expect("writes the jobs");
-    child.wait_with_output().expect("the gate finishes")
+    gate_reads(&[jobs], event, &[])
 }
+
+/// Runs `ci-gate.sh` with every needed job successful. Read N of the run's jobs sees
+/// `listings[N - 1]`, or the last listing once there are no more; `env` adds variables.
+fn gate_reads(listings: &[&[Value]], event: &str, env: &[(&str, &str)]) -> Output {
+    let needs = json!({"test": {"result": "success"}, "lint": {"result": "success"}});
+    let dir = tempfile::tempdir().expect("creates a temporary directory");
+    let mut command = Command::new("bash");
+    command.arg(script("ci-gate.sh")).arg(needs.to_string());
+    for (index, jobs) in listings.iter().enumerate() {
+        let path = dir.path().join(format!("jobs-{index}.json"));
+        std::fs::write(&path, json!({ "jobs": jobs }).to_string()).expect("writes the jobs");
+        command.arg(path);
+    }
+    command
+        .env("GITHUB_EVENT_NAME", event)
+        .env_remove("CI_GATE_READS")
+        .env_remove("CI_GATE_READ_DELAY")
+        .envs(env.iter().copied())
+        .output()
+        .expect("the gate runs")
+}
+
+/// A job the jobs API still lists as running.
+fn running(name: &str) -> Value {
+    json!({
+        "id": 4,
+        "name": name,
+        "status": "in_progress",
+        "conclusion": null,
+        "runner_name": "GitHub Actions 1000003104",
+        "steps": [{"name": "Set up job", "conclusion": "success"}],
+    })
+}
+
+/// No real waiting between two reads of the jobs.
+const NO_DELAY: (&str, &str) = ("CI_GATE_READ_DELAY", "0");
 
 fn stdout(output: &Output) -> String {
     String::from_utf8_lossy(&output.stdout).into_owned()
@@ -134,6 +151,101 @@ fn gate_still_reports_a_job_cancelled_on_a_runner_as_not_succeeded() {
         "{out}"
     );
     assert!(!out.contains("never got a runner"), "{out}");
+}
+
+#[test]
+fn gate_reads_the_jobs_again_when_a_finished_leg_is_still_listed_as_running() {
+    // #198: every needed job succeeded, but the first read still listed the macOS leg as running.
+    let stale = [
+        ran("fmt + clippy", "success"),
+        running("test (macos-arm64)"),
+        running("CI passed"),
+    ];
+    let caught_up = [
+        ran("fmt + clippy", "success"),
+        ran("test (macos-arm64)", "success"),
+        running("CI passed"),
+    ];
+    let output = gate_reads(&[&stale, &caught_up], "pull_request", &[NO_DELAY]);
+    assert!(output.status.success(), "{output:?}");
+    let out = stdout(&output);
+    assert!(
+        out.contains("still lists jobs as not completed (test (macos-arm64): in_progress)"),
+        "{out}"
+    );
+    assert!(out.contains("(read 2 of 19)"), "{out}");
+    assert!(out.contains("All 2 jobs of this run succeeded"), "{out}");
+    assert!(!out.contains("::error::"), "{out}");
+}
+
+#[test]
+fn gate_fails_when_a_leg_is_still_running_after_the_last_read() {
+    let jobs = [
+        ran("fmt + clippy", "success"),
+        running("test (macos-arm64)"),
+    ];
+    let output = gate_reads(
+        &[&jobs],
+        "pull_request",
+        &[NO_DELAY, ("CI_GATE_READS", "3")],
+    );
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let out = stdout(&output);
+    assert_eq!(out.matches("Reading the jobs again").count(), 2, "{out}");
+    assert!(out.contains("(read 3 of 3)"), "{out}");
+    assert!(
+        out.contains("::error::job did not succeed: test (macos-arm64): in_progress"),
+        "{out}"
+    );
+}
+
+#[test]
+fn gate_fails_when_a_leg_listed_as_running_turns_out_to_have_failed() {
+    let stale = [running("test (macos-arm64)")];
+    let caught_up = [ran("test (macos-arm64)", "failure")];
+    let output = gate_reads(&[&stale, &caught_up], "pull_request", &[NO_DELAY]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let out = stdout(&output);
+    assert_eq!(out.matches("Reading the jobs again").count(), 1, "{out}");
+    assert!(
+        out.contains("::error::job did not succeed: test (macos-arm64): failure"),
+        "{out}"
+    );
+}
+
+#[test]
+fn gate_does_not_read_again_when_every_job_has_completed() {
+    // Failures that are final need no second read, and the default delay is never waited for.
+    let jobs = [
+        ran("test (linux-x86_64)", "failure"),
+        never_started("test (macos-arm64)"),
+    ];
+    let never_read = [running("test (linux-x86_64)")];
+    let output = gate_reads(&[&jobs, &never_read], "pull_request", &[]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let out = stdout(&output);
+    assert!(!out.contains("Reading the jobs again"), "{out}");
+    assert!(
+        out.contains("::error::job did not succeed: test (linux-x86_64): failure"),
+        "{out}"
+    );
+    assert!(
+        out.contains("::error::job never got a runner: test (macos-arm64)."),
+        "{out}"
+    );
+}
+
+#[test]
+fn gate_rejects_a_read_count_or_delay_that_is_not_a_whole_number() {
+    let jobs = [ran("test (macos-arm64)", "success")];
+    for env in [
+        ("CI_GATE_READS", "0"),
+        ("CI_GATE_READS", "many"),
+        ("CI_GATE_READ_DELAY", "1.5"),
+    ] {
+        let output = gate_reads(&[&jobs], "pull_request", &[env]);
+        assert_eq!(output.status.code(), Some(2), "{env:?}: {output:?}");
+    }
 }
 
 /// A failed CI run of a pull request, on its first attempt.
