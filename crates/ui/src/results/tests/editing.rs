@@ -198,6 +198,17 @@ impl Harness {
         columns: Arc<[Column]>,
         rows: i32,
     ) -> Script {
+        self.show_table_rows(cx, edits, columns, table_people(1, rows))
+    }
+
+    /// Shows a query of `rows` from the table, editable through `edits`.
+    fn show_table_rows(
+        &self,
+        cx: &mut TestAppContext,
+        edits: Option<&FakeEdits>,
+        columns: Arc<[Column]>,
+        rows: Vec<Row>,
+    ) -> Script {
         let script = Script::default();
         let panel = self.panel.clone();
         let events = script.clone();
@@ -214,10 +225,7 @@ impl Harness {
             statement: 0,
             columns,
         });
-        script.send(Event::Rows {
-            statement: 0,
-            rows: table_people(1, rows),
-        });
+        script.send(Event::Rows { statement: 0, rows });
         self.render(cx);
         script
     }
@@ -380,7 +388,7 @@ async fn rows_are_added_after_the_others_and_deleted(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-async fn long_values_are_edited_in_a_larger_editor(cx: &mut TestAppContext) {
+async fn shift_f2_and_values_on_several_lines_open_the_value_dialog(cx: &mut TestAppContext) {
     let ws = Harness::open(cx).await;
     let edits = FakeEdits::new();
     let script = ws.show_table(cx, Some(&edits), table_columns(), 2);
@@ -388,10 +396,7 @@ async fn long_values_are_edited_in_a_larger_editor(cx: &mut TestAppContext) {
 
     ws.press(cx, "right shift-f2");
     assert!(ws.has_dialog(cx));
-    assert_eq!(
-        ws.field(cx, "results-value-editor").as_deref(),
-        Some("person 1")
-    );
+    assert_eq!(ws.field(cx, "results-viewer").as_deref(), Some("person 1"));
     ws.press(cx, "secondary-a");
     ws.type_text(cx, "first line");
     ws.press(cx, "enter");
@@ -411,13 +416,226 @@ async fn long_values_are_edited_in_a_larger_editor(cx: &mut TestAppContext) {
         Some("first line↵second line")
     );
 
-    // A value on several lines opens in the larger editor from f2 too; escape keeps it.
+    // A value on several lines opens in the value dialog from f2 too; escape keeps it.
     ws.press(cx, "f2");
     assert!(ws.has_dialog(cx));
     assert_eq!(ws.panel(cx, |panel, _| panel.editing_cell()), None);
     ws.press(cx, "escape");
     assert!(!ws.has_dialog(cx));
     assert_eq!(ws.counts(cx).total(), 1);
+}
+
+impl Harness {
+    fn double_click(&self, cx: &mut TestAppContext, cell: Cell) {
+        cx.update_window(self.window, |_, window, cx| {
+            window.double_click(cell_id(cell), cx);
+        })
+        .unwrap();
+        self.render(cx);
+    }
+
+    fn click(&self, cx: &mut TestAppContext, id: &str) {
+        cx.update_window(self.window, |_, window, cx| window.click(id.to_owned(), cx))
+            .unwrap();
+        self.render(cx);
+    }
+
+    fn exists(&self, cx: &mut TestAppContext, id: &str) -> bool {
+        cx.update_window(self.window, |_, window, _| {
+            window.try_find(id.to_owned()).is_some()
+        })
+        .unwrap()
+    }
+}
+
+#[gpui_kit::test]
+async fn a_double_click_opens_the_value_to_edit_and_save(cx: &mut TestAppContext) {
+    let ws = Harness::open(cx).await;
+    let edits = FakeEdits::new();
+    let script = ws.show_table(cx, Some(&edits), table_columns(), 3);
+    ws.finish(cx, &script, 3);
+
+    // The dialog holds the value, with a save button and no reason it can't be edited.
+    ws.double_click(cx, Cell::new(0, 1));
+    assert!(ws.has_dialog(cx));
+    assert_eq!(ws.field(cx, "results-viewer").as_deref(), Some("person 1"));
+    assert!(ws.exists(cx, "results-viewer-save"));
+    assert_eq!(ws.label(cx, "results-viewer-lock"), None);
+    ws.press(cx, "secondary-a");
+    ws.type_text(cx, "Ann");
+    // Copy value copies the text as edited.
+    ws.click(cx, "results-viewer-copy");
+    assert_eq!(ws.clipboard(cx).as_deref(), Some("Ann"));
+    ws.click(cx, "results-viewer-save");
+    assert!(!ws.has_dialog(cx));
+    assert_eq!(ws.focused(cx), Some(Area::Results));
+    assert_eq!(ws.cell_text(cx, Cell::new(0, 1)).as_deref(), Some("Ann"));
+    assert_eq!(ws.label(cx, "results-changes").as_deref(), Some("1 change"));
+
+    // Reopened, it edits the staged value; secondary-enter saves from the keyboard.
+    ws.press(cx, "enter");
+    assert_eq!(ws.field(cx, "results-viewer").as_deref(), Some("Ann"));
+    ws.press(cx, "secondary-a");
+    ws.type_text(cx, "Anna");
+    ws.press(cx, "secondary-enter");
+    assert!(!ws.has_dialog(cx));
+    assert_eq!(ws.cell_text(cx, Cell::new(0, 1)).as_deref(), Some("Anna"));
+
+    // Escape closes it without saving.
+    ws.double_click(cx, Cell::new(1, 1));
+    ws.press(cx, "secondary-a");
+    ws.type_text(cx, "Bob");
+    ws.press(cx, "escape");
+    assert!(!ws.has_dialog(cx));
+    assert_eq!(
+        ws.cell_text(cx, Cell::new(1, 1)).as_deref(),
+        Some("person 2")
+    );
+
+    // A NULL opens empty, says so, and what is typed replaces it.
+    ws.double_click(cx, Cell::new(2, 1));
+    assert_eq!(ws.field(cx, "results-viewer").as_deref(), Some(""));
+    assert_eq!(
+        ws.label(cx, "results-viewer-null").as_deref(),
+        Some("The value is NULL. Text you type replaces it.")
+    );
+    ws.type_text(cx, "Cy");
+    assert_eq!(ws.label(cx, "results-viewer-null"), None);
+    ws.press(cx, "secondary-enter");
+    assert_eq!(ws.cell_text(cx, Cell::new(2, 1)).as_deref(), Some("Cy"));
+
+    // The change is staged like any other: the review shows its SQL, and nothing ran.
+    ws.press(cx, "secondary-s");
+    assert!(ws.has_dialog(cx));
+    let sql = ws.field(cx, "results-review").unwrap();
+    assert!(
+        sql.contains(
+            "UPDATE public.people SET name = $1 WHERE id = $2 RETURNING id, name;\n-- $1 = 'Anna'"
+        ),
+        "{sql}"
+    );
+    assert!(sql.contains("-- $1 = 'Cy'"), "{sql}");
+    assert!(edits.applied().is_empty());
+}
+
+#[gpui_kit::test]
+async fn saving_the_value_unchanged_stages_nothing_and_keeps_json_as_it_is(
+    cx: &mut TestAppContext,
+) {
+    let ws = Harness::open(cx).await;
+    let edits = FakeEdits::new();
+    let json = r#"{"a": [1, 2]}"#;
+    let rows = vec![
+        vec![Value::Int4(1), Value::Jsonb(json.into()), Value::Null],
+        vec![Value::Int4(2), Value::Null, Value::Null],
+    ];
+    let script = ws.show_table_rows(cx, Some(&edits), table_columns(), rows);
+    ws.finish(cx, &script, 2);
+
+    ws.double_click(cx, Cell::new(0, 1));
+    assert_eq!(ws.field(cx, "results-viewer").as_deref(), Some(json));
+    ws.click(cx, "results-viewer-save");
+    assert!(!ws.has_dialog(cx));
+    assert_eq!(ws.focused(cx), Some(Area::Results));
+    assert!(ws.set(cx, |set| set.edits().is_empty()));
+    assert_eq!(ws.label(cx, "results-changes"), None);
+
+    // A NULL saved still empty stays NULL.
+    ws.press(cx, "down enter");
+    assert!(ws.has_dialog(cx));
+    ws.press(cx, "secondary-enter");
+    assert!(!ws.has_dialog(cx));
+    assert!(ws.set(cx, |set| set.edits().is_empty()));
+}
+
+#[gpui_kit::test]
+async fn the_value_of_a_cell_that_cant_be_edited_opens_read_only_with_the_reason(
+    cx: &mut TestAppContext,
+) {
+    let ws = Harness::open(cx).await;
+
+    // A result that can't be edited.
+    let edits = FakeEdits::new().with(|state| state.lookup = Lookup::NoKey);
+    let script = ws.show_table(cx, Some(&edits), table_columns(), 2);
+    ws.finish(cx, &script, 2);
+    ws.double_click(cx, Cell::new(0, 1));
+    assert!(ws.has_dialog(cx));
+    assert_eq!(ws.field(cx, "results-viewer").as_deref(), Some("person 1"));
+    assert!(
+        ws.label(cx, "results-viewer-lock")
+            .unwrap()
+            .starts_with("Can't edit: public.people has no primary key")
+    );
+    assert!(!ws.exists(cx, "results-viewer-save"));
+    ws.press(cx, "secondary-a");
+    ws.type_text(cx, "Ann");
+    ws.press(cx, "secondary-enter");
+    assert_eq!(ws.field(cx, "results-viewer").as_deref(), Some("person 1"));
+    ws.press(cx, "escape");
+    assert!(!ws.has_dialog(cx));
+    assert!(ws.set(cx, |set| set.edits().is_empty()));
+
+    // A column of an editable result that can't be written, opened with shift-f2.
+    let edits = FakeEdits::new();
+    let script = ws.show_table(cx, Some(&edits), table_columns(), 2);
+    ws.finish(cx, &script, 2);
+    ws.press(cx, "right right shift-f2");
+    assert!(ws.has_dialog(cx));
+    assert_eq!(ws.field(cx, "results-viewer").as_deref(), Some("PERSON 1"));
+    assert_eq!(
+        ws.label(cx, "results-viewer-lock").as_deref(),
+        Some("This column can't be edited: it is computed, generated or shown twice.")
+    );
+    assert!(!ws.exists(cx, "results-viewer-save"));
+    // Copy value still copies it.
+    ws.click(cx, "results-viewer-copy");
+    assert_eq!(ws.clipboard(cx).as_deref(), Some("PERSON 1"));
+    ws.press(cx, "escape");
+    assert!(!ws.has_dialog(cx));
+
+    // A row marked for deletion.
+    ws.press(cx, "left delete");
+    ws.double_click(cx, Cell::new(0, 1));
+    assert_eq!(
+        ws.label(cx, "results-viewer-lock").as_deref(),
+        Some("This row is marked for deletion. Discard its change to edit it.")
+    );
+    ws.press(cx, "escape");
+    assert!(!ws.has_dialog(cx));
+    // f2 says the same, instead of blaming the column.
+    ws.press(cx, "f2");
+    assert_eq!(ws.panel(cx, |panel, _| panel.editing_cell()), None);
+    assert_eq!(ws.notifications(cx), 1);
+}
+
+#[gpui_kit::test]
+async fn a_value_cut_in_the_dialog_cant_be_saved(cx: &mut TestAppContext) {
+    let ws = Harness::open(cx).await;
+    let edits = FakeEdits::new();
+    let long = "x".repeat(crate::results::viewer::VIEWER_MAX_CHARS + 5);
+    let rows = vec![vec![Value::Int4(1), Value::Text(long.clone()), Value::Null]];
+    let script = ws.show_table_rows(cx, Some(&edits), table_columns(), rows);
+    ws.finish(cx, &script, 1);
+
+    ws.double_click(cx, Cell::new(0, 1));
+    assert!(ws.has_dialog(cx));
+    let shown = ws.field(cx, "results-viewer").unwrap();
+    assert_eq!(
+        shown.chars().count(),
+        crate::results::viewer::VIEWER_MAX_CHARS + 1
+    );
+    assert!(shown.ends_with('…'));
+    assert_eq!(
+        ws.label(cx, "results-viewer-lock").as_deref(),
+        Some("This value is too long to edit here: saving it would drop the rest.")
+    );
+    assert!(!ws.exists(cx, "results-viewer-save"));
+    ws.press(cx, "secondary-enter");
+    ws.click(cx, "results-viewer-copy");
+    assert_eq!(ws.clipboard(cx), Some(long));
+    ws.press(cx, "escape");
+    assert!(!ws.has_dialog(cx));
+    assert!(ws.set(cx, |set| set.edits().is_empty()));
 }
 
 #[gpui_kit::test]

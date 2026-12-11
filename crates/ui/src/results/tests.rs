@@ -926,6 +926,18 @@ async fn enter_and_a_double_click_show_the_whole_value(cx: &mut TestAppContext) 
         .unwrap();
     let shown = shown.expect("the viewer opened");
     assert!(shown.contains("\"a\": ["), "{shown}");
+    // These results can't be edited, and the dialog says why.
+    let lock = cx
+        .update_window(ws.window, |_, window, _| {
+            window
+                .try_find("results-viewer-lock")
+                .and_then(|found| found.label().map(String::from))
+        })
+        .unwrap();
+    assert_eq!(
+        lock.as_deref(),
+        Some("Can't edit: These results were not run on a connection that can save changes.")
+    );
     cx.update_window(ws.window, |_, window, cx| {
         window.click("results-viewer-copy", cx)
     })

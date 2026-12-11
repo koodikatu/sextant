@@ -710,7 +710,7 @@ impl CopyJob {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::results::selection::Motion;
 
@@ -754,6 +754,11 @@ mod tests {
 
     /// A set of rows `0..count` of `public.t (id int PRIMARY KEY, name text)`, editable.
     fn editable(count: i32) -> ResultSet {
+        editable_rows(rows(0..count))
+    }
+
+    /// A set of `rows` of `public.t (id int PRIMARY KEY, name text)`, editable.
+    pub(crate) fn editable_rows(rows: Vec<Row>) -> ResultSet {
         use sextant_core::edit::{EditTarget, Mapping, RelationKind, UniqueKey};
         use sextant_core::schema::{Column as TableColumn, Oid};
 
@@ -797,7 +802,7 @@ mod tests {
                 keywords: Default::default(),
             },
         )));
-        set.push(rows(0..count));
+        set.push(rows);
         set
     }
 
