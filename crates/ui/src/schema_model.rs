@@ -22,6 +22,9 @@
 //! loads everything loaded so far, also when the connection opens again. After the user's
 //! session runs DDL, [`SchemaModel::schema_changed`] loads the lists it touched once the
 //! change is committed, and the columns it may have changed.
+//!
+//! Both refreshes also make the user's session forget the types it looked up (ADR 0021), so
+//! the next query sees enum labels another session added or renamed.
 
 mod catalog;
 #[cfg(test)]
@@ -316,8 +319,10 @@ impl SchemaModel {
     }
 
     /// Loads the lists `containers` again, and the loaded columns of the relations in them.
-    /// Each list keeps what it shows until its new first page arrives.
+    /// Each list keeps what it shows until its new first page arrives. The user's session
+    /// forgets the types it looked up.
     pub fn refresh(&mut self, containers: &[Container], cx: &mut Context<Self>) {
+        self.forget_types(cx);
         let mut columns = Vec::new();
         for &container in containers {
             self.start(container, true, true, cx);
@@ -339,8 +344,10 @@ impl SchemaModel {
     }
 
     /// Loads everything loaded so far again: the search path, the schemas, every list asked
-    /// for, and the loaded columns. Until the new pages arrive, the old ones stay in use.
+    /// for, and the loaded columns. Until the new pages arrive, the old ones stay in use. The
+    /// user's session forgets the types it looked up.
     pub fn refresh_all(&mut self, cx: &mut Context<Self>) {
+        self.forget_types(cx);
         self.failed.clear();
         if self.completion
             && let Some(source) = self.source(cx)
@@ -367,6 +374,19 @@ impl SchemaModel {
         }
         self.continue_completion(cx);
         cx.notify();
+    }
+
+    /// Makes the open connection's user session forget the types it looked up on the metadata
+    /// session, so its next query looks them up again and sees enum labels another session
+    /// added or renamed: an enum keeps its OID when its labels change (ADR 0021). Runs
+    /// nothing on the server.
+    fn forget_types(&self, cx: &App) {
+        if self.fixed.is_some() {
+            return;
+        }
+        if let Some(connection) = connections::manager(cx).read(cx).connection(&self.profile) {
+            connection.forget_types();
+        }
     }
 
     /// Cancels the load of `container` if only the browser wants it, as a folder collapses.

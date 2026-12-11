@@ -15,7 +15,9 @@
 //! An enum keeps its OID when `ALTER TYPE ... ADD VALUE` or `RENAME VALUE` changes its labels,
 //! so the cache is forgotten after a statement of the session's own that can change types
 //! ([`changes_types`]), and again when the transaction it ran in ends: until then, the metadata
-//! session still sees the labels as they were.
+//! session still sees the labels as they were. Changes made by other sessions are picked up when
+//! the user refreshes the schema, which makes the session forget its cache
+//! ([`Connection::forget_types`](crate::Connection::forget_types)).
 
 use std::collections::{HashMap, HashSet};
 use std::pin::pin;
@@ -213,11 +215,21 @@ pub(crate) struct TypeSource {
 struct Cache {
     /// Types found before, by OID. A type keeps its OID as long as it exists. Nothing that
     /// decides how its values decode can change without a new type, but an enum's labels can:
-    /// see [`TypeSource::types_changed`].
+    /// see [`TypeSource::types_changed`] and [`TypeSource::forget`].
     types: HashMap<Oid, Type>,
+    /// How many times the types were forgotten: a lookup that started before they were last
+    /// forgotten may have seen labels as they were, so what it found isn't remembered.
+    generation: u64,
     /// Whether the session changed types in a transaction that may not have ended yet: the
     /// metadata session sees the changes only once it commits.
     changed_in_transaction: bool,
+}
+
+impl Cache {
+    fn forget(&mut self) {
+        self.types.clear();
+        self.generation = self.generation.wrapping_add(1);
+    }
 }
 
 /// Whether `sql`, one statement, can change a type the session may have cached: `CREATE`,
@@ -249,7 +261,7 @@ impl TypeSource {
     pub(crate) async fn look_up(&self, control: &Control, oids: Vec<Oid>) -> Vec<Type> {
         let mut found = Vec::with_capacity(oids.len());
         let mut missing = Vec::new();
-        {
+        let generation = {
             let cache = self.lock();
             for oid in oids {
                 match cache.types.get(&oid) {
@@ -257,7 +269,8 @@ impl TypeSource {
                     None => missing.push(oid),
                 }
             }
-        }
+            cache.generation
+        };
         if missing.is_empty() {
             return found;
         }
@@ -278,10 +291,7 @@ impl TypeSource {
         match catalog {
             Ok(catalog) => {
                 let types = build(&missing, &catalog);
-                let mut cache = self.lock();
-                for ty in &types {
-                    cache.types.insert(ty.oid(), ty.clone());
-                }
+                self.store(generation, &types);
                 found.extend(types);
             }
             Err(_) => {
@@ -291,6 +301,25 @@ impl TypeSource {
         found
     }
 
+    /// Remembers `types`, found by a lookup that started at `generation` of the cache, unless
+    /// the types were forgotten since: the lookup may have read them as they were before.
+    fn store(&self, generation: u64, types: &[Type]) {
+        let mut cache = self.lock();
+        if cache.generation == generation {
+            for ty in types {
+                cache.types.insert(ty.oid(), ty.clone());
+            }
+        }
+    }
+
+    /// Forgets every type found before, as the user refreshes the schema: another session may
+    /// have added or renamed an enum's labels, which keeps its OID. The next statement that
+    /// needs a type looks it up again, and a lookup still running isn't remembered. Runs
+    /// nothing on any session.
+    pub(crate) fn forget(&self) {
+        self.lock().forget();
+    }
+
     /// Forgets every type found before, after the session ran a statement that can change
     /// types ([`changes_types`]), such as `ALTER TYPE ... ADD VALUE`: the next statement that
     /// needs one looks it up again. They are forgotten once more when the session's transaction
@@ -298,7 +327,7 @@ impl TypeSource {
     /// once it commits.
     pub(crate) fn types_changed(&self) {
         let mut cache = self.lock();
-        cache.types.clear();
+        cache.forget();
         cache.changed_in_transaction = true;
     }
 
@@ -314,7 +343,7 @@ impl TypeSource {
     pub(crate) fn transaction_is(&self, state: TransactionState) {
         let mut cache = self.lock();
         if cache.changed_in_transaction && !state.is_open() {
-            cache.types.clear();
+            cache.forget();
             cache.changed_in_transaction = false;
         }
     }
@@ -322,6 +351,12 @@ impl TypeSource {
     fn lock(&self) -> std::sync::MutexGuard<'_, Cache> {
         // Every state of the cache is consistent: nothing to repair after a panic.
         self.cache.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// How many times the types were forgotten.
+    #[cfg(test)]
+    pub(crate) fn generation(&self) -> u64 {
+        self.lock().generation
     }
 
     /// Puts `ty` in the cache, as if a lookup had found it.

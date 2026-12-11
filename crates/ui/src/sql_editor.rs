@@ -454,7 +454,8 @@ impl SqlEditor {
     }
 
     /// Loads the schema model of the editor's connection again: everything completion and
-    /// the schema browser have loaded.
+    /// the schema browser have loaded. The connection's user session forgets the types it
+    /// looked up, so the next query sees enum labels changed elsewhere.
     pub fn refresh_completions(&mut self, cx: &mut Context<Self>) {
         if let Some(id) = &self.connection {
             schema_model(id, cx).update(cx, |model, cx| model.refresh_all(cx));

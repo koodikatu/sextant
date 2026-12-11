@@ -49,12 +49,19 @@ driver, or have the driver report raw OIDs and decode from those ourselves. The 
   statement's transaction commits, the metadata session still sees the type as it was, so the
   session forgets once more when no transaction is open any more, whether a statement, the
   commit button or the end of a script closed it.
-- **Changes made by other sessions show after reconnecting.** Not remembering enums at all
-  would pick them up, but every statement that returns one would then wait for a lookup on the
-  metadata session, behind whatever runs there, such as a long schema load, and its enum values
-  would arrive as text whenever that session is lost. Labels another client adds while Sextant
-  is connected are rare next to queries that return enums, so the session keeps remembering
-  them.
+- **Changes made by other sessions show once the user refreshes the schema** (#209). Not
+  remembering enums at all would pick them up, but every statement that returns one would then
+  wait for a lookup on the metadata session, behind whatever runs there, such as a long schema
+  load, and its enum values would arrive as text whenever that session is lost. Labels another
+  client adds while Sextant is connected are rare next to queries that return enums, so the
+  session keeps remembering them. When the grid offers stale labels, refreshing the schema is
+  what users try first, so every refresh the user asks for, in the schema browser or the
+  editor's "Refresh schema", also makes the user's session forget the types it remembers
+  (`Connection::forget_types`). Forgetting only clears the cache: nothing runs on either
+  session, and the user's transaction is left alone. The next statement that needs a type looks
+  it up again on the metadata session. A lookup still running when the types are forgotten
+  serves its own statement but isn't remembered, since it may have read the labels as they
+  were. Reconnecting forgets them too.
 - **The lookup is part of the statement.** It waits for its turn on the metadata session like
   any operation there. Cancelling the script cancels a lookup still waiting, and a statement
   whose script was cancelled while it was being prepared doesn't run.
@@ -80,8 +87,12 @@ driver, or have the driver report raw OIDs and decode from those ourselves. The 
   (`sextant_core::query::Column::enum_labels`) and the grid offers them when an enum cell is
   edited (#203), with no query of its own. Labels the user adds or renames in Sextant show in
   the next query once the change is committed. Labels another session changes show once the
-  user reconnects: until then the grid offers the old ones, and a renamed label picked there
-  is rejected by the server when the changes are applied.
+  user refreshes the schema or reconnects: until then the grid offers the old ones, and a
+  renamed label picked there is rejected by the server when the changes are applied.
+- After a refresh, the first statement that needs a type costs one round trip on the metadata
+  session, as after the session's own type changes. Refreshing a single folder forgets every
+  type too: telling which types a folder's refresh could concern isn't worth it for a cache
+  that refills on demand.
 - The first statement after a type change that needs a type the session doesn't know any
   more costs one round trip on the metadata session, as when the session was new. A change the
   statement words don't show, such as a function or a `DO` block that runs `ALTER TYPE`, is not

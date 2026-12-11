@@ -130,6 +130,17 @@ impl Connection {
         })
     }
 
+    /// Makes the user's session forget the types it looked up on the metadata session
+    /// (ADR 0021), as the user refreshes the schema: an enum keeps its OID when another session
+    /// adds or renames its labels, so only a new lookup sees them. The next statement that
+    /// needs a type looks it up again on the metadata session, and a lookup running now serves
+    /// its own statement but isn't remembered.
+    ///
+    /// Runs nothing on either session, and leaves the user's transaction alone.
+    pub fn forget_types(&self) {
+        self.user.inner.types.forget();
+    }
+
     /// Opens a new connection with the same parameters, for when the user asks to reconnect.
     /// This connection is left as it is.
     pub fn reconnect(&self) -> Operation<Connection, ConnectError> {

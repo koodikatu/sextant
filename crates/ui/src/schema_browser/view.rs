@@ -466,7 +466,9 @@ impl SchemaBrowser {
     /// Loads the selected item again: an object's folder (and its details), a folder, the
     /// databases, or a schema's folders and the list of schemas. Without a selection, the
     /// schemas. The
-    /// connection's schema model loads them, so completion sees what changed too.
+    /// connection's schema model loads them, so completion sees what changed too, and the
+    /// user's session forgets the types it looked up, so the next query sees enum labels
+    /// changed elsewhere.
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         let catalog = self.model.read(cx).catalog();
         let targets = match self.tree.selected() {
