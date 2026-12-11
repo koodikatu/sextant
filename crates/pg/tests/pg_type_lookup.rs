@@ -177,6 +177,11 @@ async fn the_users_session_logs_only_the_users_statements() {
         .await
         .unwrap();
 
+    // Forgetting the types, as the user refreshes the schema, runs nothing; the next run looks
+    // them up again on the metadata session.
+    connection.forget_types();
+    result(user, EVERY_KIND).await;
+
     let logged = server.logged_statements().await.unwrap();
     let on = |process_id: u32| -> Vec<String> {
         logged
@@ -193,6 +198,7 @@ async fn the_users_session_logs_only_the_users_statements() {
     expected.push("BEGIN".to_owned());
     expected.extend(plan.statements().iter().map(|s| s.sql.clone()));
     expected.push("COMMIT".to_owned());
+    expected.push(EVERY_KIND.to_owned());
     assert_eq!(on(user.process_id()), expected);
 
     let lookups: Vec<String> = on(connection.metadata().process_id())
@@ -201,8 +207,9 @@ async fn the_users_session_logs_only_the_users_statements() {
         .collect();
     assert_eq!(
         lookups.len(),
-        1,
-        "the session remembers the types for the second run and the edit: {lookups:?}"
+        2,
+        "the session remembers the types for the second run and the edit, and looks them up \
+         again once they were forgotten: {lookups:?}"
     );
     assert_eq!(
         db.connect()
@@ -493,6 +500,48 @@ async fn labels_changed_in_a_transaction_show_once_it_commits() {
         _ => None,
     });
     assert_eq!(last, Some(owned(&["sad", "fine", "happy", "meh"])));
+}
+
+#[tokio::test]
+async fn labels_another_session_changes_show_once_the_types_are_forgotten() {
+    let db = TestDatabase::create().await.unwrap();
+    let admin = db.connect().await.unwrap();
+    admin.batch_execute(SCHEMA).await.unwrap();
+    let (_runtime, connection) = connect(&db).await;
+    let user = connection.user();
+    let query = "SELECT feeling, feeling::cheerful AS cheer FROM diary ORDER BY id";
+    let before = owned(&["sad", "ok", "happy"]);
+    assert_eq!(labels(user, query).await, [before.clone(), before.clone()]);
+
+    admin
+        .batch_execute("ALTER TYPE mood RENAME VALUE 'ok' TO 'fine'")
+        .await
+        .unwrap();
+    assert_eq!(labels(user, query).await, [before.clone(), before]);
+
+    connection.forget_types();
+    let (columns, rows) = result(user, query).await;
+    let after = owned(&["sad", "fine", "happy"]);
+    assert_eq!(columns[0].enum_labels, after);
+    assert_eq!(columns[1].enum_labels, after);
+    assert_eq!(rows[0][0], Value::Enum("fine".into()));
+
+    // Forgetting leaves the user's open transaction alone.
+    run_ok(user, "BEGIN; SELECT 1").await;
+    admin
+        .batch_execute("ALTER TYPE mood ADD VALUE 'meh' BEFORE 'fine'")
+        .await
+        .unwrap();
+    connection.forget_types();
+    assert_eq!(
+        user.transaction(),
+        sextant_core::transaction::TransactionState::InTransaction
+    );
+    assert_eq!(
+        labels(user, "SELECT 'sad'::mood").await,
+        [owned(&["sad", "meh", "fine", "happy"])]
+    );
+    user.rollback().await.unwrap();
 }
 
 #[tokio::test]

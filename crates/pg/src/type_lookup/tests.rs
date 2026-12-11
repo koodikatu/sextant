@@ -262,6 +262,48 @@ fn changing_types_forgets_them_now_and_when_the_transaction_ends() {
     assert!(remembers_mood(&source), "forgotten once per change");
 }
 
+#[test]
+fn forgetting_on_request_leaves_the_transaction_alone() {
+    let source = TypeSource::default();
+    source.remember(mood_type());
+    source.forget();
+    assert!(!remembers_mood(&source));
+    assert!(
+        !source.waits_for_transaction_end(),
+        "nothing waits for a transaction to end"
+    );
+
+    // Forgotten while the session's own change waits for its transaction to end: that still
+    // forgets once more.
+    source.types_changed();
+    source.forget();
+    source.remember(mood_type());
+    source.transaction_is(TransactionState::Idle);
+    assert!(!remembers_mood(&source));
+}
+
+#[test]
+fn a_lookup_that_started_before_the_types_were_forgotten_is_not_remembered() {
+    let source = TypeSource::default();
+    let started = source.generation();
+    source.forget();
+    source.store(started, &[mood_type()]);
+    assert!(!remembers_mood(&source), "it may have seen the old labels");
+
+    source.store(source.generation(), &[mood_type()]);
+    assert!(remembers_mood(&source));
+
+    // The session's own type changes forget the same way.
+    let started = source.generation();
+    source.types_changed();
+    source.store(started, &[mood_type()]);
+    assert!(!remembers_mood(&source));
+    let started = source.generation();
+    source.transaction_is(TransactionState::Idle);
+    source.store(started, &[mood_type()]);
+    assert!(!remembers_mood(&source));
+}
+
 /// One catalog row of up to 6 types, each with OID 20000 plus its index, that refers to any of
 /// them, to missing types or to built-in ones: cycles, gaps and all.
 fn any_row() -> impl Strategy<Value = CatalogType> {

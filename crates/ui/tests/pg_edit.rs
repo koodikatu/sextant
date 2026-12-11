@@ -14,18 +14,20 @@ use std::time::Duration;
 
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::test::TestWindowExt as _;
-use gpui_kit::{AnyWindowHandle, App, AppContext as _, Entity, TestAppContext};
+use gpui_kit::{AnyWindowHandle, App, AppContext as _, Entity, Focusable as _, TestAppContext};
 use sextant_core::connection::{ConnectionProfile, ProfileId, SslMode};
 use sextant_core::secret::Secret;
 use sextant_core::transaction::TransactionState;
+use sextant_core::value::Value;
 use sextant_pg::sql::Script;
 use sextant_pg::test_support::TestDatabase;
 use sextant_pg::{Connection, Execution};
 use sextant_store::keychain::{Keychain, KeychainError};
 use sextant_store::profiles::PROFILES_FILE;
 use sextant_ui::connections::{self, ConnectionManager, SessionState};
-use sextant_ui::results::ResultsPanel;
 use sextant_ui::results::editing::{Editability, ManagerBackend};
+use sextant_ui::results::{Cell, ResultsPanel};
+use sextant_ui::sql_editor::SqlEditor;
 use sextant_ui::workspace::Workspace;
 use tempfile::TempDir;
 
@@ -338,6 +340,43 @@ impl Harness {
             .unwrap()
     }
 
+    /// The labels the shown result's column `column` carries, which its enum picker offers.
+    fn enum_labels(&self, cx: &mut TestAppContext, column: usize) -> Option<Vec<String>> {
+        self.panel
+            .read_with(cx, |panel, cx| {
+                panel.read_active(cx, |grid| grid.set().columns()[column].enum_labels.clone())
+            })
+            .unwrap()
+    }
+
+    /// Moves the focus to the tree of the schema browser of the connection `id`.
+    fn focus_browser(&self, cx: &mut TestAppContext, id: &ProfileId) {
+        let browser = cx.update(|cx| {
+            let tab = self.workspace.read(cx).connection_tab(id).unwrap();
+            tab.read(cx).browser().unwrap().clone()
+        });
+        let focused = cx
+            .update_window(self.window, |_, window, cx| {
+                let focus = browser.read(cx).focus_handle(cx);
+                focus.focus(window, cx);
+                focus.is_focused(window)
+            })
+            .unwrap();
+        assert!(focused);
+        self.render(cx);
+    }
+
+    /// Opens a new SQL editor on the connection `id`, with the focus in it.
+    fn new_editor(&self, cx: &mut TestAppContext, id: &ProfileId) -> Entity<SqlEditor> {
+        self.press(cx, "secondary-n");
+        let editor = self.workspace.read_with(cx, |workspace, _| {
+            workspace.tabs_of::<SqlEditor>().last().unwrap()
+        });
+        editor.update(cx, |editor, cx| editor.set_connection(Some(id.clone()), cx));
+        self.render(cx);
+        editor
+    }
+
     fn transaction(&self, cx: &mut TestAppContext, id: &ProfileId) -> Option<TransactionState> {
         cx.update(|cx| {
             manager(cx)
@@ -483,6 +522,66 @@ async fn enum_values_are_picked_from_their_labels_and_saved(cx: &mut TestAppCont
             text(&["3", "meh", "happy"]),
         ]
     );
+}
+
+/// `labels` as the list an enum column carries.
+fn labels(labels: &[&str]) -> Option<Vec<String>> {
+    Some(labels.iter().map(|label| (*label).to_owned()).collect())
+}
+
+#[gpui_kit::test]
+async fn enum_labels_another_session_changed_are_offered_after_a_schema_refresh(
+    cx: &mut TestAppContext,
+) {
+    let db = Database::create();
+    let app = Harness::open(cx).await;
+    let (id, connection) = app.connect(cx, &db, db.profile("Shop")).await;
+    app.run(
+        cx,
+        &id,
+        &connection,
+        "CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy');
+        CREATE TABLE days (id int PRIMARY KEY, feeling mood);
+        INSERT INTO days VALUES (1, 'ok')",
+    )
+    .await;
+    let query = "SELECT * FROM days ORDER BY id";
+    app.show(cx, &id, &connection, query).await;
+    assert_eq!(app.enum_labels(cx, 1), labels(&["sad", "ok", "happy"]));
+
+    db.execute("ALTER TYPE mood RENAME VALUE 'ok' TO 'fine'");
+    app.show(cx, &id, &connection, query).await;
+    assert_eq!(
+        app.enum_labels(cx, 1),
+        labels(&["sad", "ok", "happy"]),
+        "the session remembers the type it looked up (ADR 0021)"
+    );
+
+    // Refreshing in the schema browser makes the session look the type up again.
+    app.focus_browser(cx, &id);
+    app.press(cx, "f5");
+    app.show(cx, &id, &connection, query).await;
+    assert_eq!(app.enum_labels(cx, 1), labels(&["sad", "fine", "happy"]));
+
+    // So does the editor's "Refresh schema".
+    db.execute("ALTER TYPE mood ADD VALUE 'meh' BEFORE 'fine'");
+    app.new_editor(cx, &id);
+    app.press(cx, "f5");
+    app.show(cx, &id, &connection, query).await;
+    assert_eq!(
+        app.enum_labels(cx, 1),
+        labels(&["sad", "meh", "fine", "happy"])
+    );
+
+    // The value reads as the label it now is, and refreshing ran nothing on the user's
+    // session: no transaction was opened there.
+    let value = app.panel.read_with(cx, |panel, cx| {
+        panel
+            .read_active(cx, |grid| grid.set().value(Cell::new(0, 1)).cloned())
+            .flatten()
+    });
+    assert_eq!(value, Some(Value::Enum("fine".into())));
+    assert_eq!(app.transaction(cx, &id), Some(TransactionState::Idle));
 }
 
 #[gpui_kit::test]
