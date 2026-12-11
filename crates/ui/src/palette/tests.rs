@@ -255,7 +255,8 @@ async fn every_command_that_applies_is_listed_with_its_shortcut(cx: &mut TestApp
             // The palette doesn't list itself, the keymap file can only be opened once the app
             // watches one, the connection commands apply in the connection list, the form and a
             // connection's tab, not in the empty editor, except "reconnect", which applies to the
-            // active tab's connection from anywhere, like commit, editing commands (other than Copy,
+            // active tab's connection from anywhere, like commit and "go to error", which goes to
+            // the error of the editor worked in last, editing commands (other than Copy,
             // which applies everywhere) need an editor, and the schema browser's commands apply
             // in a schema browser, except "go to object" and "show databases", which apply
             // everywhere.
@@ -271,7 +272,6 @@ async fn every_command_that_applies_is_listed_with_its_shortcut(cx: &mut TestApp
                         | "sql_editor::RunStatement"
                         | "sql_editor::RunScript"
                         | "sql_editor::CancelRun"
-                        | "sql_editor::GoToError"
                         | "sql_editor::DismissError"
                         | "sql_editor::ChooseConnection"
                         // An editor's, and the query lists'.
@@ -369,6 +369,24 @@ async fn typing_filters_and_enter_runs_the_best_match_where_focus_was(cx: &mut T
     // to the editor, as its shortcut would.
     assert!(!ws.is_visible(cx, Area::Sidebar));
     assert_eq!(ws.focused(cx), Some(Area::Editor));
+}
+
+#[gpui_kit::test]
+async fn the_palette_hides_and_shows_the_editor(cx: &mut TestAppContext) {
+    let ws = Harness::open(cx).await;
+    for visible in [false, true] {
+        let palette = ws.open_palette(cx);
+        ws.type_text(cx, "hide the editor");
+        let best = palette.read_with(cx, |palette, _| {
+            palette.labels().first().map(ToString::to_string)
+        });
+        assert_eq!(best.as_deref(), Some("Show or hide the editor"));
+        ws.press(cx, "enter");
+        assert_eq!(ws.is_visible(cx, Area::Editor), visible);
+        assert!(ws.is_visible(cx, Area::Results));
+    }
+    // The editor had focus when it was hidden: the results took it, and kept it.
+    assert_eq!(ws.focused(cx), Some(Area::Results));
 }
 
 #[gpui_kit::test]

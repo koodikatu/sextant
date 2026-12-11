@@ -16,6 +16,8 @@ workspace-sidebar-title = Connections
 workspace-sidebar-empty = No connections yet.
 # The accessible name of the area that holds the tabs (SQL editors, table data).
 workspace-editor-title = Editor
+# The accessible name of the tab bar shown above the results while the editor is hidden.
+workspace-tab-strip = Open tabs
 # The title of the results panel at the bottom. Also its accessible name.
 workspace-results-title = Results
 # Tooltip of the small button that closes a tab.
@@ -74,6 +76,7 @@ workspace-take-tour = Take the tour
 workspace-shortcut-next-area = Move between areas
 workspace-shortcut-toggle-sidebar = Show or hide the sidebar
 workspace-shortcut-toggle-results = Show or hide the results
+workspace-shortcut-toggle-editor = Show or hide the editor
 
 # The hint shown at the bottom of the window after a resize shortcut, while the arrow keys
 # resize the panels. Also the hint's accessible name.
@@ -441,6 +444,8 @@ command-previous-tab = Previous tab
 command-close-tab = Close tab
 command-toggle-sidebar = Show or hide the sidebar
 command-toggle-results = Show or hide the results
+# Hides the SQL editor area and its tabs so the results get the whole height, or shows it again.
+command-toggle-editor = Show or hide the editor
 command-make-sidebar-wider = Make the sidebar wider
 command-make-sidebar-narrower = Make the sidebar narrower
 command-reset-sidebar-width = Reset the sidebar width

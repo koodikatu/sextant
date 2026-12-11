@@ -461,12 +461,12 @@ async fn keys_that_cannot_be_bound_are_rejected(cx: &mut TestAppContext) {
     app.press(cx, "capslock");
     let warning = app.label(cx, "shortcut-recording-problems").unwrap();
     assert_eq!(warning, "capslock can't be used in a shortcut.");
-    app.press(cx, "f8");
+    app.press(cx, "f9");
     assert_eq!(app.label(cx, "shortcut-recording-problems"), None);
     app.press(cx, "enter");
     assert_eq!(
         app.file_keys("workspace::CloseTab"),
-        Some(vec!["f8".to_owned()])
+        Some(vec!["f9".to_owned()])
     );
 }
 

@@ -869,3 +869,20 @@ fn every_setting_has_a_name_a_description_and_keywords(cx: &mut TestAppContext) 
         }
     });
 }
+
+#[gpui_kit::test]
+async fn the_results_height_over_a_hidden_editor_is_never_saved_or_replaced(
+    cx: &mut TestAppContext,
+) {
+    let app = Harness::open(cx, None).await;
+    app.press(cx, "secondary-shift-j");
+    cx.update(|cx| assert_eq!(get(cx), Settings::default()));
+
+    // A height from the file waits, like one for a hidden panel: the results keep filling the
+    // column, and come back at the height they had.
+    app.save(cx, "version = 1\n[layout]\nresults_height = 333\n");
+    assert_eq!(app.results_height(cx), scale::SIZE_RESULTS);
+    app.press(cx, "secondary-shift-j");
+    assert_eq!(app.results_height(cx), scale::SIZE_RESULTS);
+    assert_eq!(cx.update(|cx| get(cx).results_height), 333);
+}

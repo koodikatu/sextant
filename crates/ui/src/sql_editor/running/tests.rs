@@ -1418,3 +1418,70 @@ async fn closing_the_editor_keeps_its_results_and_their_changes(cx: &mut TestApp
     app.press(cx, "secondary-3 secondary-s");
     assert!(app.has_dialog(cx), "the review is open");
 }
+
+impl Harness {
+    fn editor_visible(&self, cx: &mut TestAppContext) -> bool {
+        self.workspace
+            .read_with(cx, |workspace, _| workspace.editor_visible())
+    }
+}
+
+#[gpui_kit::test]
+async fn a_query_runs_on_and_can_be_canceled_while_the_editor_is_hidden(cx: &mut TestAppContext) {
+    let app = Harness::open(cx).await;
+    app.editor(cx, "SELECT pg_sleep(60)|");
+    app.press(cx, "secondary-enter");
+    app.send(cx, [Event::Started { statement: 0 }]);
+
+    app.press(cx, "secondary-shift-j");
+    assert!(!app.editor_visible(cx));
+    // The run's progress, its cancel button and the status bar with the transaction state stay
+    // in sight, and focus moved to the results, where escape cancels.
+    assert!(app.shows(cx, "results-cancel"));
+    assert!(app.shows(cx, "workspace-status-bar"));
+    app.press(cx, "escape");
+    assert!(app.executor.canceled(), "the cancel reached the script");
+    assert!(!app.editor_visible(cx));
+}
+
+#[gpui_kit::test]
+async fn going_to_an_error_shows_the_hidden_editor_at_its_place(cx: &mut TestAppContext) {
+    let app = Harness::open(cx).await;
+    let text = "SELECT nope";
+    let nope = text.find("nope").unwrap();
+    let editor = app.editor(cx, text);
+
+    // Without an error, F8 from the results does nothing, and the editor stays hidden.
+    app.press(cx, "secondary-shift-j");
+    app.press(cx, "f8");
+    assert!(!app.editor_visible(cx));
+    app.press(cx, "secondary-shift-j");
+    app.press(cx, "secondary-2");
+
+    app.press(cx, "secondary-enter");
+    app.send(
+        cx,
+        [
+            Event::Started { statement: 0 },
+            Event::Finished {
+                statement: 0,
+                result: Err(server_error(Some(TextPosition {
+                    offset: nope,
+                    line: 0,
+                    column: nope,
+                }))),
+            },
+            Event::Ended(Outcome::Failed { statement: 0 }),
+        ],
+    );
+    app.select(cx, &editor, 0..0);
+    app.press(cx, "secondary-shift-j");
+    assert!(!app.editor_visible(cx));
+    assert!(!app.has_focus(cx, &editor));
+
+    // From the results, F8 shows the editor and goes to the error.
+    app.press(cx, "f8");
+    assert!(app.editor_visible(cx));
+    assert!(app.has_focus(cx, &editor));
+    assert_eq!(app.caret(cx, &editor), nope);
+}

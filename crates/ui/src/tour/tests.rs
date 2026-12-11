@@ -603,3 +603,20 @@ async fn the_offer_waits_until_the_state_file_is_read(cx: &mut TestAppContext) {
     assert!(!cx.update(|cx| is_offered(cx)));
     assert_eq!(cx.update(|cx| status(cx)), TourStatus::Finished);
 }
+
+#[gpui_kit::test]
+async fn the_editors_step_shows_a_hidden_editor(cx: &mut TestAppContext) {
+    let ws = Harness::open(cx).await;
+    ws.press(cx, "secondary-shift-j");
+    let editor_visible =
+        |ws: &Harness, cx: &mut TestAppContext| ws.read(cx, |w, _, _| w.editor_visible());
+
+    ws.run_command(cx, "Start product tour");
+    ws.press(cx, "right");
+    assert_eq!(ws.placement(cx), Some(Anchor::StatusBar));
+    assert!(!editor_visible(&ws, cx));
+    ws.press(cx, "right");
+    assert!(editor_visible(&ws, cx), "the editor's step shows it");
+    assert_eq!(ws.placement(cx), Some(Anchor::Area(Area::Editor)));
+    assert!(ws.shows(cx, "tour-outline"));
+}

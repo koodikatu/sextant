@@ -12,8 +12,11 @@
 //! ```
 //!
 //! [`Workspace`] owns the layout state: which panels are shown, their sizes, the open tabs and
-//! which area has focus. Every change goes through its methods, which the actions call; `render`
-//! only draws that state. Features plug their views in as tabs ([`TabItem`]).
+//! which area has focus. The sidebar, the editor and the results can each be hidden, but the
+//! editor and the results never both: hiding one shows the other. While the editor is hidden,
+//! its tab bar stays above the results, so they keep showing which tab they belong to. Every
+//! change goes through its methods, which the actions call; `render` only draws that state.
+//! Features plug their views in as tabs ([`TabItem`]).
 
 mod area;
 mod closing;
@@ -68,7 +71,7 @@ use crate::results::{CancelExport, ExportResults, ResultsPanel, ScriptEvents};
 use crate::schema_browser::go_to::{self, GoToObject as GoToObjectDialog, Target};
 use crate::schema_browser::{GoToObject, SchemaBrowser, ShowDatabases};
 use crate::settings::{self, OpenSettings, SettingsView};
-use crate::sql_editor::{NewSqlEditor, OpenSqlFile, SqlEditor};
+use crate::sql_editor::{GoToError, NewSqlEditor, OpenSqlFile, SqlEditor};
 use crate::theme::{ActiveTokens as _, scale};
 use crate::tour::{
     self, Anchor, EndProductTour, NextTourStep, PreviousTourStep, ProductTour, StartProductTour,
@@ -102,6 +105,8 @@ actions!(
         ToggleSidebar,
         /// Show or hide the results panel.
         ToggleResults,
+        /// Show or hide the editor area with its tabs. The results take its space.
+        ToggleEditor,
         /// Make the sidebar wider by one step, showing it if it is hidden.
         MakeSidebarWider,
         /// Make the sidebar narrower by one step, showing it if it is hidden.
@@ -183,6 +188,11 @@ pub(crate) fn init(cx: &mut App) {
                 crate::t!(cx, "command-toggle-results")
             }))
             .default_keys(&["secondary-j"]),
+            // `j` toggles the results; with `shift`, the results take the whole height.
+            command(CommandSpec::new(ToggleEditor, |cx| {
+                crate::t!(cx, "command-toggle-editor")
+            }))
+            .default_keys(&["secondary-shift-j"]),
             command(CommandSpec::new(MakeSidebarWider, |cx| {
                 crate::t!(cx, "command-make-sidebar-wider")
             }))
@@ -304,6 +314,9 @@ pub struct Workspace {
     /// The results of the last script run, in the results panel.
     results: Entity<ResultsPanel>,
     sidebar_visible: bool,
+    /// Whether the editor area, with its tabs, is shown. It and the results are never both
+    /// hidden.
+    editor_visible: bool,
     results_visible: bool,
     tabs: TabSet<OpenTab>,
     /// The split between the sidebar and the rest. Lives as long as the window, so a size the
@@ -353,7 +366,7 @@ impl Workspace {
             // moving it to the closest area that is still drawn.
             let target = window
                 .focus_lost_restore_target(cx)
-                .unwrap_or_else(|| this.editor_focus.clone());
+                .unwrap_or_else(|| this.area_focus(this.fallback_area()).clone());
             target.focus(window, cx);
         });
         // Resize mode has to see plain arrows before the focused editor's bindings do, so it
@@ -406,6 +419,7 @@ impl Workspace {
             results_focus: cx.focus_handle(),
             results: cx.new(|cx| ResultsPanel::new(window, cx)),
             sidebar_visible: true,
+            editor_visible: true,
             results_visible: true,
             tabs: TabSet::new(),
             sidebar_split,
@@ -446,12 +460,35 @@ impl Workspace {
         self.results_visible
     }
 
-    /// Whether `area` is shown. The editor always is.
+    /// Whether the editor area, with its tabs, is shown.
+    pub fn editor_visible(&self) -> bool {
+        self.editor_visible
+    }
+
+    /// Whether `area` is shown. The editor and the results never are both hidden.
     pub fn is_visible(&self, area: Area) -> bool {
         match area {
             Area::Sidebar => self.sidebar_visible,
-            Area::Editor => true,
+            Area::Editor => self.editor_visible,
             Area::Results => self.results_visible,
+        }
+    }
+
+    fn visibility_mut(&mut self, area: Area) -> &mut bool {
+        match area {
+            Area::Sidebar => &mut self.sidebar_visible,
+            Area::Editor => &mut self.editor_visible,
+            Area::Results => &mut self.results_visible,
+        }
+    }
+
+    /// The area focus moves to when the area that has it is hidden: the editor, or the results
+    /// while the editor is hidden. One of the two is always shown.
+    fn fallback_area(&self) -> Area {
+        if self.editor_visible {
+            Area::Editor
+        } else {
+            Area::Results
         }
     }
 
@@ -588,13 +625,10 @@ impl Workspace {
     }
 
     /// Moves focus into `area`, showing it first if it is hidden. In the editor, focus goes to
-    /// the active tab.
+    /// the active tab. Everything that works in the editor comes here, or through
+    /// [`Workspace::open_tab`], so nothing happens there out of sight.
     pub fn focus_area(&mut self, area: Area, window: &mut Window, cx: &mut Context<Self>) {
-        match area {
-            Area::Sidebar => self.sidebar_visible = true,
-            Area::Results => self.results_visible = true,
-            Area::Editor => {}
-        }
+        *self.visibility_mut(area) = true;
         let target = match (area, self.tabs.active()) {
             (Area::Editor, Some(tab)) => (tab.focus_handle)(cx),
             (Area::Results, _) => self.results.focus_handle(cx),
@@ -619,35 +653,48 @@ impl Workspace {
         self.focus_area(to, window, cx);
     }
 
-    /// Shows or hides the sidebar. Hiding it while it has focus moves focus to the editor.
+    /// Shows or hides the sidebar. Hiding it while it has focus moves focus to the editor, or
+    /// to the results while the editor is hidden.
     pub fn toggle_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.toggle_panel(Area::Sidebar, window, cx);
     }
 
-    /// Shows or hides the results panel. Hiding it while it has focus moves focus to the
-    /// editor.
+    /// Shows or hides the results panel. Hiding it shows the editor if it is hidden, and moves
+    /// focus there if the results had it.
     pub fn toggle_results(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.toggle_panel(Area::Results, window, cx);
     }
 
+    /// Shows or hides the editor area with its tabs; the results take its space while it is
+    /// hidden, and showing it gives them back the height they had. Hiding it shows the results
+    /// if they are hidden, and moves focus there if the editor had it.
+    pub fn toggle_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_panel(Area::Editor, window, cx);
+    }
+
     fn toggle_panel(&mut self, area: Area, window: &mut Window, cx: &mut Context<Self>) {
         let had_focus = self.focused_area(window, cx) == Some(area);
-        let visible = match area {
-            Area::Sidebar => &mut self.sidebar_visible,
-            Area::Results => &mut self.results_visible,
-            Area::Editor => return,
-        };
-        *visible = !*visible;
-        if !*visible && had_focus {
-            self.focus_area(Area::Editor, window, cx);
+        let shown = !self.is_visible(area);
+        *self.visibility_mut(area) = shown;
+        if !shown {
+            // Something always stays: the editor and the results are never both hidden.
+            match area {
+                Area::Editor => self.results_visible = true,
+                Area::Results => self.editor_visible = true,
+                Area::Sidebar => {}
+            }
+            if had_focus {
+                self.focus_area(self.fallback_area(), window, cx);
+            }
         }
         cx.notify();
     }
 
     /// Resizes the sidebar or the results panel, within its size limits, the same way dragging
     /// its divider does: the size is kept while the panel is hidden. A hidden panel is shown
-    /// at the size it had instead, so the change is never made out of sight. The editor takes
-    /// what is left and cannot be resized itself.
+    /// at the size it had instead, so the change is never made out of sight; so are the results
+    /// while the editor is hidden, by showing the editor. The editor takes what is left and
+    /// cannot be resized itself.
     pub fn resize_panel(
         &mut self,
         area: Area,
@@ -663,6 +710,10 @@ impl Workspace {
         };
         if !self.is_visible(area) {
             self.toggle_panel(area, window, cx);
+            return;
+        }
+        if !self.has_own_size(area) {
+            self.toggle_panel(Area::Editor, window, cx);
             return;
         }
         split.update(cx, |split, cx| {
@@ -689,10 +740,16 @@ impl Workspace {
         }
     }
 
+    /// Whether `area`'s panel shows at the size it keeps: it is shown, and for the results, so
+    /// is the editor. While the editor is hidden, the results stretch over its space.
+    fn has_own_size(&self, area: Area) -> bool {
+        self.is_visible(area) && (area != Area::Results || self.editor_visible)
+    }
+
     /// Saves the size `area`'s panel has now in the settings, so it opens at this size next
     /// time. A hidden panel's size isn't saved: it isn't the one the user sees.
     fn save_panel_size(&mut self, area: Area, cx: &mut Context<Self>) {
-        if !self.is_visible(area) {
+        if !self.has_own_size(area) {
             return;
         }
         let Some((split, index)) = self.panel_split(area) else {
@@ -721,7 +778,7 @@ impl Workspace {
             (Area::Sidebar, saved.sidebar_width),
             (Area::Results, saved.results_height),
         ] {
-            if !self.is_visible(area) {
+            if !self.has_own_size(area) {
                 continue;
             }
             let Some((split, index)) = self.panel_split(area) else {
@@ -1372,6 +1429,21 @@ impl Workspace {
         remembered.or(active).or_else(|| open.last().cloned())
     }
 
+    /// Moves the cursor to the error of the last run of the SQL editor worked in last, showing
+    /// the editor and that editor's tab first, as when the editor reports it. Does nothing when
+    /// that editor shows no error. With focus in an editor, the editor handles it itself.
+    pub fn go_to_error(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(editor) = self.last_editor() else {
+            return;
+        };
+        let (statement, at) = editor.read(cx).error_marks(cx);
+        if statement.or(at).is_none() {
+            return;
+        }
+        self.open_tab(editor.clone(), window, cx);
+        editor.update(cx, |editor, cx| editor.go_to_error(window, cx));
+    }
+
     /// "Search queries", while it is open.
     pub fn query_search(&self) -> Option<Entity<QuerySearch>> {
         self.query_search.as_ref().and_then(WeakEntity::upgrade)
@@ -1501,6 +1573,7 @@ impl Render for Workspace {
             .with_handle_appearance(gap::pane_gap_handle())
             .child(
                 resizable_panel()
+                    .visible(self.editor_visible)
                     .p(scale::SPACE_XXS)
                     .child(self.render_editor(focused == Some(Area::Editor), window, cx)),
             )
@@ -1556,6 +1629,10 @@ impl Render for Workspace {
             .on_action(
                 cx.listener(|this, _: &ToggleResults, window, cx| this.toggle_results(window, cx)),
             )
+            .on_action(
+                cx.listener(|this, _: &ToggleEditor, window, cx| this.toggle_editor(window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &GoToError, window, cx| this.go_to_error(window, cx)))
             .on_action(cx.listener(|this, _: &MakeSidebarWider, window, cx| {
                 this.resize_with_keyboard(Area::Sidebar, PanelResize::Grow, window, cx)
             }))
@@ -1683,7 +1760,14 @@ impl Render for Workspace {
                                     cx,
                                 )),
                         )
-                        .child(resizable_panel().child(editor_and_results)),
+                        .child(
+                            resizable_panel().child(
+                                v_flex()
+                                    .size_full()
+                                    .children(self.render_tab_strip(cx))
+                                    .child(div().flex_1().min_h_0().child(editor_and_results)),
+                            ),
+                        ),
                 ),
             )
             .child(self.render_status_bar(window, cx))
@@ -1773,7 +1857,30 @@ impl Workspace {
             .children(focus_ring(focused, cx))
     }
 
-    fn render_tab_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// The tab bar on its own, above the results, while the editor is hidden: it shows which
+    /// tab the results belong to, and choosing a tab shows the editor again.
+    fn render_tab_strip(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        if self.editor_visible || self.tabs.is_empty() {
+            return None;
+        }
+        let tokens = *cx.tokens();
+        Some(
+            div().flex_none().p(scale::SPACE_XXS).child(
+                div()
+                    .id("workspace-tab-strip")
+                    .test_support()
+                    .aria_label(crate::t!(cx, "workspace-tab-strip"))
+                    .overflow_hidden()
+                    .rounded(scale::RADIUS_LG)
+                    .border(scale::SIZE_BORDER)
+                    .border_color(tokens.border_subtle)
+                    .bg(tokens.surface_pane)
+                    .child(self.render_tab_bar(cx)),
+            ),
+        )
+    }
+
+    fn render_tab_bar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let tokens = *cx.tokens();
         let manager = connections::manager(cx);
         let tabs = self.tabs.iter().map(|tab| {
@@ -1905,6 +2012,10 @@ impl Workspace {
                     .child(shortcut(
                         crate::t!(cx, "workspace-shortcut-toggle-results"),
                         &ToggleResults,
+                    ))
+                    .child(shortcut(
+                        crate::t!(cx, "workspace-shortcut-toggle-editor"),
+                        &ToggleEditor,
                     )),
             )
     }
@@ -2487,6 +2598,191 @@ mod tests {
         ws.press(cx, "secondary-3");
         assert!(ws.read(cx, |workspace, _, _| workspace.results_visible()));
         assert_eq!(ws.focused(cx), Some(Area::Results));
+    }
+
+    impl Harness {
+        fn visible(&self, cx: &mut TestAppContext) -> [bool; 3] {
+            self.read(cx, |workspace, _, _| {
+                Area::ALL.map(|area| workspace.is_visible(area))
+            })
+        }
+
+        fn shows(&self, cx: &mut TestAppContext, id: &'static str) -> bool {
+            self.read(cx, |_, window, _| window.try_find(id).is_some())
+        }
+
+        fn bounds(&self, cx: &mut TestAppContext, id: &'static str) -> gpui_kit::Bounds<Pixels> {
+            self.read(cx, |_, window, _| window.find(id).bounds())
+        }
+    }
+
+    #[gpui_kit::test]
+    async fn the_shortcut_hides_the_editor_and_the_results_take_its_space(cx: &mut TestAppContext) {
+        let ws = Harness::open(cx).await;
+        let tab = ws.open_tab(cx, "query");
+        let editor = ws.bounds(cx, "workspace-editor");
+        let results = ws.bounds(cx, "workspace-results");
+
+        ws.press(cx, "secondary-shift-j");
+        assert_eq!(ws.visible(cx), [true, false, true]);
+        assert!(!ws.shows(cx, "workspace-editor"));
+        // The results fill the column; only the tab bar stays above them, so they still show
+        // which tab they belong to.
+        let tall = ws.bounds(cx, "workspace-results");
+        assert_eq!(tall.bottom(), results.bottom());
+        assert!(tall.top() < editor.center().y, "{tall:?} over {editor:?}");
+        let strip = ws.bounds(cx, "workspace-tab-strip");
+        assert!(strip.top() < editor.top() + px(8.) && strip.bottom() < tall.top());
+        let label = cx
+            .update_window(ws.window, |_, window, _| {
+                window
+                    .within("workspace-tab-strip")
+                    .find(ElementId::Integer(0))
+                    .label()
+                    .map(String::from)
+            })
+            .unwrap();
+        assert_eq!(label.as_deref(), Some("query"));
+        // The editor had focus: it moved to the results.
+        assert_eq!(ws.focused(cx), Some(Area::Results));
+        assert!(!ws.tab_has_focus(cx, &tab));
+
+        // Shown again, the editor and the results have the sizes they had, and focus stays.
+        ws.press(cx, "secondary-shift-j");
+        assert_eq!(ws.visible(cx), [true, true, true]);
+        assert!(!ws.shows(cx, "workspace-tab-strip"));
+        assert_eq!(ws.results_height(cx), scale::SIZE_RESULTS);
+        let near = |a: Pixels, b: Pixels| (a - b).abs() < px(1.);
+        let shown = ws.bounds(cx, "workspace-editor");
+        assert!(near(shown.top(), editor.top()) && near(shown.bottom(), editor.bottom()));
+        let shown = ws.bounds(cx, "workspace-results");
+        assert!(near(shown.top(), results.top()) && near(shown.bottom(), results.bottom()));
+        assert_eq!(ws.focused(cx), Some(Area::Results));
+    }
+
+    #[gpui_kit::test]
+    async fn the_editor_and_the_results_are_never_both_hidden(cx: &mut TestAppContext) {
+        let ws = Harness::open(cx).await;
+
+        // Hiding the editor while the results are hidden shows the results.
+        ws.press(cx, "secondary-j");
+        assert_eq!(ws.visible(cx), [true, true, false]);
+        ws.press(cx, "secondary-shift-j");
+        assert_eq!(ws.visible(cx), [true, false, true]);
+        assert_eq!(ws.focused(cx), Some(Area::Results));
+
+        // Hiding the results while the editor is hidden shows the editor, and focus goes there.
+        ws.press(cx, "secondary-j");
+        assert_eq!(ws.visible(cx), [true, true, false]);
+        assert_eq!(ws.focused(cx), Some(Area::Editor));
+        assert!(ws.shows(cx, "workspace-editor"));
+        assert!(!ws.shows(cx, "workspace-results"));
+
+        // With no tab open, no tab bar takes room from the results.
+        ws.press(cx, "secondary-shift-j");
+        assert!(!ws.shows(cx, "workspace-tab-strip"));
+    }
+
+    #[gpui_kit::test]
+    async fn focus_never_stays_in_a_hidden_editor(cx: &mut TestAppContext) {
+        let ws = Harness::open(cx).await;
+        ws.open_tab(cx, "query");
+        ws.press(cx, "secondary-shift-j");
+
+        // Hiding the focused sidebar moves focus to the results, not to the hidden editor.
+        ws.press(cx, "secondary-1");
+        ws.press(cx, "secondary-b");
+        assert_eq!(ws.visible(cx), [false, false, true]);
+        assert_eq!(ws.focused(cx), Some(Area::Results));
+
+        // Cycling skips the hidden editor, both ways.
+        ws.press(cx, "secondary-b");
+        ws.press(cx, "f6");
+        assert_eq!(ws.focused(cx), Some(Area::Sidebar));
+        ws.press(cx, "f6");
+        assert_eq!(ws.focused(cx), Some(Area::Results));
+        ws.press(cx, "shift-f6");
+        assert_eq!(ws.focused(cx), Some(Area::Sidebar));
+        ws.press(cx, "shift-f6");
+        assert_eq!(ws.focused(cx), Some(Area::Results));
+        assert!(!ws.read(cx, |workspace, _, _| workspace.editor_visible()));
+
+        // Hiding the editor without focus leaves focus where it is.
+        ws.press(cx, "secondary-shift-j");
+        ws.press(cx, "secondary-1");
+        ws.press(cx, "secondary-shift-j");
+        assert_eq!(ws.focused(cx), Some(Area::Sidebar));
+    }
+
+    #[gpui_kit::test]
+    async fn what_works_in_the_editor_shows_it_first(cx: &mut TestAppContext) {
+        let ws = Harness::open(cx).await;
+        let first = ws.open_tab(cx, "first");
+        let hidden = |ws: &Harness, cx: &mut TestAppContext| {
+            ws.press(cx, "secondary-shift-j");
+            assert!(!ws.read(cx, |workspace, _, _| workspace.editor_visible()));
+        };
+
+        // Focusing the editor.
+        hidden(&ws, cx);
+        ws.press(cx, "secondary-2");
+        assert!(ws.tab_has_focus(cx, &first));
+        assert!(ws.shows(cx, "workspace-editor"));
+
+        // Opening a tab: a new SQL editor, a file, a query from the history or the saved
+        // queries all open in a tab.
+        hidden(&ws, cx);
+        let second = ws.open_tab(cx, "second");
+        assert!(ws.tab_has_focus(cx, &second));
+        assert!(ws.read(cx, |workspace, _, _| workspace.editor_visible()));
+
+        // Choosing a tab in the tab bar shown above the results.
+        hidden(&ws, cx);
+        cx.update_window(ws.window, |_, window, cx| {
+            window
+                .within("workspace-tab-strip")
+                .click(ElementId::Integer(0), cx)
+        })
+        .unwrap();
+        ws.render(cx);
+        assert!(ws.tab_has_focus(cx, &first));
+        assert!(ws.read(cx, |workspace, _, _| workspace.editor_visible()));
+
+        // Switching tabs from the keyboard.
+        hidden(&ws, cx);
+        ws.press(cx, "ctrl-tab");
+        assert!(ws.tab_has_focus(cx, &second));
+        assert!(ws.read(cx, |workspace, _, _| workspace.editor_visible()));
+    }
+
+    #[gpui_kit::test]
+    async fn a_new_sql_editor_shows_the_hidden_editor(cx: &mut TestAppContext) {
+        let ws = Harness::open(cx).await;
+        ws.press(cx, "secondary-shift-j");
+        ws.press(cx, "secondary-n");
+        assert!(ws.read(cx, |workspace, _, _| workspace.editor_visible()));
+        assert_eq!(ws.read(cx, |workspace, _, _| workspace.tab_count()), 1);
+        assert_eq!(ws.focused(cx), Some(Area::Editor));
+    }
+
+    #[gpui_kit::test]
+    async fn resizing_the_results_over_a_hidden_editor_shows_the_editor(cx: &mut TestAppContext) {
+        let ws = Harness::open(cx).await;
+        ws.press(cx, "secondary-shift-j");
+
+        ws.press(cx, "secondary-alt-r up");
+        assert!(ws.read(cx, |workspace, _, _| workspace.editor_visible()));
+        assert_eq!(ws.results_height(cx), scale::SIZE_RESULTS);
+        assert!(drawn_close_to(
+            ws.drawn(cx, "workspace-results", false),
+            scale::SIZE_RESULTS
+        ));
+        // Resize mode is on: the next arrow resizes the results that now show at their size.
+        ws.press(cx, "up");
+        assert_eq!(
+            ws.results_height(cx),
+            scale::SIZE_RESULTS + scale::SIZE_RESIZE_STEP
+        );
     }
 
     #[gpui_kit::test]
