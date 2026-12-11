@@ -197,6 +197,71 @@ fn without_a_metadata_session_only_the_cache_answers() {
     assert_eq!(none, []);
 }
 
+#[test]
+fn statements_that_can_change_types_are_told_apart() {
+    for sql in [
+        "ALTER TYPE mood ADD VALUE 'meh'",
+        "alter type public.mood rename value 'ok' to 'fine'",
+        "CREATE TYPE fresh AS ENUM ('new')",
+        "DROP TYPE IF EXISTS mood",
+        "ALTER DOMAIN cheerful DROP CONSTRAINT happy",
+        "CREATE EXTENSION hstore",
+        "DROP TABLE diary CASCADE",
+    ] {
+        assert!(changes_types(sql), "{sql}");
+    }
+    for sql in [
+        "SELECT 'ALTER TYPE mood ADD VALUE ''meh'''",
+        "-- ALTER TYPE mood ADD VALUE 'meh'\nSELECT 1",
+        "ALTER TABLE diary ADD COLUMN mood mood",
+        "CREATE SCHEMA app",
+        "CREATE INDEX ON diary (feeling)",
+        "INSERT INTO diary VALUES (3, 'sad', 'Meh')",
+        "COMMIT",
+        "",
+    ] {
+        assert!(!changes_types(sql), "{sql}");
+    }
+}
+
+/// Whether `source` still answers with [`mood_type`] from its cache.
+fn remembers_mood(source: &TypeSource) -> bool {
+    let types = runtime().block_on(source.look_up(&Control::for_test(), vec![20_000]));
+    types == [mood_type()]
+}
+
+#[test]
+fn changing_types_forgets_them_now_and_when_the_transaction_ends() {
+    let source = TypeSource::default();
+    source.remember(mood_type());
+    assert!(!source.waits_for_transaction_end());
+    source.transaction_is(TransactionState::Idle);
+    assert!(
+        remembers_mood(&source),
+        "an ordinary statement forgets nothing"
+    );
+
+    source.types_changed();
+    assert!(!remembers_mood(&source));
+    assert!(source.waits_for_transaction_end());
+
+    // Found again while the change is still uncommitted, so the metadata session saw the type
+    // as it was before.
+    source.remember(mood_type());
+    source.transaction_is(TransactionState::InTransaction);
+    source.transaction_is(TransactionState::Failed);
+    assert!(remembers_mood(&source));
+    assert!(source.waits_for_transaction_end());
+
+    source.transaction_is(TransactionState::Idle);
+    assert!(!remembers_mood(&source), "the transaction ended");
+    assert!(!source.waits_for_transaction_end());
+
+    source.remember(mood_type());
+    source.transaction_is(TransactionState::Idle);
+    assert!(remembers_mood(&source), "forgotten once per change");
+}
+
 /// One catalog row of up to 6 types, each with OID 20000 plus its index, that refers to any of
 /// them, to missing types or to built-in ones: cycles, gaps and all.
 fn any_row() -> impl Strategy<Value = CatalogType> {

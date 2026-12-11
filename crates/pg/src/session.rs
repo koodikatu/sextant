@@ -20,7 +20,7 @@ use crate::operation::{self, CancelRequest, Control, Interruption, Operation};
 use crate::runtime::RuntimeHandle;
 use crate::socket::{Address, Socket, Target};
 use crate::tls::{self, Attempt, ChannelBindingProblem, Connector, Encryption, TlsStream};
-use crate::type_lookup::TypeSource;
+use crate::type_lookup::{TypeSource, changes_types};
 use crate::wire::{self, Observer, Ready};
 
 /// How long delivering a cancel request may take when the connection has no timeout.
@@ -403,6 +403,22 @@ impl Session {
             .await
     }
 
+    /// Called after each statement of the user's own, `sql`, for an operation that has its
+    /// turn. A statement that can change types, such as `ALTER TYPE ... ADD VALUE`, makes the
+    /// session forget the types it found before, and so does the end of the transaction it ran
+    /// in, here or when the operation ends: an enum keeps its OID when its labels change, and
+    /// the metadata session sees the change only once it commits (ADR 0021).
+    pub(crate) async fn statement_ran(&self, sql: &str) {
+        if changes_types(sql) {
+            self.inner.types.types_changed();
+        }
+        if self.inner.types.waits_for_transaction_end() {
+            // The statement's `ReadyForQuery` may still be on its way.
+            self.answered().await;
+            self.inner.types.transaction_is(self.transaction());
+        }
+    }
+
     /// A place at the end of the queue of operations, for an operation being started. Taken
     /// when the operation starts, not when its task first runs, so operations run in the order
     /// they were started.
@@ -452,6 +468,7 @@ impl Session {
     pub(crate) async fn end(&self, control: &Control, turn: Turn) {
         self.answered().await;
         self.settled().await;
+        self.inner.types.transaction_is(self.transaction());
         if let Some(request) = control.finish() {
             // Hold the turn until the server has the cancel request, so it can't hit the
             // next operation.

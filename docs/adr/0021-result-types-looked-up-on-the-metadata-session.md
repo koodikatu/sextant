@@ -41,6 +41,20 @@ driver, or have the driver report raw OIDs and decode from those ourselves. The 
 - **Each session remembers what it found**, by OID, as the driver did. A type keeps its OID as
   long as it exists, and nothing that decides how its values decode can change without a new
   type. Types that weren't found are not remembered.
+- **The session's own type changes make it forget** (#207). An enum keeps its OID when
+  `ALTER TYPE ... ADD VALUE` or `RENAME VALUE` changes its labels. So after the user's session
+  runs a statement that can change a type (`CREATE`, `ALTER` or `DROP` of a type or a domain,
+  and statements that can change anything, such as `CREATE EXTENSION` or `DROP ... CASCADE`,
+  as `sextant_pg::sql::changes` reads them), it forgets every type it remembers. Until that
+  statement's transaction commits, the metadata session still sees the type as it was, so the
+  session forgets once more when no transaction is open any more, whether a statement, the
+  commit button or the end of a script closed it.
+- **Changes made by other sessions show after reconnecting.** Not remembering enums at all
+  would pick them up, but every statement that returns one would then wait for a lookup on the
+  metadata session, behind whatever runs there, such as a long schema load, and its enum values
+  would arrive as text whenever that session is lost. Labels another client adds while Sextant
+  is connected are rare next to queries that return enums, so the session keeps remembering
+  them.
 - **The lookup is part of the statement.** It waits for its turn on the metadata session like
   any operation there. Cancelling the script cancels a lookup still waiting, and a statement
   whose script was cancelled while it was being prepared doesn't run.
@@ -64,5 +78,11 @@ driver, or have the driver report raw OIDs and decode from those ourselves. The 
   offers an equivalent API: proposing it is #123, next to #76 for the result formats.
 - The labels of an enum come with its type, in their sort order, so result columns carry them
   (`sextant_core::query::Column::enum_labels`) and the grid offers them when an enum cell is
-  edited (#203), with no query of its own. Since types are remembered by OID, labels added or
-  renamed after a session first saw the type show only once the user reconnects (#207).
+  edited (#203), with no query of its own. Labels the user adds or renames in Sextant show in
+  the next query once the change is committed. Labels another session changes show once the
+  user reconnects: until then the grid offers the old ones, and a renamed label picked there
+  is rejected by the server when the changes are applied.
+- The first statement after a type change that needs a type the session doesn't know any
+  more costs one round trip on the metadata session, as when the session was new. A change the
+  statement words don't show, such as a function or a `DO` block that runs `ALTER TYPE`, is not
+  seen, like the schema model's own refresh after DDL.
