@@ -263,6 +263,7 @@ impl Session {
                 Ok(()) => run.statement(self, script, statement).await,
                 Err(err) => Err(StatementError::Driver(err)),
             };
+            self.statement_ran(script.sql(statement)).await;
             // Notices raised at the very end are on their way.
             self.settled().await;
             run.forward_notices().await;

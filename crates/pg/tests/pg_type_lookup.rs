@@ -401,3 +401,126 @@ async fn a_session_that_outlives_its_connection_shows_values_as_text() {
     let (_, rows) = result(&user, "SELECT 'happy'::mood").await;
     assert_eq!(rows, [[Value::Unknown("happy".into())]]);
 }
+
+/// The labels of each column of `sql`'s result, on `session`.
+async fn labels(session: &Session, sql: &str) -> Vec<Option<Vec<String>>> {
+    let (columns, _) = result(session, sql).await;
+    columns.iter().map(|c| c.enum_labels.clone()).collect()
+}
+
+/// `labels` as the owned list a column carries.
+fn owned(labels: &[&str]) -> Option<Vec<String>> {
+    Some(labels.iter().map(|label| (*label).to_owned()).collect())
+}
+
+/// Runs `sql` on `session` and checks that every statement completed.
+async fn run_ok(session: &Session, sql: &str) -> Vec<Event> {
+    let events = run(session, sql).await;
+    assert_eq!(
+        events.last(),
+        Some(&Event::Ended(Outcome::Completed)),
+        "{sql}: {events:?}"
+    );
+    events
+}
+
+#[tokio::test]
+async fn labels_the_session_adds_or_renames_show_in_its_next_query() {
+    let db = TestDatabase::create().await.unwrap();
+    db.connect()
+        .await
+        .unwrap()
+        .batch_execute(SCHEMA)
+        .await
+        .unwrap();
+    let (_runtime, connection) = connect(&db).await;
+    let user = connection.user();
+    let query = "SELECT feeling, feeling::cheerful AS cheer FROM diary ORDER BY id";
+    let before = owned(&["sad", "ok", "happy"]);
+    assert_eq!(labels(user, query).await, [before.clone(), before]);
+
+    run_ok(user, "ALTER TYPE mood ADD VALUE 'meh' BEFORE 'ok'").await;
+    let added = owned(&["sad", "meh", "ok", "happy"]);
+    assert_eq!(
+        labels(user, query).await,
+        [added.clone(), added],
+        "the new label, in its sort order, also through the domain over the enum"
+    );
+
+    run_ok(user, "ALTER TYPE mood RENAME VALUE 'happy' TO 'glad'").await;
+    let (columns, rows) = result(user, query).await;
+    assert_eq!(columns[0].enum_labels, owned(&["sad", "meh", "ok", "glad"]));
+    assert_eq!(rows[1][0], Value::Enum("glad".into()));
+}
+
+#[tokio::test]
+async fn labels_changed_in_a_transaction_show_once_it_commits() {
+    let db = TestDatabase::create().await.unwrap();
+    db.connect()
+        .await
+        .unwrap()
+        .batch_execute(SCHEMA)
+        .await
+        .unwrap();
+    let (_runtime, connection) = connect(&db).await;
+    let user = connection.user();
+    let query = "SELECT 'sad'::mood";
+
+    run_ok(user, "BEGIN; ALTER TYPE mood RENAME VALUE 'ok' TO 'fine'").await;
+    assert_eq!(
+        labels(user, query).await,
+        [owned(&["sad", "ok", "happy"])],
+        "the metadata session can't see the change before it commits"
+    );
+    user.commit().await.unwrap();
+    assert_eq!(
+        labels(user, query).await,
+        [owned(&["sad", "fine", "happy"])]
+    );
+
+    // The same within one script, which ends the transaction itself.
+    let events = run_ok(
+        user,
+        "BEGIN; ALTER TYPE mood ADD VALUE 'meh'; SELECT 'sad'::mood; COMMIT; \
+         SELECT 'sad'::mood AS after",
+    )
+    .await;
+    let last = events.iter().find_map(|event| match event {
+        Event::Columns {
+            statement: 4,
+            columns,
+        } => Some(columns[0].enum_labels.clone()),
+        _ => None,
+    });
+    assert_eq!(last, Some(owned(&["sad", "fine", "happy", "meh"])));
+}
+
+#[tokio::test]
+async fn labels_another_session_changes_show_after_reconnecting() {
+    let db = TestDatabase::create().await.unwrap();
+    let admin = db.connect().await.unwrap();
+    admin.batch_execute(SCHEMA).await.unwrap();
+    let (_runtime, connection) = connect(&db).await;
+    let query = "SELECT 'sad'::mood";
+    let before = owned(&["sad", "ok", "happy"]);
+    assert_eq!(
+        labels(connection.user(), query).await,
+        std::slice::from_ref(&before)
+    );
+
+    admin
+        .batch_execute("ALTER TYPE mood RENAME VALUE 'ok' TO 'fine'")
+        .await
+        .unwrap();
+    assert_eq!(
+        labels(connection.user(), query).await,
+        [before],
+        "the session remembers the type it found (ADR 0021)"
+    );
+
+    let reconnected = connection.reconnect().await.unwrap();
+    assert_eq!(
+        labels(reconnected.user(), query).await,
+        [owned(&["sad", "fine", "happy"])]
+    );
+}

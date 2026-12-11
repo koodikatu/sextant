@@ -11,16 +11,24 @@
 //! connection's metadata session for every type they need, and a cache per session, so nothing
 //! but the user's own SQL runs on the user's session (development rules §6). The types it builds
 //! are the ones the driver's own lookup builds, so values decode exactly as before. See ADR 0021.
+//!
+//! An enum keeps its OID when `ALTER TYPE ... ADD VALUE` or `RENAME VALUE` changes its labels,
+//! so the cache is forgotten after a statement of the session's own that can change types
+//! ([`changes_types`]), and again when the transaction it ran in ends: until then, the metadata
+//! session still sees the labels as they were.
 
 use std::collections::{HashMap, HashSet};
 use std::pin::pin;
 use std::sync::{Mutex, OnceLock, PoisonError};
 
+use sextant_core::schema::SchemaObjectKind;
+use sextant_core::transaction::TransactionState;
 use tokio_postgres::Client;
 use tokio_postgres::types::{Field, Kind, Oid, Type};
 
 use crate::operation::Control;
 use crate::session::WeakSession;
+use crate::sql::changes::{SchemaChange, schema_change};
 
 /// Every type reachable from the types in `$1` (array elements, domains' base types, range
 /// subtypes, the fields of composites), with what the driver needs to describe each.
@@ -198,9 +206,29 @@ impl Builder<'_> {
 #[derive(Default)]
 pub(crate) struct TypeSource {
     metadata: OnceLock<WeakSession>,
-    /// Types found before, by OID. A type keeps its OID as long as it exists, and nothing that
-    /// decides how its values decode can change without a new type.
-    cache: Mutex<HashMap<Oid, Type>>,
+    cache: Mutex<Cache>,
+}
+
+#[derive(Default)]
+struct Cache {
+    /// Types found before, by OID. A type keeps its OID as long as it exists. Nothing that
+    /// decides how its values decode can change without a new type, but an enum's labels can:
+    /// see [`TypeSource::types_changed`].
+    types: HashMap<Oid, Type>,
+    /// Whether the session changed types in a transaction that may not have ended yet: the
+    /// metadata session sees the changes only once it commits.
+    changed_in_transaction: bool,
+}
+
+/// Whether `sql`, one statement, can change a type the session may have cached: `CREATE`,
+/// `ALTER` or `DROP` of a type or a domain, and statements that can change anything, such as
+/// `CREATE EXTENSION` or `DROP ... CASCADE` (see [`schema_change`]).
+pub(crate) fn changes_types(sql: &str) -> bool {
+    match schema_change(sql) {
+        Some(SchemaChange::Everything) => true,
+        Some(SchemaChange::Objects { kinds, .. }) => kinds.contains(&SchemaObjectKind::Type),
+        Some(SchemaChange::Schemas) | None => false,
+    }
 }
 
 impl TypeSource {
@@ -222,9 +250,9 @@ impl TypeSource {
         let mut found = Vec::with_capacity(oids.len());
         let mut missing = Vec::new();
         {
-            let cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
+            let cache = self.lock();
             for oid in oids {
-                match cache.get(&oid) {
+                match cache.types.get(&oid) {
                     Some(ty) => found.push(ty.clone()),
                     None => missing.push(oid),
                 }
@@ -250,9 +278,9 @@ impl TypeSource {
         match catalog {
             Ok(catalog) => {
                 let types = build(&missing, &catalog);
-                let mut cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
+                let mut cache = self.lock();
                 for ty in &types {
-                    cache.insert(ty.oid(), ty.clone());
+                    cache.types.insert(ty.oid(), ty.clone());
                 }
                 found.extend(types);
             }
@@ -263,13 +291,43 @@ impl TypeSource {
         found
     }
 
+    /// Forgets every type found before, after the session ran a statement that can change
+    /// types ([`changes_types`]), such as `ALTER TYPE ... ADD VALUE`: the next statement that
+    /// needs one looks it up again. They are forgotten once more when the session's transaction
+    /// ends ([`TypeSource::transaction_is`]), since the metadata session only sees the change
+    /// once it commits.
+    pub(crate) fn types_changed(&self) {
+        let mut cache = self.lock();
+        cache.types.clear();
+        cache.changed_in_transaction = true;
+    }
+
+    /// Whether [`TypeSource::transaction_is`] has something to do: the session changed types
+    /// since it was last idle.
+    pub(crate) fn waits_for_transaction_end(&self) -> bool {
+        self.lock().changed_in_transaction
+    }
+
+    /// Tells the source the session's transaction state after an operation or a statement.
+    /// Once no transaction is open after the session changed types, the types found while the
+    /// change was invisible to the metadata session are forgotten.
+    pub(crate) fn transaction_is(&self, state: TransactionState) {
+        let mut cache = self.lock();
+        if cache.changed_in_transaction && !state.is_open() {
+            cache.types.clear();
+            cache.changed_in_transaction = false;
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Cache> {
+        // Every state of the cache is consistent: nothing to repair after a panic.
+        self.cache.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Puts `ty` in the cache, as if a lookup had found it.
     #[cfg(test)]
     pub(crate) fn remember(&self, ty: Type) {
-        self.cache
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(ty.oid(), ty);
+        self.lock().types.insert(ty.oid(), ty);
     }
 }
 
