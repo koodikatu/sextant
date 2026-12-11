@@ -170,7 +170,9 @@ pub(crate) fn init(cx: &mut App) {
                 crate::t!(cx, "command-cancel-run")
             }))
             .default_keys(&["escape"]),
-            editor(CommandSpec::new(GoToError, |cx| {
+            // From anywhere in the window, such as the results while the editor is hidden: the
+            // workspace shows the editor worked in last and goes to its error.
+            workspace(CommandSpec::new(GoToError, |cx| {
                 crate::t!(cx, "command-go-to-error")
             }))
             .default_keys(&["f8"]),

@@ -108,7 +108,8 @@ impl Workspace {
         match anchor {
             Anchor::Area(Area::Sidebar) => self.sidebar_visible = true,
             Anchor::Area(Area::Results) => self.results_visible = true,
-            Anchor::Area(Area::Editor) | Anchor::StatusBar | Anchor::Window => {}
+            Anchor::Area(Area::Editor) => self.editor_visible = true,
+            Anchor::StatusBar | Anchor::Window => {}
         }
         callout.focus(window, cx);
         cx.notify();

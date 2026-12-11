@@ -16,7 +16,8 @@ impl Area {
     pub const ALL: [Area; 3] = [Area::Sidebar, Area::Editor, Area::Results];
 
     /// The next area after `from` that `is_visible` accepts, wrapping around. From no area,
-    /// the first visible one. The editor is always visible, so there always is one.
+    /// the first visible one. The editor and the results are never both hidden, so there always
+    /// is one; should none be visible, the editor.
     pub fn next(from: Option<Area>, is_visible: impl Fn(Area) -> bool) -> Area {
         Self::step(from, 1, is_visible)
     }
@@ -37,7 +38,7 @@ impl Area {
         };
         (1..=len)
             .map(|offset| Self::ALL[(start + offset * by) % len])
-            .find(|area| *area == Area::Editor || is_visible(*area))
+            .find(|area| is_visible(*area))
             .unwrap_or(Area::Editor)
     }
 
@@ -76,7 +77,7 @@ mod tests {
 
     #[test]
     fn hidden_areas_are_skipped() {
-        let only_editor = |_| false;
+        let only_editor = |area| area == Area::Editor;
         for from in [
             None,
             Some(Area::Sidebar),
@@ -92,5 +93,25 @@ mod tests {
             Area::previous(Some(Area::Editor), no_sidebar),
             Area::Results
         );
+        let no_editor = |area| area != Area::Editor;
+        assert_eq!(Area::next(Some(Area::Sidebar), no_editor), Area::Results);
+        assert_eq!(
+            Area::previous(Some(Area::Results), no_editor),
+            Area::Sidebar
+        );
+        assert_eq!(Area::next(None, no_editor), Area::Sidebar);
+        let only_results = |area| area == Area::Results;
+        assert_eq!(Area::next(Some(Area::Results), only_results), Area::Results);
+        assert_eq!(
+            Area::previous(Some(Area::Editor), only_results),
+            Area::Results
+        );
+    }
+
+    #[test]
+    fn with_nothing_visible_focus_goes_to_the_editor() {
+        let nothing = |_| false;
+        assert_eq!(Area::next(Some(Area::Results), nothing), Area::Editor);
+        assert_eq!(Area::previous(None, nothing), Area::Editor);
     }
 }
