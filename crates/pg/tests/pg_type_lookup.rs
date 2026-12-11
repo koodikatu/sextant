@@ -238,6 +238,62 @@ async fn values_decode_as_with_the_drivers_own_lookup() {
 }
 
 #[tokio::test]
+async fn enum_columns_carry_their_labels_in_sort_order() {
+    let db = TestDatabase::create().await.unwrap();
+    let setup = db.connect().await.unwrap();
+    setup.batch_execute(SCHEMA).await.unwrap();
+    // A label added later sorts where it was put, not last.
+    setup
+        .batch_execute("ALTER TYPE mood ADD VALUE 'meh' BEFORE 'ok'")
+        .await
+        .unwrap();
+    setup
+        .batch_execute(
+            "CREATE TABLE days (id int4 PRIMARY KEY, cheer cheerful); \
+             INSERT INTO days VALUES (1, 'ok');",
+        )
+        .await
+        .unwrap();
+    let (_runtime, connection) = connect(&db).await;
+    let user = connection.user();
+    let in_order = Some(vec![
+        "sad".to_owned(),
+        "meh".to_owned(),
+        "ok".to_owned(),
+        "happy".to_owned(),
+    ]);
+
+    let (columns, _) = result(
+        user,
+        "SELECT d.feeling, y.cheer, d.feeling::cheerful AS cheered, ARRAY[d.feeling] AS feelings, \
+         d.note, d.id FROM diary d JOIN days y USING (id)",
+    )
+    .await;
+    let labels: Vec<_> = columns.iter().map(|c| c.enum_labels.clone()).collect();
+    assert_eq!(
+        labels,
+        [
+            in_order.clone(),
+            in_order.clone(),
+            in_order.clone(),
+            None,
+            None,
+            None
+        ],
+        "an enum and a domain over one (as a table column and as a cast) carry the labels; \
+         an array of enums, an extension type and a built-in type don't"
+    );
+    // The domain's table column still names its table, so it can be edited.
+    assert!(columns[1].table_oid.is_some());
+
+    // A type the metadata session can't see has no labels to offer.
+    run(user, "BEGIN; CREATE TYPE fresh AS ENUM ('new')").await;
+    let (columns, _) = result(user, "SELECT 'new'::fresh").await;
+    assert_eq!(columns[0].enum_labels, None);
+    run(user, "ROLLBACK").await;
+}
+
+#[tokio::test]
 async fn a_type_the_metadata_session_cannot_see_yet_arrives_as_text() {
     let db = TestDatabase::create().await.unwrap();
     let (_runtime, connection) = connect(&db).await;

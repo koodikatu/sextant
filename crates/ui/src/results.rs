@@ -9,13 +9,14 @@
 //!
 //! A result that comes straight from one table with a key can be edited in place: changes are
 //! staged and highlighted, reviewed as the exact SQL, and applied in one transaction (see
-//! [`editing`]).
+//! [`editing`]). A cell of an enum column is edited by picking one of the type's labels.
 
 //!
 //! A result can be exported to a file, as CSV, JSON or SQL `INSERT` statements: its fetched
 //! rows, or all of them with the query run again (see [`export`]).
 
 pub mod editing;
+mod enum_picker;
 pub mod export;
 mod grid;
 mod panel;

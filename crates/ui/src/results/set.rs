@@ -723,6 +723,7 @@ pub(crate) mod tests {
                 type_name: "int4".into(),
                 table_oid: None,
                 column_id: None,
+                enum_labels: None,
             })
             .collect()
     }
@@ -759,6 +760,12 @@ pub(crate) mod tests {
 
     /// A set of `rows` of `public.t (id int PRIMARY KEY, name text)`, editable.
     pub(crate) fn editable_rows(rows: Vec<Row>) -> ResultSet {
+        editable_rows_with(None, rows)
+    }
+
+    /// A set of `rows` of `public.t (id int PRIMARY KEY, name ...)`, editable, where `name` is
+    /// of an enum type with `labels` when they are given.
+    pub(crate) fn editable_rows_with(labels: Option<Vec<String>>, rows: Vec<Row>) -> ResultSet {
         use sextant_core::edit::{EditTarget, Mapping, RelationKind, UniqueKey};
         use sextant_core::schema::{Column as TableColumn, Oid};
 
@@ -768,6 +775,7 @@ pub(crate) mod tests {
             type_name: "int4".into(),
             table_oid: Some(7),
             column_id: Some(position),
+            enum_labels: (position == 2).then(|| labels.clone()).flatten(),
         };
         let table_column = |name: &str, position: i16| TableColumn {
             position,

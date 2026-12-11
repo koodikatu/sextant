@@ -166,6 +166,7 @@ pub(crate) fn table_columns() -> Arc<[Column]> {
         type_name: type_name.into(),
         table_oid: Some(TABLE),
         column_id: Some(position),
+        enum_labels: None,
     };
     vec![
         from_table("id", "int4", 1),
@@ -898,4 +899,258 @@ async fn changes_not_applied_are_counted_and_reviewed_across_results(cx: &mut Te
         ws.label(cx, "results-review-summary").as_deref(),
         Some("1 row updated, 0 rows inserted, 0 rows deleted")
     );
+}
+
+/// The labels of `mood`, in their sort order.
+fn moods() -> Vec<String> {
+    ["sad", "ok", "happy", "so so"].map(String::from).to_vec()
+}
+
+/// The columns of `people` with `name` of the enum type `mood`, then a computed one.
+fn mood_columns() -> Arc<[Column]> {
+    let mut columns = table_columns().to_vec();
+    columns[1].type_name = "mood".into();
+    columns[1].enum_labels = Some(moods());
+    columns.into()
+}
+
+fn mood_rows() -> Vec<Row> {
+    let row = |id: i32, mood: Option<&str>| {
+        let mood = mood.map_or(Value::Null, |mood| Value::Enum(mood.into()));
+        vec![Value::Int4(id), mood, Value::Null]
+    };
+    vec![row(1, Some("ok")), row(2, None), row(3, Some("happy"))]
+}
+
+impl Harness {
+    /// The labels the enum picker lists, and the one highlighted. `None` when it isn't open.
+    fn picker(&self, cx: &mut TestAppContext) -> Option<(Vec<String>, Option<String>)> {
+        cx.update_window(self.window, |_, window, _| {
+            window.try_find("results-enum-picker".to_owned())?;
+            let options: Vec<(String, bool)> = window
+                .within("results-enum-picker".to_owned())
+                .elements()
+                .into_iter()
+                .filter(|element| element.role() == Some(gpui_kit::Role::ListBoxOption))
+                .filter_map(|element| {
+                    let label = element.label()?.to_owned();
+                    Some((label, element.selected() == Some(true)))
+                })
+                .collect();
+            let highlighted = options
+                .iter()
+                .find(|(_, selected)| *selected)
+                .map(|(label, _)| label.clone());
+            Some((
+                options.into_iter().map(|(label, _)| label).collect(),
+                highlighted,
+            ))
+        })
+        .unwrap()
+    }
+
+    fn staged_at(&self, cx: &mut TestAppContext, cell: Cell) -> Option<StagedCell> {
+        self.set(cx, |set| set.staged(cell))
+    }
+}
+
+fn listed(labels: &[&str], highlighted: Option<&str>) -> Option<(Vec<String>, Option<String>)> {
+    Some((
+        labels.iter().map(|label| (*label).to_owned()).collect(),
+        highlighted.map(str::to_owned),
+    ))
+}
+
+#[gpui_kit::test]
+async fn an_enum_cell_is_edited_by_picking_one_of_its_labels(cx: &mut TestAppContext) {
+    let ws = Harness::open(cx).await;
+    let edits = FakeEdits::new();
+    let script = ws.show_table_rows(cx, Some(&edits), mood_columns(), mood_rows());
+    ws.finish(cx, &script, 3);
+
+    // f2 lists the labels in their sort order, with the cell's value highlighted; no text
+    // editor opens.
+    ws.press(cx, "right f2");
+    assert!(ws.has_dialog(cx));
+    assert_eq!(ws.panel(cx, |panel, _| panel.editing_cell()), None);
+    assert_eq!(
+        ws.picker(cx),
+        listed(&["sad", "ok", "happy", "so so"], Some("ok"))
+    );
+    assert_eq!(
+        ws.label(cx, "results-enum-picker-empty"),
+        None,
+        "labels are listed"
+    );
+
+    // down and enter pick the next label, which is staged like any edit.
+    ws.press(cx, "down enter");
+    assert!(!ws.has_dialog(cx));
+    assert_eq!(ws.focused(cx), Some(Area::Results));
+    assert_eq!(
+        ws.staged_at(cx, Cell::new(0, 1)),
+        Some(StagedCell::Value(NewValue::Text("happy".into())))
+    );
+    assert_eq!(ws.cell_text(cx, Cell::new(0, 1)).as_deref(), Some("happy"));
+
+    // The staged label is the one highlighted next time; picking it again stages nothing new.
+    ws.press(cx, "f2");
+    assert_eq!(
+        ws.picker(cx),
+        listed(&["sad", "ok", "happy", "so so"], Some("happy"))
+    );
+    ws.press(cx, "enter");
+    assert!(!ws.has_dialog(cx));
+    assert_eq!(ws.counts(cx).total(), 1);
+
+    // Picking the value a cell was fetched with stages nothing.
+    ws.press(cx, "down down f2");
+    assert_eq!(ws.cursor(cx), Cell::new(2, 1));
+    ws.press(cx, "enter");
+    assert_eq!(ws.counts(cx).total(), 1);
+    assert_eq!(ws.staged_at(cx, Cell::new(2, 1)), None);
+
+    // The review shows the picked label as the new value.
+    ws.press(cx, "secondary-s");
+    assert!(ws.has_dialog(cx));
+    assert_eq!(
+        ws.field(cx, "results-review").as_deref(),
+        Some(
+            "-- Row 1\nUPDATE public.people SET name = $1 WHERE id = $2 RETURNING id, name;\n\
+             -- $1 = 'happy'\n-- $2 = '1'"
+        )
+    );
+    ws.press(cx, "escape");
+    assert!(!ws.has_dialog(cx));
+}
+
+#[gpui_kit::test]
+async fn typing_filters_the_labels_and_escape_leaves_the_cell_as_it_was(cx: &mut TestAppContext) {
+    let ws = Harness::open(cx).await;
+    let edits = FakeEdits::new();
+    let script = ws.show_table_rows(cx, Some(&edits), mood_columns(), mood_rows());
+    ws.finish(cx, &script, 3);
+
+    // A NULL cell holds no label: the first one is highlighted.
+    ws.press(cx, "right down f2");
+    assert_eq!(
+        ws.picker(cx),
+        listed(&["sad", "ok", "happy", "so so"], Some("sad"))
+    );
+    // Typing keeps the labels that have what is typed, in their order.
+    ws.type_text(cx, "S");
+    assert_eq!(ws.picker(cx), listed(&["sad", "so so"], Some("sad")));
+    ws.type_text(cx, "o");
+    assert_eq!(ws.picker(cx), listed(&["so so"], Some("so so")));
+    // Nothing that matches: no free text can be staged.
+    ws.type_text(cx, "zzz");
+    assert_eq!(ws.picker(cx), listed(&[], None));
+    assert_eq!(
+        ws.label(cx, "results-enum-picker-empty").as_deref(),
+        Some("No matching labels")
+    );
+    ws.press(cx, "enter");
+    assert!(
+        ws.has_dialog(cx),
+        "enter with nothing to pick keeps the picker"
+    );
+    assert!(ws.set(cx, |set| set.edits().is_empty()));
+
+    // escape clears what was typed, then closes the picker without changing the cell.
+    ws.press(cx, "escape");
+    assert_eq!(
+        ws.picker(cx),
+        listed(&["sad", "ok", "happy", "so so"], Some("sad"))
+    );
+    ws.press(cx, "down escape");
+    assert!(!ws.has_dialog(cx));
+    assert_eq!(ws.focused(cx), Some(Area::Results));
+    assert!(ws.set(cx, |set| set.edits().is_empty()));
+    assert_eq!(ws.cell_text(cx, Cell::new(1, 1)).as_deref(), Some("NULL"));
+
+    // A filtered pick stages the label picked.
+    ws.press(cx, "f2");
+    ws.type_text(cx, "hap");
+    ws.press(cx, "enter");
+    assert_eq!(
+        ws.staged_at(cx, Cell::new(1, 1)),
+        Some(StagedCell::Value(NewValue::Text("happy".into())))
+    );
+    // NULL is still set with its own command.
+    ws.press(cx, "shift-delete");
+    assert_eq!(ws.cell_text(cx, Cell::new(1, 1)).as_deref(), Some("NULL"));
+    assert!(ws.set(cx, |set| set.edits().is_empty()));
+}
+
+#[gpui_kit::test]
+async fn the_value_dialog_and_new_rows_pick_enum_labels_too(cx: &mut TestAppContext) {
+    let ws = Harness::open(cx).await;
+    let edits = FakeEdits::new();
+    let script = ws.show_table_rows(cx, Some(&edits), mood_columns(), mood_rows());
+    ws.finish(cx, &script, 3);
+
+    // shift-f2 and a double-click open the picker on an enum cell, not the text dialog.
+    ws.press(cx, "right shift-f2");
+    assert!(!ws.exists(cx, "results-viewer"));
+    assert_eq!(
+        ws.picker(cx),
+        listed(&["sad", "ok", "happy", "so so"], Some("ok"))
+    );
+    ws.press(cx, "up enter");
+    assert_eq!(
+        ws.staged_at(cx, Cell::new(0, 1)),
+        Some(StagedCell::Value(NewValue::Text("sad".into())))
+    );
+    ws.double_click(cx, Cell::new(2, 1));
+    assert_eq!(
+        ws.picker(cx),
+        listed(&["sad", "ok", "happy", "so so"], Some("happy"))
+    );
+    ws.press(cx, "escape");
+    assert!(!ws.has_dialog(cx));
+    assert_eq!(ws.counts(cx).total(), 1);
+
+    // Other columns keep their editors.
+    ws.press(cx, "left shift-f2");
+    assert!(ws.exists(cx, "results-viewer"));
+    assert_eq!(ws.picker(cx), None);
+    ws.press(cx, "escape");
+
+    // A new row's enum cell picks a label too; left alone, it keeps the column's default.
+    ws.press(cx, "alt-n");
+    assert_eq!(ws.cursor(cx), Cell::new(3, 0));
+    ws.press(cx, "f2");
+    ws.type_text(cx, "4");
+    ws.press(cx, "enter right f2");
+    assert_eq!(
+        ws.picker(cx),
+        listed(&["sad", "ok", "happy", "so so"], Some("sad"))
+    );
+    ws.press(cx, "down down enter");
+    assert_eq!(
+        ws.staged_at(cx, Cell::new(3, 1)),
+        Some(StagedCell::Value(NewValue::Text("happy".into())))
+    );
+    ws.press(cx, "alt-n right f2 escape");
+    assert_eq!(ws.staged_at(cx, Cell::new(4, 1)), Some(StagedCell::Default));
+    assert_eq!(
+        ws.cell_text(cx, Cell::new(4, 1)).as_deref(),
+        Some("DEFAULT")
+    );
+}
+
+#[gpui_kit::test]
+async fn an_enum_cell_that_cant_be_edited_opens_the_value_read_only(cx: &mut TestAppContext) {
+    let ws = Harness::open(cx).await;
+    let edits = FakeEdits::new().with(|state| state.profile.read_only = true);
+    let script = ws.show_table_rows(cx, Some(&edits), mood_columns(), mood_rows());
+    ws.finish(cx, &script, 3);
+
+    ws.press(cx, "right shift-f2");
+    assert!(ws.exists(cx, "results-viewer"));
+    assert_eq!(ws.picker(cx), None);
+    assert_eq!(ws.field(cx, "results-viewer").as_deref(), Some("ok"));
+    ws.press(cx, "escape f2");
+    assert_eq!(ws.picker(cx), None);
+    assert!(!ws.has_dialog(cx));
 }

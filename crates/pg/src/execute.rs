@@ -31,7 +31,7 @@ use sextant_core::query::{Column, Row, TextPosition};
 use sextant_core::transaction::TransactionState;
 use sextant_core::value::Value;
 use tokio::sync::mpsc;
-use tokio_postgres::types::{ToSql, Type};
+use tokio_postgres::types::{Kind, ToSql, Type};
 
 use crate::error::{Notice, QueryError};
 use crate::operation::{CancelHandle, Control};
@@ -559,6 +559,17 @@ fn column(column: &tokio_postgres::Column) -> Column {
         type_name: column.type_().name().to_owned(),
         table_oid: column.table_oid(),
         column_id: column.column_id(),
+        enum_labels: enum_labels(column.type_()),
+    }
+}
+
+/// The labels of `ty`, in their sort order, when it is an enum or a domain over one. The type
+/// lookup (ADR 0021) reads them from the catalog with the rest of the type.
+fn enum_labels(ty: &Type) -> Option<Vec<String>> {
+    match ty.kind() {
+        Kind::Enum(labels) => Some(labels.clone()),
+        Kind::Domain(base) => enum_labels(base),
+        _ => None,
     }
 }
 
@@ -570,6 +581,7 @@ fn copy_column() -> Column {
         type_name: Type::TEXT.name().to_owned(),
         table_oid: None,
         column_id: None,
+        enum_labels: None,
     }
 }
 
@@ -591,6 +603,52 @@ mod tests {
         assert_eq!(copy_line(b"a\r\n"), Value::Text("a\r".into()));
         assert_eq!(copy_line(b"no break"), Value::Text("no break".into()));
         assert_eq!(copy_column().type_name, "text");
+        assert_eq!(copy_column().enum_labels, None);
+    }
+
+    #[test]
+    fn enums_and_domains_over_them_carry_their_labels() {
+        let labels = vec!["sad".to_owned(), "ok".to_owned(), "happy".to_owned()];
+        let mood = Type::new(
+            "mood".into(),
+            70_000,
+            Kind::Enum(labels.clone()),
+            "public".into(),
+        );
+        let cheerful = Type::new(
+            "cheerful".into(),
+            70_001,
+            Kind::Domain(mood.clone()),
+            "public".into(),
+        );
+        let cheerier = Type::new(
+            "cheerier".into(),
+            70_002,
+            Kind::Domain(cheerful.clone()),
+            "public".into(),
+        );
+        let moods = Type::new(
+            "_mood".into(),
+            70_003,
+            Kind::Array(mood.clone()),
+            "public".into(),
+        );
+        let positive = Type::new(
+            "positive".into(),
+            70_004,
+            Kind::Domain(Type::INT4),
+            "public".into(),
+        );
+        assert_eq!(enum_labels(&mood), Some(labels.clone()));
+        assert_eq!(enum_labels(&cheerful), Some(labels.clone()));
+        assert_eq!(enum_labels(&cheerier), Some(labels));
+        assert_eq!(
+            enum_labels(&moods),
+            None,
+            "arrays of enums keep the text editor"
+        );
+        assert_eq!(enum_labels(&positive), None);
+        assert_eq!(enum_labels(&Type::TEXT), None);
     }
 
     #[test]

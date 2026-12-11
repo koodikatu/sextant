@@ -34,6 +34,7 @@ use sextant_pg::sql::{Script, StatementKind};
 use sextant_pg::{Completion, Event, Failure, Outcome, QueryError, Session};
 
 use super::editing::{EditBackend, Editability, Editable, ReadOnlyReason, failure_text};
+use super::enum_picker::{self, EnumChoices};
 use super::export::{
     self, ExportChoices, ExportDialog, ExportEnd, ExportFailure, ExportForm, ExportRequest,
     ExportRows, ExportSource, Progress, Rerun, ResultInfo, file_stem_for_table,
@@ -64,6 +65,14 @@ struct ResultTab {
     /// Finding out whether the result can be edited, while it runs.
     checking: Option<Task<()>>,
     _subscriptions: [Subscription; 3],
+}
+
+/// What opens on a cell to show or edit its value.
+enum Opened {
+    /// The labels of its enum type, to pick one.
+    Picker(EnumChoices),
+    /// The value dialog.
+    Dialog(viewer::ValueDialog),
 }
 
 /// A cell being edited in place.
@@ -741,26 +750,46 @@ impl ResultsPanel {
 
     /// Opens the value dialog on the cell under the cursor: it shows the whole value, and
     /// edits it when the cell can be edited. `Enter`, a double-click and `Shift+F2` open it.
+    /// An enum cell that can be edited opens the enum picker instead.
     pub fn open_value_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.commit_edit(window, cx);
-        let Some((statement, cell, dialog)) = self
+        let time_zone = self.time_zone();
+        let Some((statement, cell, opened)) = self
             .read_active(cx, |grid| {
                 let set = grid.set();
                 let cell = set
                     .selection()
                     .clamped(set.shown(), set.columns().len())
                     .cursor();
+                if let Some(choices) = EnumChoices::new(set, cell, &time_zone) {
+                    return Some((set.statement(), cell, Opened::Picker(choices)));
+                }
                 let reason = set.editability().reason(cx);
                 let dialog =
                     viewer::ValueDialog::new(set, cell, grid.display().time_zone(), reason)?;
-                Some((set.statement(), cell, dialog))
+                Some((set.statement(), cell, Opened::Dialog(dialog)))
             })
             .flatten()
         else {
             return;
         };
+        let on_save = self.stage_later(statement, cell, cx);
+        match opened {
+            Opened::Picker(choices) => enum_picker::open(choices, on_save, window, cx),
+            Opened::Dialog(dialog) => viewer::open(dialog, on_save, window, cx),
+        }
+    }
+
+    /// What a dialog runs to stage a new value for `cell` of the result of `statement`, and
+    /// give focus back to the grid.
+    fn stage_later(
+        &self,
+        statement: usize,
+        cell: Cell,
+        cx: &mut Context<Self>,
+    ) -> impl Fn(NewValue, &mut Window, &mut App) + 'static {
         let panel = cx.weak_entity();
-        let on_save = move |value: NewValue, window: &mut Window, cx: &mut App| {
+        move |value: NewValue, window: &mut Window, cx: &mut App| {
             panel
                 .update(cx, |this, cx| {
                     let time_zone = this.time_zone();
@@ -777,8 +806,7 @@ impl ResultsPanel {
                     cx.notify();
                 })
                 .ok();
-        };
-        viewer::open(dialog, on_save, window, cx);
+        }
     }
 
     /// What the export dialog needs to know about the result shown.
@@ -1162,15 +1190,15 @@ impl ResultsPanel {
         self.editor.as_ref().map(|editor| &editor.input)
     }
 
-    /// Starts editing the cell under the cursor in place, or in the value dialog for values on
-    /// several lines.
+    /// Starts editing the cell under the cursor in place, in the value dialog for values on
+    /// several lines, or in the enum picker for a column whose type is an enum.
     pub fn edit_cell(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.commit_edit(window, cx);
         if !self.ensure_editable(window, cx) {
             return;
         }
         let time_zone = self.time_zone();
-        let Some((statement, cell, text, lock)) = self.read_active(cx, |grid| {
+        let Some((statement, cell, text, lock, choices)) = self.read_active(cx, |grid| {
             let set = grid.set();
             let cell = set
                 .selection()
@@ -1182,6 +1210,7 @@ impl ResultsPanel {
                 cell,
                 text,
                 viewer::Lock::of(set, cell, None),
+                EnumChoices::new(set, cell, &time_zone),
             )
         }) else {
             return;
@@ -1189,6 +1218,10 @@ impl ResultsPanel {
         if let Some(lock) = lock {
             let message = lock.message(cx);
             return self.notify_edit(message, window, cx);
+        }
+        if let Some(choices) = choices {
+            let on_pick = self.stage_later(statement, cell, cx);
+            return enum_picker::open(choices, on_pick, window, cx);
         }
         if text.contains(['\n', '\r']) {
             return self.open_value_dialog(window, cx);
