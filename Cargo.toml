@@ -100,7 +100,7 @@ tempfile = "3"
 rusqlite = { version = "0.43", default-features = false, features = ["bundled", "cache"] }
 
 # Reads the bundled fonts' tables in tests. Already in the tree through gpui's font stack.
-skrifa = "0.44"
+skrifa = "0.50"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
