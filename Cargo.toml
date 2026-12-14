@@ -28,7 +28,7 @@ gpui-pre-macos = { version = "=0.3.16", default-features = false }
 
 # Translatable UI text (ADR 0004).
 fluent-bundle = "0.16"
-fluent-langneg = "0.13"
+fluent-langneg = "0.14"
 fluent-syntax = "0.12"
 sys-locale = "0.3"
 unic-langid = "0.9"
